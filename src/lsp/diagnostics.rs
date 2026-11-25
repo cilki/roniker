@@ -1575,6 +1575,16 @@ fn value_kind_mismatch(
             if is_enum || name == expected {
                 return None;
             }
+            // `Some(..)` and `None` are an `Option`'s spellings, not a
+            // misspelled type: say what was written, the way a primitive
+            // field does.
+            if analyzer.get_written_type(name).is_none() {
+                match name {
+                    "Some" => return Some(format!("expected {expected}, got Some(...)")),
+                    "None" => return Some(format!("expected {expected}, got None")),
+                    _ => {}
+                }
+            }
             // A different name that nothing in the workspace defines is a
             // misspelled or missing type, which is worth saying instead of
             // just reporting it as the wrong one. Only an uppercase name is
@@ -3882,6 +3892,105 @@ mod tests {
                 "{literal} in {type_name} should report the unregistered type, got {errors:?}"
             );
         }
+    }
+
+    /// `Some(..)` and `None` are an `Option`'s spellings and no other
+    /// wrapper's: a `Box` is written as the bare value it holds, and `ron`
+    /// refuses `Some(..)` and `None` for one ("Expected struct `Retry` but
+    /// found `Some`"). Written where a struct belongs, either is reported as
+    /// what was written, the way it is for a primitive, and not as an unknown
+    /// type of that name: nobody misspelled a type called `None`.
+    #[test]
+    fn test_some_and_none_belong_to_option_alone() {
+        let errors_for = |type_name: &str, literal: &str| -> Vec<String> {
+            let mut analyzer = RustAnalyzer::new();
+            analyzer.add_type(TypeInfo {
+                name: "Retry".to_string(),
+                kind: TypeKind::Struct(vec![FieldInfo {
+                    name: "attempts".to_string(),
+                    type_name: "u8".to_string(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+            analyzer.add_type(TypeInfo {
+                name: "Mode".to_string(),
+                kind: TypeKind::Enum(vec![EnumVariant {
+                    name: "Fast".to_string(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+            let config = single_field_type(type_name);
+            validate_ron_with_analyzer(&format!("Cfg(n: {literal})"), None, &config, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect()
+        };
+
+        for (type_name, literal, expected) in [
+            (
+                "Box<Retry>",
+                "Some(attempts: 3)",
+                "expected Retry, got Some(...)",
+            ),
+            (
+                "Box<Retry>",
+                "Some((attempts: 3))",
+                "expected Retry, got Some(...)",
+            ),
+            (
+                "Box<Retry>",
+                "Some(Retry(attempts: 3))",
+                "expected Retry, got Some(...)",
+            ),
+            ("Box<Retry>", "None", "expected Retry, got None"),
+            ("Retry", "None", "expected Retry, got None"),
+            (
+                "Retry",
+                "Some(attempts: 3)",
+                "expected Retry, got Some(...)",
+            ),
+            (
+                "Vec<Retry>",
+                "[Some(attempts: 3)]",
+                "expected Retry, got Some(...)",
+            ),
+            ("Vec<Retry>", "[None]", "expected Retry, got None"),
+            ("Arc<u8>", "Some(3)", "expected u8, got Some(...)"),
+            ("Box<u8>", "None", "expected u8, got None"),
+            ("Box<Mode>", "Some(Fast)", "Unknown variant 'Some'"),
+        ] {
+            let errors = errors_for(type_name, literal);
+            assert!(
+                errors.len() == 1 && errors[0].contains(expected),
+                "{literal} in {type_name} should report only {expected:?}, got {errors:?}"
+            );
+        }
+
+        // Through an `Option`, and through a `Box` around one, both spellings
+        // still fit.
+        for (type_name, literal) in [
+            ("Option<Retry>", "Some(attempts: 3)"),
+            ("Option<Retry>", "None"),
+            ("Box<Option<Retry>>", "Some(attempts: 3)"),
+            ("Box<Option<Retry>>", "None"),
+            ("Box<Retry>", "(attempts: 3)"),
+            ("Box<Mode>", "Fast"),
+        ] {
+            let errors = errors_for(type_name, literal);
+            assert!(
+                errors.is_empty(),
+                "{literal} is valid for {type_name}, got {errors:?}"
+            );
+        }
+        // Any other name nothing defines is still the misspelled or missing
+        // type it reads as.
+        assert_eq!(
+            errors_for("Box<Retry>", "Bogus(attempts: 3)"),
+            vec!["Type mismatch: unknown type 'Bogus'".to_string()]
+        );
     }
 
     /// What an explicit `Some(..)` wraps is checked against the type the

@@ -263,7 +263,9 @@ Each error is tagged with a stable code so editors can filter them:
   fine. It is also every way
   a value can contradict a struct or enum it is written for: naming a
   different type (`expected ServerConfig, got ServerMode`) or naming a type
-  nothing in the workspace defines (`unknown type 'Bogus'`) — each reported
+  nothing in the workspace defines (`unknown type 'Bogus'`) or, for a struct
+  that is not behind an `Option`, an `Option`'s own `Some(..)` or `None`
+  (`expected ServerConfig, got Some(...)`, `got None`) — each reported
   on the misnamed value and nothing else, wherever it sits in the document,
   since `ron` stops at the name before reading a field and the fields inside
   are the named type's, not the expected type's gone wrong —, a literal, an
