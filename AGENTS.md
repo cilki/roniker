@@ -436,6 +436,11 @@ None of this waits for the closing delimiters: a document typed top to bottom,
 yet, is completed as though its open `(`, `[` and `{` were closed at the end of
 the file, so `mode`'s variants are offered there rather than the root's fields.
 
+Nor does it wait for the rest of a tuple. Accepting `(...)` leaves
+`version: (|, , )`, the cursor in the first position and the others empty until
+they are tabbed to, and each of them is completed from the type its position
+declares — in a tuple, a fixed-size array, a tuple struct or a tuple variant.
+
 Nothing is offered inside a comment or a string, so typing `// port: 80` or
 `"a, b"` doesn't pop up suggestions.
 

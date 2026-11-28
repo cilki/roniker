@@ -406,6 +406,19 @@ impl LanguageServer for Backend {
             None => (doc.content.as_str(), &doc.tree),
         };
 
+        // Nor does a tuple with more than one of its positions still empty,
+        // which is what accepting this server's own `(...)` snippet leaves:
+        // `(|, , )`. The other positions are given a value in the copy.
+        let filled =
+            completion::with_filled_positions(content, position).map(|(content, position)| {
+                let tree = ts_utils::parse(&content);
+                (content, tree, position)
+            });
+        let (content, tree, position) = match &filled {
+            Some((content, tree, position)) => (content.as_str(), tree, *position),
+            None => (content, tree, position),
+        };
+
         // Parentheses just opened for an unnamed struct don't parse as one, so
         // they are completed from a copy of the document in which they do —
         // when the value written there really is a struct with named fields.
@@ -2624,6 +2637,129 @@ Document::new(content.to_string()),
                     text_document_position: TextDocumentPositionParams {
                         text_document: TextDocumentIdentifier { uri: uri.clone() },
                         position: Position::new(line, character),
+                    },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                    context: None,
+                })
+                .await
+                .unwrap();
+            let Some(CompletionResponse::Array(items)) = completion else {
+                panic!("completion in {marked:?} returned nothing");
+            };
+            let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+            assert_eq!(labels, expected, "completion in {marked:?}");
+        }
+    }
+
+    /// Accepting the `(...)` this server offers for a tuple leaves `(|, , )`:
+    /// the cursor in the first position and the others still empty. That
+    /// doesn't parse as a tuple, so the root's fields were offered there —
+    /// and for a pair, `(|, )`, another `(...)` when it is a `Vec`'s element.
+    #[tokio::test]
+    async fn test_completion_in_a_tuple_whose_other_positions_are_empty() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::with_root_type("Config");
+        analyzer.add_type(TypeInfo {
+            name: "Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("name", "String"),
+                field("version", "(Mode, u8, bool)"),
+                field("pairs", "Vec<(String, Mode)>"),
+                field("bytes", "[u8; 4]"),
+                field("window", "Window"),
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Window".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("0", "u16"),
+                field("1", "Mode"),
+                field("2", "Mode"),
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Mode".to_string(),
+            kind: TypeKind::Enum(
+                ["Fast", "Slow"]
+                    .into_iter()
+                    .map(|name| EnumVariant {
+                        name: name.to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        });
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+        let uri: Uri = "file:///test/config.ron".parse().unwrap();
+
+        let modes = vec!["Fast", "Slow"];
+        for (marked, expected) in [
+            ("Config(version: (|, , ))", modes.clone()),
+            ("Config(version: (, |, ))", vec!["0"]),
+            ("Config(version: (, , |))", vec!["true", "false"]),
+            ("Config(version: (Fa|, , ))", modes.clone()),
+            ("Config(bytes: (1, |, , ))", vec!["0"]),
+            ("Config(pairs: [(|, )])", vec!["\"\""]),
+            ("Config(pairs: [(, |)])", modes.clone()),
+            ("Config(pairs: [(\"a\", Fast), (|, )])", vec!["\"\""]),
+            ("Config(window: Window(|, , ))", vec!["0"]),
+            ("Config(window: Window(, |, ))", modes.clone()),
+            ("Config(window: Window(, , |))", modes.clone()),
+            // One empty position parses as the gap it is, but the comma in
+            // front of it is no child of the tuple then.
+            ("Config(version: (|, 2, true))", modes.clone()),
+            ("Config(version: (Fast, |, true))", vec!["0"]),
+            ("Config(window: Window(1, |, Slow))", modes.clone()),
+            // The document the root's own snippet leaves, one value accepted.
+            (
+                "Config(\n    name: ,\n    version: (|, , ),\n    pairs: ,\n)",
+                modes.clone(),
+            ),
+            // Positions filled in before the cursor move it along its line,
+            // whatever else is on it.
+            (
+                "Config(name: \"é\", version: (, , ), pairs: [(, |)])",
+                modes.clone(),
+            ),
+            (
+                "Config(name: \"(, , )\", /* (, , ) */ version: (, , |))",
+                vec!["true", "false"],
+            ),
+            // Nothing closed yet.
+            ("Config(\n    version: (|, , ", modes.clone()),
+            // The struct around such a tuple still names its fields.
+            (
+                "Config(version: (, , ), bytes: (, , , ), |)",
+                vec!["name", "pairs", "window"],
+            ),
+        ] {
+            let offset = marked.find('|').unwrap();
+            let content = marked.replacen('|', "", 1);
+            let position = ts_utils::byte_offset_to_position(
+                &content,
+                offset,
+                content[..offset].matches('\n').count(),
+            );
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content));
+
+            let completion = backend
+                .completion(CompletionParams {
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        position,
                     },
                     work_done_progress_params: WorkDoneProgressParams::default(),
                     partial_result_params: PartialResultParams::default(),

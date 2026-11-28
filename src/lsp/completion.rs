@@ -347,6 +347,135 @@ pub fn with_closed_delimiters(content: &str) -> Option<String> {
     Some(closed)
 }
 
+/// What an empty position is given by [`with_filled_positions`]: the shortest
+/// value there is.
+const PLACEHOLDER_VALUE: &str = "()";
+
+/// `content` with a value put in every position of a parenthesized value that
+/// has none yet, and `position` moved along with what was put in before it —
+/// or `None` when there is no such position other than the cursor's own.
+///
+/// The `(...)` offered for a tuple or a fixed-size array is the snippet
+/// `($1, $2, $3)`, and a tuple struct's is `Window(${1}, ${2}, ${3})`.
+/// Accepting one leaves `(|, , )`: the cursor in the first position, and
+/// nothing in the others until the user has tabbed through them. The grammar
+/// reads one missing value as the gap it is, but not two in a row, and not
+/// the `(, )` of a pair at all: the value is an `ERROR`, and so is what is
+/// around it. A completion asked for there — an enum's variants, a struct's
+/// snippet — found no tuple around the cursor, and offered the fields of the
+/// struct *around* the value instead.
+///
+/// An empty position is one a comma closes straight after the `(` or the comma
+/// before it, comments aside — and the last one of parentheses that have such
+/// a position, between its comma and the `)`, which is a trailing comma
+/// anywhere else. Each but the cursor's is given [`PLACEHOLDER_VALUE`], which
+/// leaves the grammar the one gap to read, where the value being completed
+/// goes.
+///
+/// Only parentheses holding values are filled in. Ones with a `name:` in them
+/// are a struct's, and a comma with nothing in front of it there is a field
+/// that was deleted, not a value still to come.
+pub fn with_filled_positions(content: &str, position: Position) -> Option<(String, Position)> {
+    use super::ts_utils;
+
+    /// A delimiter still open.
+    struct Open {
+        /// Whether it is a `(`.
+        parenthesis: bool,
+        /// Whether a `:` was seen directly inside it.
+        named: bool,
+        /// Whether it has an empty position, the cursor's own included.
+        has_empty: bool,
+        /// Where each of its empty positions ends, the cursor's own left out.
+        empty: Vec<usize>,
+    }
+
+    let cursor = ts_utils::position_to_byte_offset(content, position);
+    let masked = ts_utils::mask_for_grammar(content);
+    let bytes = masked.as_bytes();
+
+    // Where each empty position to fill in ends.
+    let mut empty = Vec::new();
+    let mut open: Vec<Open> = Vec::new();
+    // The last byte that isn't whitespace or in a comment, and where it ends.
+    let mut previous = (b' ', 0);
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = ts_utils::skip_comment_or_quoted(bytes, i) {
+            if bytes[i] != b'/' {
+                previous = (bytes[i], end);
+            }
+            i = end;
+            continue;
+        }
+        let byte = bytes[i];
+        if let Some(innermost) = open.last_mut().filter(|open| open.parenthesis) {
+            let closes_empty = match byte {
+                b',' => matches!(previous.0, b'(' | b','),
+                b')' => previous.0 == b',' && innermost.has_empty,
+                b':' => {
+                    innermost.named = true;
+                    false
+                }
+                _ => false,
+            };
+            if closes_empty {
+                innermost.has_empty = true;
+                if !(previous.1..=i).contains(&cursor) {
+                    innermost.empty.push(i);
+                }
+            }
+        }
+        match byte {
+            b'(' | b'[' | b'{' => open.push(Open {
+                parenthesis: byte == b'(',
+                named: false,
+                has_empty: false,
+                empty: Vec::new(),
+            }),
+            b')' | b']' | b'}' => {
+                if let Some(closed) = open.pop().filter(|closed| !closed.named) {
+                    empty.extend(closed.empty);
+                }
+            }
+            _ => {}
+        }
+        if !byte.is_ascii_whitespace() {
+            previous = (byte, i + 1);
+        }
+        i += 1;
+    }
+    // Parentheses nest, so the ones closed first were not the first opened.
+    empty.sort_unstable();
+    if empty.is_empty() {
+        return None;
+    }
+
+    let mut filled = String::with_capacity(content.len() + empty.len() * PLACEHOLDER_VALUE.len());
+    let mut written = 0;
+    for &end in &empty {
+        filled.push_str(&content[written..end]);
+        filled.push_str(PLACEHOLDER_VALUE);
+        written = end;
+    }
+    filled.push_str(&content[written..]);
+
+    // Only what went in before the cursor on its own line moves it. The
+    // placeholder is ASCII, so it is as long in UTF-16 units as in bytes.
+    let line_start = content[..cursor]
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    let before = empty
+        .iter()
+        .filter(|&&end| (line_start..cursor).contains(&end))
+        .count();
+    let moved = (before * PLACEHOLDER_VALUE.len()) as u32;
+    Some((
+        filled,
+        Position::new(position.line, position.character + moved),
+    ))
+}
+
 /// Determine what we're completing based on cursor position using tree-sitter
 fn get_completion_context(tree: &Tree, content: &str, position: Position) -> CompletionContext {
     use super::ts_utils;
@@ -396,11 +525,24 @@ fn inside_struct_body(node: &tree_sitter::Node, content: &str, position: Positio
 
 /// The position inside the parenthesized `node` that `cursor` is at: one past
 /// however many commas precede it.
+///
+/// A comma with no value in front of it — the one before the cursor in
+/// `(1, |, 3)` — is not a child of `node` but of an `ERROR` in it, and counts
+/// all the same.
 fn element_index(node: &tree_sitter::Node, cursor: usize) -> usize {
+    let commas = |node: &tree_sitter::Node| {
+        let mut walk = node.walk();
+        node.children(&mut walk)
+            .filter(|child| child.kind() == "," && child.end_byte() <= cursor)
+            .count()
+    };
     let mut walk = node.walk();
-    node.children(&mut walk)
-        .filter(|child| child.kind() == "," && child.end_byte() <= cursor)
-        .count()
+    let stray: usize = node
+        .children(&mut walk)
+        .filter(|child| child.is_error())
+        .map(|error| commas(&error))
+        .sum();
+    commas(node) + stray
 }
 
 /// The context for a cursor inside a struct's parentheses: the value position of
@@ -1162,6 +1304,79 @@ mod tests {
                 with_closed_delimiters(content).as_deref(),
                 closed,
                 "{content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_with_filled_positions() {
+        // `|` is the cursor, in the document and in what it is rewritten to.
+        for (marked, filled) in [
+            ("C(v: (|, , ))", Some("C(v: (|, (), ()))")),
+            ("C(v: (, |, ))", Some("C(v: ((), |, ()))")),
+            ("C(v: (, , |))", Some("C(v: ((), (), |))")),
+            ("C(v: (1, |, , ))", Some("C(v: (1, |, (), ()))")),
+            ("C(v: (Fa|, , ))", Some("C(v: (Fa|, (), ()))")),
+            // A pair has no two commas in a row, only a first position that
+            // is empty.
+            ("C(p: [(|, )])", Some("C(p: [(|, ())])")),
+            ("C(p: [(, |)])", Some("C(p: [((), |)])")),
+            ("C(w: W(|, ))", Some("C(w: W(|, ()))")),
+            // Only what goes in on the cursor's own line moves it.
+            (
+                "C(\n    v: (, , ),\n    w: (, |, ),\n)",
+                Some("C(\n    v: ((), (), ()),\n    w: ((), |, ()),\n)"),
+            ),
+            (
+                "C(n: \"é\", v: (, |, ))",
+                Some("C(n: \"é\", v: ((), |, ()))"),
+            ),
+            // A comment is not a value.
+            (
+                "C(v: (/* a */, // b\n |, ))",
+                Some("C(v: (/* a */(), // b\n |, ()))"),
+            ),
+            // The cursor's own position is the only empty one.
+            ("C(v: (|, 2, 3))", None),
+            ("C(v: (1, |))", None),
+            ("C(v: (|))", None),
+            // Positions of a tuple inside a tuple are filled in in order.
+            (
+                "C(v: (, (, |), ), w: (, ))",
+                Some("C(v: ((), ((), |), ()), w: ((), ()))"),
+            ),
+            // A trailing comma is no position, and neither is a field's
+            // missing value.
+            ("C(v: (1, 2, ), a: 1, |)", None),
+            ("C(v: [1, ], m: {1: 2, }, a: , |)", None),
+            // Nor is the place of a field that was deleted, in parentheses
+            // that name their fields.
+            ("C(, a: 1, , b: |)", None),
+            ("C(s: S(, a: 1, , ), b: |)", None),
+            ("C(s: S(, a: (, |), ))", Some("C(s: S(, a: ((), |), ))")),
+            // Brackets and braces hold no positions.
+            ("C(v: [, , ], m: {, , }, |)", None),
+            // Parentheses never closed are left as they are.
+            ("C(v: (, , |", None),
+            // Nothing in a string, a char or a comment counts.
+            ("C(n: \"(, , )\", c: ',', /* (, , ) */ | // (, , )\n)", None),
+            ("C(n: r#\"(, \"#, |)", None),
+        ] {
+            let split = |marked: &str| {
+                let offset = marked.find('|').unwrap();
+                let content = marked.replacen('|', "", 1);
+                let position = super::super::ts_utils::byte_offset_to_position(
+                    &content,
+                    offset,
+                    content[..offset].matches('\n').count(),
+                );
+                (content, position)
+            };
+            let (content, position) = split(marked);
+            assert_eq!(
+                with_filled_positions(&content, position),
+                filled.map(split),
+                "{marked:?}"
             );
         }
     }
