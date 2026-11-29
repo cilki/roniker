@@ -3400,7 +3400,7 @@ Document::new(content.to_string()),
         // Between two separators there is no word to find.
         assert_eq!(get_word_at_position(content, Position::new(0, 2)), None);
         // Nor is a number one, or anything past the end of the line.
-        assert_eq!(get_word_at_position("port: 8080", Position::new(0, 8)), None);
+        assert_eq!(get_word_at_position("port: 80", Position::new(0, 7)), None);
         assert_eq!(get_word_at_position("port", Position::new(0, 5)), None);
     }
 
