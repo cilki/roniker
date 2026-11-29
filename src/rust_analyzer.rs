@@ -90,8 +90,8 @@ pub(crate) enum StdShape {
     Text,
     /// An integer literal, bounded the way the primitive behind it is.
     Integer,
-    /// A struct of fields the analyzer has no definition of, so nothing beyond
-    /// "it is written as a struct" is checked.
+    /// A struct of fields the analyzer has no definition of. The LSP checks a
+    /// value written as one by deserializing it into the real type.
     Record,
 }
 
@@ -583,18 +583,19 @@ impl EnumVariant {
     }
 
     /// Whether a document naming `name` is naming this variant: its serialized
-    /// name (honoring `rename`/`rename_all`) or its Rust name, the latter also
-    /// matched case-insensitively.
+    /// name, honoring `rename`/`rename_all`, spelled exactly.
     ///
-    /// The case-insensitive fallback is deliberately lenient. A `rename_all`
-    /// convention the analyzer failed to record would otherwise turn every
-    /// variant in a correct document into an "unknown variant" error, and a
-    /// false error is worse than a missed one. This is the one place that
-    /// decides the question, so every feature answers it the same way.
+    /// That is the only name serde's derived deserializer matches a variant
+    /// by, and `ron` refuses anything else with "no such enum variant" — the
+    /// Rust name once a rename applies, and any other capitalization of either
+    /// (`production` for a `Production`). Accepting those here reported a
+    /// document the application cannot load as clean. Every `rename_all`
+    /// convention serde accepts is applied by [`rename_all_variant`], and serde
+    /// rejects any other at compile time, so there is no convention left for
+    /// a looser match to cover for. This is the one place that decides the
+    /// question, so every feature answers it the same way.
     pub fn accepts_name(&self, name: &str, container_rename_all: Option<&str>) -> bool {
-        self.name == name
-            || self.serialized_name(container_rename_all) == name
-            || self.name.eq_ignore_ascii_case(name)
+        self.serialized_name(container_rename_all) == name
     }
 }
 
@@ -641,17 +642,18 @@ impl TypeInfo {
         }
     }
 
+    /// Every field the type declares: a struct's own, or those of each of an
+    /// enum's variants in turn.
+    fn all_fields(&self) -> impl Iterator<Item = &FieldInfo> {
+        let (fields, variants) = match &self.kind {
+            TypeKind::Struct(fields) => (fields.as_slice(), &[][..]),
+            TypeKind::Enum(variants) => (&[][..], variants.as_slice()),
+        };
+        fields.iter().chain(variants.iter().flat_map(|v| &v.fields))
+    }
+
     pub fn find_field(&self, field_name: &str) -> Option<&FieldInfo> {
-        match &self.kind {
-            TypeKind::Struct(fields) => fields.iter().find(|f| f.name == field_name),
-            TypeKind::Enum(variants) => {
-                // Search through all variants' fields
-                variants
-                    .iter()
-                    .flat_map(|v| &v.fields)
-                    .find(|f| f.name == field_name)
-            }
-        }
+        self.all_fields().find(|f| f.name == field_name)
     }
 
     /// Find the variant that a document naming `variant_name` is referring to,
@@ -672,16 +674,13 @@ impl TypeInfo {
     /// (honoring rename/rename_all) or one of its aliases — see
     /// [`FieldInfo::accepts_name`].
     pub fn find_field_serialized(&self, field_name: &str) -> Option<&FieldInfo> {
-        let rename_all = self.rename_all.as_deref();
-        match &self.kind {
-            TypeKind::Struct(fields) => fields
-                .iter()
-                .find(|f| f.accepts_name(field_name, rename_all)),
-            TypeKind::Enum(variants) => variants
-                .iter()
-                .flat_map(|v| &v.fields)
-                .find(|f| f.accepts_name(field_name, None)),
-        }
+        // An enum's `rename_all` renames its variants, not their fields.
+        let rename_all = match self.kind {
+            TypeKind::Struct(_) => self.rename_all.as_deref(),
+            TypeKind::Enum(_) => None,
+        };
+        self.all_fields()
+            .find(|f| f.accepts_name(field_name, rename_all))
     }
 
     /// The fields serde accepts for this struct: `skip` fields are excluded,
@@ -965,12 +964,7 @@ impl RustAnalyzer {
         let mut errors = Vec::new();
 
         for type_info in self.type_cache.values() {
-            let fields: Vec<&FieldInfo> = match &type_info.kind {
-                TypeKind::Struct(fields) => fields.iter().collect(),
-                TypeKind::Enum(variants) => variants.iter().flat_map(|v| &v.fields).collect(),
-            };
-
-            for field in fields {
+            for field in type_info.all_fields() {
                 if let Some(unknown) = self.check_field_type_known(&field.type_name) {
                     errors.push((type_info.name.clone(), field.name.clone(), unknown));
                 }

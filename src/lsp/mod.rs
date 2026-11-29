@@ -127,6 +127,13 @@ fn order(a: Position, b: Position) -> (Position, Position) {
 /// `None` when the selection isn't a value and the document doesn't parse
 /// either: there is no tree to find the surrounding value in that the layout
 /// would accept.
+///
+/// Parsing the selected text on its own isn't enough to tell a whole value
+/// from part of one: a field's name (`host`), a struct's name in front of its
+/// parentheses (`DatabaseConfig`) or a piece of a word (`ho`) all parse as a
+/// value by themselves. Taken as one, each was laid out as itself and the
+/// request did nothing, so when the document parses the selection also has to
+/// be exactly one of its values.
 fn formatting_span(
     tree: &tree_sitter::Tree,
     content: &str,
@@ -136,17 +143,26 @@ fn formatting_span(
 ) -> Option<(usize, usize, Range)> {
     let selected = &content[start..end];
     let value = selected.trim();
-    if value.is_empty() || !ts_utils::parse(value).root_node().has_error() {
+    if value.is_empty() {
         return Some((start, end, range));
     }
+    let parses_alone = !ts_utils::parse(value).root_node().has_error();
     if tree.root_node().has_error() {
-        return None;
+        return parses_alone.then_some((start, end, range));
     }
 
     let value_start = start + (selected.len() - selected.trim_start().len());
+    let value_end = value_start + value.len();
     let mut node = tree
         .root_node()
-        .descendant_for_byte_range(value_start, value_start + value.len())?;
+        .descendant_for_byte_range(value_start, value_end)?;
+    if parses_alone
+        && node.start_byte() == value_start
+        && node.end_byte() == value_end
+        && !is_name(&node)
+    {
+        return Some((start, end, range));
+    }
     while !matches!(node.kind(), "struct" | "array" | "tuple" | "map") {
         node = node.parent()?;
     }
@@ -157,15 +173,23 @@ fn formatting_span(
     ))
 }
 
+/// True for the identifier naming a field (`host` in `host: "h"`) or a struct
+/// (`DatabaseConfig` in `DatabaseConfig(..)`): the grammar puts both first in
+/// their parent. A bare identifier written as a value, such as the enum
+/// variant in `level: Warn`, is not a name.
+fn is_name(node: &tree_sitter::Node) -> bool {
+    node.kind() == "identifier"
+        && node.parent().is_some_and(|parent| {
+            matches!(parent.kind(), "field" | "struct")
+                && parent.child(0).is_some_and(|first| first.id() == node.id())
+        })
+}
+
 /// Compute the tree-sitter Point (row + byte column) for a byte offset.
 fn byte_point(content: &str, byte_offset: usize, line: usize) -> tree_sitter::Point {
-    let line_start = content[..byte_offset]
-        .rfind('\n')
-        .map(|i| i + 1)
-        .unwrap_or(0);
     tree_sitter::Point {
         row: line,
-        column: byte_offset - line_start,
+        column: byte_offset - ts_utils::line_start(content, byte_offset),
     }
 }
 
@@ -436,7 +460,9 @@ impl LanguageServer for Backend {
             // exactly this content, and parsing a large file again costs more
             // than the layout itself.
             let indent = format::indent_unit(params.options.tab_size, params.options.insert_spaces);
-            let formatted = format::format_tree(&doc.tree, &doc.content, &indent);
+            let Some(formatted) = format::format_tree(&doc.tree, &doc.content, &indent) else {
+                return Ok(None);
+            };
 
             // The edit stops at the end of the last line, so the line break a
             // file ends with is kept rather than replaced — and the layout,
@@ -506,10 +532,7 @@ impl LanguageServer for Backend {
         // starts on, so a nested value closes at the column of the line that
         // opened it instead of at the left margin.
         let value_start = start + leading.len();
-        let line_start = doc.content[..value_start]
-            .rfind('\n')
-            .map_or(0, |newline| newline + 1);
-        let line = &doc.content[line_start..value_start];
+        let line = &doc.content[ts_utils::line_start(&doc.content, value_start)..value_start];
         let base = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
 
         // Lines end the way the document's do: a selection on one line has no
@@ -571,7 +594,7 @@ impl LanguageServer for Backend {
         let position = params.text_document_position.position;
         let new_name = params.new_name;
 
-        if !is_valid_identifier(&new_name) {
+        if !type_utils::is_identifier(&new_name) {
             return Err(tower_lsp_server::jsonrpc::Error::invalid_params(format!(
                 "'{}' is not a valid identifier",
                 new_name
@@ -669,16 +692,6 @@ fn field_name_node_at<'a>(
     Some(name_node)
 }
 
-/// Whether a proposed rename target is a valid RON identifier
-fn is_valid_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(c) if c.is_alphabetic() || c == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_alphanumeric() || c == '_')
-}
-
 fn create_location_response(
     source_file: &Option<PathBuf>,
     line: Option<usize>,
@@ -743,7 +756,7 @@ fn get_word_at_position(content: &str, position: Position) -> Option<String> {
     if start < end {
         let word: String = chars[start..end].iter().collect();
         // Only return identifiers (starts with a letter or underscore, not a number).
-        if is_valid_identifier(&word) {
+        if type_utils::is_identifier(&word) {
             return Some(word);
         }
     }
@@ -2498,7 +2511,32 @@ Document::new(content.to_string()),
         let mut analyzer = RustAnalyzer::with_root_type("Config");
         analyzer.add_type(TypeInfo {
             name: "Config".to_string(),
-            kind: TypeKind::Struct(vec![field("port", "Port"), field("shapes", "Vec<Shape>")]),
+            kind: TypeKind::Struct(vec![
+                field("port", "Port"),
+                field("shapes", "Vec<Shape>"),
+                field("levels", "Vec<Level>"),
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Level".to_string(),
+            kind: TypeKind::Enum(vec![
+                EnumVariant {
+                    name: "Info".to_string(),
+                    ..Default::default()
+                },
+                EnumVariant {
+                    name: "Custom".to_string(),
+                    fields: vec![field("verbosity", "u8")],
+                    ..Default::default()
+                },
+                EnumVariant {
+                    name: "Pair".to_string(),
+                    fields: vec![field("0", "Mode"), field("1", "Mode")],
+                    ..Default::default()
+                },
+            ]),
+            rename_all: Some("snake_case".to_string()),
             ..Default::default()
         });
         analyzer.add_type(TypeInfo {
@@ -2567,6 +2605,9 @@ Document::new(content.to_string()),
             ("Config(shapes: [Many([|])])", &modes),
             // A struct variant still takes its fields by name.
             ("Config(shapes: [Circle(|)])", &vec!["radius"]),
+            // A variant serde spells in lowercase is one all the same.
+            ("Config(levels: [custom(|)])", &vec!["verbosity"]),
+            ("Config(levels: [pair(|)])", &modes),
         ] {
             let offset = marked.find('|').unwrap();
             let content = marked.replacen('|', "", 1);
@@ -2849,6 +2890,46 @@ Document::new(content.to_string()),
             edits[0].range,
             Range::new(Position::new(0, 0), Position::new(0, 18))
         );
+    }
+
+    /// A document the layout leaves alone — one that doesn't parse — gets no
+    /// edit at all. The handler used to be handed the whole text back and
+    /// compare it with the text up to the end of the last line, which never
+    /// matched a file ending in a line break, so every format-on-save of a
+    /// half-typed document appended another blank line to it.
+    #[tokio::test]
+    async fn formatting_an_unparseable_document_is_a_no_op() {
+        let service = create_test_backend_with_analyzer(RustAnalyzer::new()).await;
+        let backend = service.inner();
+
+        for (name, content) in [
+            ("syntax error", "Config(\n    name: \"x\" \"y\",\n)\n"),
+            ("half typed", "Config(\n    port: 8080,\n    timeout: \n)\n"),
+            ("comment only", "// nothing here yet\n"),
+            ("crlf", "Config(\r\n    port: 80 80,\r\n)\r\n"),
+        ] {
+            let uri: Uri = format!("file:///test/{}.ron", name.replace(' ', "_"))
+                .parse()
+                .unwrap();
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content.to_string()));
+
+            let edits = backend
+                .formatting(DocumentFormattingParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    options: four_spaces(),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                edits, None,
+                "{name}: an unparseable document should produce no edit"
+            );
+        }
     }
 
     /// Both formatting requests indent the way the request's options ask. The
@@ -3636,15 +3717,62 @@ PostReference(
         );
     }
 
-    #[test]
-    fn test_is_valid_identifier() {
-        assert!(is_valid_identifier("name"));
-        assert!(is_valid_identifier("_private"));
-        assert!(is_valid_identifier("field2"));
-        assert!(!is_valid_identifier(""));
-        assert!(!is_valid_identifier("2fast"));
-        assert!(!is_valid_identifier("has space"));
-        assert!(!is_valid_identifier("has-dash"));
+    /// A field's name, a struct's name and a piece of a word each parse as a
+    /// value on their own, which used to be taken to mean the selection was
+    /// one: it was laid out as itself and nothing happened. Each is only part
+    /// of the value around it, so it is widened like any other partial
+    /// selection. A selection that really is one whole value is still laid
+    /// out on its own.
+    #[tokio::test]
+    async fn test_range_formatting_widens_a_name_or_part_of_a_word() {
+        let service = create_test_backend_with_analyzer(RustAnalyzer::new()).await;
+        let backend = service.inner();
+        let url = "file:///test.ron".parse::<Uri>().unwrap();
+        let content = "Post(\n    author: User(\n      id:1,\n            name:\"Bob\",\n    ),\n    tags: [\"a\",   \"b\"],\n    level: Warn,\n)\n";
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: url.clone(),
+                    language_id: "ron".to_string(),
+                    version: 1,
+                    text: content.to_string(),
+                },
+            })
+            .await;
+        let format = async |range| {
+            backend
+                .range_formatting(DocumentRangeFormattingParams {
+                    text_document: TextDocumentIdentifier { uri: url.clone() },
+                    range,
+                    options: four_spaces(),
+                    work_done_progress_params: Default::default(),
+                })
+                .await
+                .unwrap()
+        };
+
+        let user = Some(vec![TextEdit {
+            range: Range::new(Position::new(1, 12), Position::new(4, 5)),
+            new_text: "User(\n        id: 1,\n        name: \"Bob\",\n    )".to_string(),
+        }]);
+        // The `start..end` columns of `line`.
+        let on =
+            |line, start, end| Range::new(Position::new(line, start), Position::new(line, end));
+        for (what, range) in [
+            ("a field name", on(3, 12, 16)),
+            ("part of a field name", on(3, 12, 15)),
+            ("a struct name", on(1, 12, 16)),
+        ] {
+            assert_eq!(format(range).await, user, "{what}");
+        }
+
+        // A whole value is formatted as it is, and these are formatted already.
+        for (what, range) in [
+            ("a string element", on(5, 11, 14)),
+            ("a bare variant", on(6, 11, 15)),
+        ] {
+            assert_eq!(format(range).await, None, "{what}");
+        }
     }
 
     #[test]

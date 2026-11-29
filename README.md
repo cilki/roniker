@@ -192,7 +192,9 @@ Opening a RON file matched by the pattern above gets you:
     on the struct's name — or at the value's first character when the struct is
     written without one
   - `unknown-variant` - the value names something the enum the field expects has
-    no variant for
+    no variant for. Variant names are compared exactly, the way serde compares
+    them, so `production` for a `Production` variant is reported, with the
+    right spelling as its "did you mean"
   - `type-mismatch` - the value doesn't fit the type the field is declared as.
     That is a primitive of the wrong shape, e.g. a string where a `u16` is
     expected, or an integer the field's type can't hold (`port: -1` for a
@@ -222,11 +224,17 @@ Opening a RON file matched by the pattern above gets you:
     inside are not `Configuration`'s fields gone wrong. Mind the code if you
     filter by it: a message reading *unknown type* or *unknown variant* is
     still tagged `type-mismatch`, not `unknown-type` or `unknown-variant`.
-    Lastly it is the three ways a tuple or fixed-size array field can go wrong,
+    Lastly it is the four ways a tuple or fixed-size array field can go wrong,
     for which see [Tuples and arrays](#tuples-and-arrays) below: the bracket
-    spelling (`[u32; 3] is written as a tuple, not an array`), the wrong number
-    of elements (`expected 3 elements for [u32; 3], got 2`), and an element
-    that doesn't fit the type its position declares, reported on that element.
+    spelling (`[u32; 3] is written as a tuple, not an array`), a name in front
+    of the parentheses (`(String, u16) is written as a tuple, without a name,
+    not as Pair(..)`), the wrong number of elements (`expected 3 elements for
+    [u32; 3], got 2`), and an element that doesn't fit the type its position
+    declares, reported on that element. A tuple struct (`struct Route(String,
+    u32)`, written `Route("a", 1)` or `("a", 1)`) and a tuple variant's payload
+    are held to the same two checks (`expected 2 elements for Route, got 1`,
+    `expected 2 elements for variant 'Rect', got 3`); fewer values are accepted
+    only where serde has a `#[serde(default)]` to fill the rest in from.
   - `unknown-type` - a field's declared type was never registered with the
     analyzer, which usually means the build script is missing a source file.
     This is about the *declaration*; a value naming a type nobody registered is
@@ -236,7 +244,10 @@ Opening a RON file matched by the pattern above gets you:
 - code actions:
   - *Add N required fields* and *Add all N missing fields* on the root value,
     for structs and for enum variants alike. An enum root's titles name the
-    variant the fields belong to: *Add all 2 missing fields to Prod*. Each
+    variant the fields belong to: *Add all 2 missing fields to Prod*. *Add
+    all* is only offered when it adds more than *Add required* does: when
+    every missing field is required, the two would make the same edit and
+    only *Add N required fields* is listed. Each
     field is filled in with a value `ron` will read, which for the types of
     [Standard-library types](#standard-library-types) is the spelling listed
     there: `""` for a `PathBuf`, `1` for a `NonZeroU32`,
@@ -289,14 +300,20 @@ is given, so no build script can register a `PathBuf`. These are understood by
 name instead, by the RON spelling serde reads each one from:
 
 - written as a string: `PathBuf`, `Path`, `OsString`, `OsStr`, `IpAddr`,
-  `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, `SocketAddrV4`, `SocketAddrV6`
+  `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, `SocketAddrV4`, `SocketAddrV6`. An
+  address is also held to its type's syntax, the way `ron` parses it:
+  `"127.0.0.1"` is an `IpAddr` but not a `SocketAddr`, so it is reported as
+  `"127.0.0.1" is not a valid SocketAddr`
 - written as an integer: the `NonZero` family, under both the `NonZeroU32` and
   the `NonZero<u32>` spelling. A `0` in an *unsigned* one is reported as out of
   range, which is what `ron` does with it; a `0` in a signed one is refused by
   `ron` too but is not reported
 - written as a struct of their own: `Duration` as `(secs: 0, nanos: 0)` and
-  `SystemTime` as `(secs_since_epoch: 0, nanos_since_epoch: 0)`. The fields
-  inside those are not checked
+  `SystemTime` as `(secs_since_epoch: 0, nanos_since_epoch: 0)`. Such a value
+  is deserialized into the real type to check it, so a missing or misspelled
+  field, a field of the wrong type, a `{..}` map, or another struct's name in
+  front of the parentheses is reported the way `ron` reports it (``invalid
+  Duration: Unexpected missing field named `nanos` ``)
 - written as an array of their elements: `VecDeque<T>`, `LinkedList<T>`,
   `BinaryHeap<T>`, alongside the `Vec<T>`, `HashSet<T>` and `BTreeSet<T>`
   already handled
@@ -325,7 +342,8 @@ RON writes a Rust tuple and a fixed-size array **both** as a parenthesized
 tuple. Brackets belong to the types whose length the value decides — `Vec`,
 slices, `HashSet`, `BTreeSet` — and `ron` refuses them for the other two, so a
 `(String, u16)` field is written `("a", 2)` and a `[u32; 3]` field is written
-`(1, 2, 3)`, not `[1, 2, 3]`.
+`(1, 2, 3)`, not `[1, 2, 3]`. Nor does either take a name: `Pair("a", 2)` is
+a tuple struct, and `ron` refuses it at the name whatever is inside.
 
 The server follows `ron` here. A field declared as either gets its arity and
 each of its positions checked against the type that position declares, and a
@@ -381,7 +399,9 @@ your application will deserialize:
   `rename(deserialize = "...")` form is read too, since that's the direction a
   config file travels. A renamed field written under its Rust name is reported
   as `unknown-field`, suggesting the serde name: serde ignores that key, so the
-  value never reaches your application.
+  value never reaches your application. A renamed enum variant written under its
+  Rust name is reported as `unknown-variant` the same way, since `ron` refuses
+  it outright.
 - `#[serde(alias = "...")]` names are accepted alongside the primary one — on a
   struct field. An alias on an *enum variant* is dropped by the analyzer, so the
   `mode: production` serde accepts for an aliased `Prod` is reported as

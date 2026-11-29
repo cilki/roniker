@@ -80,10 +80,7 @@ pub fn generate_respell_actions(diagnostics: &[Diagnostic], url: &Uri) -> Vec<Co
 /// a plain identifier, and as a raw identifier (`r#max-retries`) otherwise —
 /// the only way RON can spell a serde name such as a kebab-case rename.
 fn ron_identifier(name: &str) -> String {
-    let mut chars = name.chars();
-    let plain = chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
-        && chars.all(|c| c.is_alphanumeric() || c == '_');
-    if plain {
+    if super::type_utils::is_identifier(name) {
         name.to_string()
     } else {
         format!("r#{name}")
@@ -114,8 +111,7 @@ pub fn generate_remove_field_actions(
             continue;
         }
 
-        let offset = ts_utils::position_to_byte_offset(content, diag.range.start);
-        let Some(node) = tree.root_node().descendant_for_byte_range(offset, offset) else {
+        let Some(node) = ts_utils::node_at_position(tree, content, diag.range.start) else {
             continue;
         };
         let Some(field_node) = ts_utils::innermost_of_kind(tree, node, "field") else {
@@ -407,10 +403,7 @@ impl<'a> NestedWalk<'a> {
         // would credit it with field names belonging to a nested type, which is
         // how a required field could be considered present because something
         // nested inside it happened to share its name.
-        let present: std::collections::HashSet<&str> = ts_utils::struct_fields(value)
-            .iter()
-            .filter_map(|field| ts_utils::field_name(field, self.content))
-            .collect();
+        let present = ts_utils::struct_field_names(value, self.content);
         let present = |name: &str| present.contains(name);
 
         // A container `#[serde(default)]` fills in whatever is absent, so none
@@ -419,11 +412,18 @@ impl<'a> NestedWalk<'a> {
             true => Vec::new(),
             false => super::type_utils::missing_required_fields(&target.fields, present),
         };
-        let all = match offer_all {
+        let all: Vec<_> = match offer_all {
             true => super::type_utils::missing_fields(&target.fields, present)
                 .cloned()
                 .collect(),
             false => Vec::new(),
+        };
+        // The required fields are a subset of the missing ones, so when there
+        // are as many of each the two actions would make the very same edit.
+        // Offering both just puts two indistinguishable entries in the menu.
+        let all = match all.len() == required.len() {
+            true => Vec::new(),
+            false => all,
         };
         let suffix = match target.path.is_empty() {
             true => String::new(),
@@ -535,15 +535,12 @@ fn generate_explicit_type_actions(
         ));
     }
 
-    let Some(fields) = type_info.fields() else {
+    if type_info.fields().is_none() {
         return actions;
-    };
-    let rename_all = type_info.rename_all.as_deref();
+    }
     for field_node in ts_utils::struct_fields(&main_value) {
         if let Some(field_name) = ts_utils::field_name(&field_node, content)
-            && let Some(field) = fields
-                .iter()
-                .find(|f| f.accepts_name(field_name, rename_all))
+            && let Some(field) = type_info.find_field_serialized(field_name)
             && let Some(value_node) = ts_utils::field_value(&field_node)
             && value_node.kind() == "struct"
             && ts_utils::struct_name(&value_node, content).is_none()
@@ -860,7 +857,7 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
     // generator exists to avoid — and nor are `SocketAddr()` or `Duration()`.
     // Asked only once the analyzer has been, so a workspace type sharing a name
     // with one of them keeps its own constructor.
-    let unresolved = || match super::type_utils::std_type(&clean) {
+    let unresolved = || match crate::rust_analyzer::std_type(&clean) {
         Some(std) => std.placeholder.to_string(),
         None => opaque(),
     };
@@ -1944,16 +1941,10 @@ mod tests {
         let actions = missing_field_actions(content, &root, &analyzer);
         assert_eq!(
             actions,
-            vec![
-                (
-                    "Add 2 required fields".to_string(),
-                    "Cfg(\n    mode: Dev,\n    owner: UserId(0),\n)".to_string(),
-                ),
-                (
-                    "Add all 2 missing fields".to_string(),
-                    "Cfg(\n    mode: Dev,\n    owner: UserId(0),\n)".to_string(),
-                ),
-            ]
+            vec![(
+                "Add 2 required fields".to_string(),
+                "Cfg(\n    mode: Dev,\n    owner: UserId(0),\n)".to_string(),
+            )]
         );
 
         for (title, fixed) in actions {
@@ -2022,6 +2013,51 @@ mod tests {
         analyzer: &RustAnalyzer,
     ) -> Vec<(String, String)> {
         missing_field_actions_in(content, type_info, analyzer, WHOLE_DOCUMENT)
+    }
+
+    /// "Add all missing fields" is only worth offering when it adds something
+    /// "Add required fields" doesn't. When every missing field is required the
+    /// two made the same edit, and the menu showed the fix twice under two
+    /// titles. With an optional field missing too, both stay on offer.
+    #[test]
+    fn test_add_all_is_not_offered_when_it_adds_only_the_required_fields() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let root = TypeInfo {
+            name: "Cfg".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("port", "u16"),
+                field("host", "String"),
+                field("timeout", "Option<u64>"),
+            ]),
+            ..Default::default()
+        };
+        let analyzer = RustAnalyzer::new();
+        let titles = |content: &str| -> Vec<String> {
+            missing_field_actions(content, &root, &analyzer)
+                .into_iter()
+                .map(|(title, _)| title)
+                .collect()
+        };
+
+        // Only required fields are missing: one action.
+        assert_eq!(
+            titles("Cfg(\n    timeout: None,\n)"),
+            vec!["Add 2 required fields"]
+        );
+        // An optional field is missing as well: both, since they now differ.
+        assert_eq!(
+            titles("Cfg(\n)"),
+            vec!["Add 2 required fields", "Add all 3 missing fields"]
+        );
+        // Only an optional field is missing: just the "all" action.
+        assert_eq!(
+            titles("Cfg(\n    port: 1,\n    host: \"\",\n)"),
+            vec!["Add all 1 missing field"]
+        );
     }
 
     /// [`missing_field_actions`] for an editor asking about `range` only.

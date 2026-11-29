@@ -1,11 +1,12 @@
 use super::type_utils::{
     ARRAY_WRAPPERS, MAP_WRAPPERS, TRANSPARENT_WRAPPERS, closest_name, extract_inner_type,
-    is_custom_type, is_primitive_type, is_wrapped_by, map_entry_types, matching_field,
+    is_custom_type, is_identifier, is_wrapped_by, map_entry_types, matching_field,
     missing_required_fields, normalize_type, short_name, single_value_wrapped_type,
     tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{
-    FieldInfo, IntegerBounds, RustAnalyzer, StdShape, TypeInfo, TypeKind, integer_bounds, std_type,
+    FieldInfo, IntegerBounds, RustAnalyzer, StdShape, TypeInfo, TypeKind, integer_bounds,
+    is_primitive, std_type,
 };
 use ron::Value;
 use std::borrow::Cow;
@@ -222,7 +223,8 @@ fn validate_struct_node(
         return diagnostics;
     }
     // Tuple/newtype structs and variants have positional fields ("0", "1", ...)
-    // — named-field validation doesn't apply to them.
+    // and are checked by [`validate_positional_values`] instead; what is left
+    // here is a struct that declares no fields at all, with nothing to check.
     if expected.fields.iter().all(|(_, f)| f.is_positional()) {
         return diagnostics;
     }
@@ -481,9 +483,10 @@ fn tree_satisfies(node: &tree_sitter::Node, content: &str, declared: &str) -> bo
     // literal's kind: the tree already knows whether the `String` or `PathBuf`
     // field holds a string. The integer ones fall through to the
     // `integer` arm below, which has the range the literal must fit, and the
-    // record ones to the full check.
+    // record ones to the full check. An address is a string with a syntax of
+    // its own, which only the full check reads.
     if std_type(declared).map(|std| std.shape) == Some(StdShape::Text) {
-        return node.kind() == "string";
+        return node.kind() == "string" && address_parser(declared).is_none();
     }
 
     match (node.kind(), declared) {
@@ -782,27 +785,196 @@ fn validate_tuple_value(
                 "{field_type} is written as a tuple, not an array"
             )));
         }
+        // A name in front of the parentheses makes it a tuple struct, and
+        // `ron` refuses one for a tuple or a fixed-size array at the name
+        // ("Expected opening `(`"), whatever is inside. Neither the grammar,
+        // which calls it a `struct`, nor `ron::Value`, which drops the name and
+        // keeps the elements, tells the two apart, so `Pair(300, 4)` for a
+        // `(u8, String)` passed as clean, elements and all.
+        "struct" => {
+            let name = super::ts_utils::struct_name(value_node, content)?;
+            return Some(mismatch(format!(
+                "{field_type} is written as a tuple, without a name, not as {name}(..)"
+            )));
+        }
         _ => return None,
     };
 
-    if elements.len() != element_types.len() {
-        return Some(mismatch(format!(
-            "expected {} element{} for {field_type}, got {}",
-            element_types.len(),
-            if element_types.len() == 1 { "" } else { "s" },
-            elements.len()
-        )));
+    Some(validate_elements(
+        value_node,
+        content,
+        field_type,
+        &elements,
+        element_types,
+        element_types.len(),
+        analyzer,
+    ))
+}
+
+/// Check the `values` written inside `node` against the `types` its positions
+/// declare: by count first — no more than `types`, and no fewer than
+/// `required` — and then value by value against the type of its position.
+/// `label` names the type in the count message.
+fn validate_elements(
+    node: &tree_sitter::Node,
+    content: &str,
+    label: &str,
+    values: &[tree_sitter::Node],
+    types: &[&str],
+    required: usize,
+    analyzer: &RustAnalyzer,
+) -> Vec<Diagnostic> {
+    if values.len() > types.len() || values.len() < required {
+        let expected = match required {
+            r if r == types.len() => r.to_string(),
+            0 => format!("at most {}", types.len()),
+            r => format!("{r} to {}", types.len()),
+        };
+        return vec![type_mismatch(
+            node,
+            content,
+            &format!(
+                "expected {expected} element{} for {label}, got {}",
+                if types.len() == 1 { "" } else { "s" },
+                values.len()
+            ),
+        )];
     }
 
-    Some(
-        elements
+    values
+        .iter()
+        .zip(types)
+        .flat_map(|(value, declared)| validate_typed_value(value, content, declared, analyzer))
+        .collect()
+}
+
+/// Whether `fields` are those of a tuple or newtype struct or variant: named by
+/// position (`"0"`, `"1"`, ...) and written as values in order. A struct that
+/// declares no fields at all is not one — it has nothing to be positional.
+fn is_positional(fields: &[(String, FieldInfo)]) -> bool {
+    !fields.is_empty() && fields.iter().all(|(_, f)| f.is_positional())
+}
+
+/// Check the value written for a tuple struct (`Route("a", 80)`, `("a", 80)`)
+/// or a tuple variant's payload (`Rect(1, 2)`) against the positional `fields`
+/// it declares, through [`validate_elements`] like a Rust tuple.
+///
+/// `ron` refuses a value with more elements than the type declares ("Expected
+/// closing `)`") and one with fewer ("Expected tuple struct Route with 2
+/// elements but found one element instead") — fewer is fine only where serde
+/// has a default to fill the rest in from: a container-level
+/// `#[serde(default)]`, or a `#[serde(default)]` on each position left out.
+/// `label` names the type or variant in the message.
+///
+/// Values written as named fields are refused, the way `ron` refuses them,
+/// with one exception: `#![enable(unwrap_variant_newtypes)]` lets a newtype
+/// *variant* holding a struct (`V(Inner)`) be written `V(a: 1)` for
+/// `V(Inner(a: 1))`, so `is_variant` asks for that spelling to be accepted —
+/// and checked against the fields of the struct it stands for. A payload the
+/// grammar could not parse (see #203) is left alone, since the values it
+/// would count are not the ones written.
+fn validate_positional_values(
+    node: &tree_sitter::Node,
+    content: &str,
+    label: &str,
+    is_variant: bool,
+    fields: &[(String, FieldInfo)],
+    has_default: bool,
+    analyzer: &RustAnalyzer,
+) -> Vec<Diagnostic> {
+    use super::ts_utils;
+
+    let values = match node.kind() {
+        "struct" => {
+            if !ts_utils::struct_fields(node).is_empty() {
+                if is_variant && let [(_, field)] = fields {
+                    match unwrapped_newtype_struct(&field.type_name, analyzer) {
+                        Unwrapped::Struct(inner) => {
+                            let expected = ExpectedStruct {
+                                fields: analyzer.effective_fields(inner),
+                                allow_unknown_fields: inner.has_unresolved_flatten(analyzer),
+                                has_default: inner.has_default,
+                                variant: None,
+                                at_root: false,
+                            };
+                            return validate_struct_node(node, content, &expected, analyzer);
+                        }
+                        // Not something this analyzer can look inside, so
+                        // there is nothing to hold the fields to.
+                        Unwrapped::Unknown => return Vec::new(),
+                        Unwrapped::NotAStruct => {}
+                    }
+                }
+                let how = if fields.len() == 1 {
+                    "its value alone"
+                } else {
+                    "its values in order"
+                };
+                return vec![type_mismatch(
+                    node,
+                    content,
+                    &format!("{label} is written with {how}, not with named fields"),
+                )];
+            }
+            ts_utils::struct_values(node, content)
+        }
+        "tuple" => ts_utils::tuple_elements(node),
+        "unit" => Vec::new(),
+        // A literal, an array or a map: the surface check reports it by shape.
+        _ => return Vec::new(),
+    };
+    let mut cursor = node.walk();
+    if node.children(&mut cursor).any(|child| child.is_error()) {
+        return Vec::new();
+    }
+
+    // The fewest values serde accepts: up to the last position it has no
+    // default for.
+    let required = if has_default {
+        0
+    } else {
+        fields
             .iter()
-            .zip(element_types)
-            .flat_map(|(element, declared)| {
-                validate_typed_value(element, content, declared, analyzer)
-            })
-            .collect(),
-    )
+            .rposition(|(_, f)| !f.has_default)
+            .map_or(0, |last| last + 1)
+    };
+    let types: Vec<&str> = fields.iter().map(|(_, f)| f.type_name.as_str()).collect();
+    validate_elements(node, content, label, &values, &types, required, analyzer)
+}
+
+/// What a newtype variant's single position holds, as far as writing its
+/// payload with named fields is concerned.
+enum Unwrapped<'a> {
+    /// A struct with named fields, whose fields the payload may spell out.
+    Struct(&'a TypeInfo),
+    /// A type the analyzer has no definition of.
+    Unknown,
+    /// Anything else: a primitive, a collection, an enum, a tuple struct.
+    NotAStruct,
+}
+
+/// The struct `type_name` holds once any `Option` and transparent wrappers
+/// (`Box`, `Rc`, ...) are looked through — `ron` sees through both when it
+/// unwraps a variant's newtype — for [`validate_positional_values`].
+fn unwrapped_newtype_struct<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> Unwrapped<'a> {
+    let mut clean = normalize_type(type_name).into_owned();
+    while let Some(inner) = single_value_wrapped_type(&clean) {
+        clean = inner.to_string();
+    }
+    if !is_custom_type(&clean) {
+        return Unwrapped::NotAStruct;
+    }
+    match analyzer.get_type_info(&clean) {
+        None => Unwrapped::Unknown,
+        Some(inner) => match inner.kind {
+            TypeKind::Struct(_)
+                if !inner.unit && !is_positional(&analyzer.effective_fields(inner)) =>
+            {
+                Unwrapped::Struct(inner)
+            }
+            _ => Unwrapped::NotAStruct,
+        },
+    }
 }
 
 /// The "unknown variant" diagnostic for a name the enum `type_info` does not
@@ -847,10 +1019,22 @@ fn validate_node_with_type_info<'a>(
             if let Some(diagnostic) = struct_spelling_error(node, content, type_info) {
                 return vec![diagnostic];
             }
+            // The names serde accepts: serialized names, `skip` excluded,
+            // `flatten` expanded when the analyzer can resolve the target.
+            let fields = analyzer.effective_fields(type_info);
+            if is_positional(&fields) {
+                return validate_positional_values(
+                    node,
+                    content,
+                    short_name(&type_info.name),
+                    false,
+                    &fields,
+                    type_info.has_default,
+                    analyzer,
+                );
+            }
             let expected = ExpectedStruct {
-                // The names serde accepts: serialized names, `skip` excluded,
-                // `flatten` expanded when the analyzer can resolve the target.
-                fields: analyzer.effective_fields(type_info),
+                fields,
                 allow_unknown_fields: type_info.has_unresolved_flatten(analyzer),
                 has_default: type_info.has_default,
                 variant: None,
@@ -978,17 +1162,16 @@ fn validate_enum_node(
 
     // A tuple variant's fields are named by position ("0", "1", ...), so they
     // are matched to the payload values in order rather than by name.
-    if expected.iter().all(|(_, f)| f.is_positional()) {
-        let mut diagnostics = Vec::new();
-        for (value_node, (_, field)) in payload.iter().zip(&expected) {
-            diagnostics.extend(validate_typed_value(
-                value_node,
-                content,
-                &field.type_name,
-                analyzer,
-            ));
-        }
-        return diagnostics;
+    if is_positional(&expected) {
+        return validate_positional_values(
+            node,
+            content,
+            &format!("variant '{}'", named.name),
+            true,
+            &expected,
+            type_info.has_default,
+            analyzer,
+        );
     }
 
     let expected = ExpectedStruct {
@@ -1021,9 +1204,20 @@ fn check_declared_type(
         // `()`, so the shape check below would answer "got ()" for a value
         // that contains no parentheses at all. Name what was written instead.
         if matches!(value, Value::Unit)
-            && let Some(name) = value_text.map(str::trim).filter(|t| is_bare_name(t))
+            && let Some(name) = value_text.map(str::trim).filter(|t| is_identifier(t))
         {
             return bare_name_mismatch(name, expected_type);
+        }
+        // Only a value written as a struct is read as the record; any other
+        // shape keeps the plainer "expected Duration, got string" below. A
+        // workspace type sharing the name keeps its own meaning, as it does
+        // everywhere else; only std's own `Duration` is std's to judge.
+        if let Some(text) = value_text
+            && matches!(value, Value::Map(_))
+            && analyzer.get_type_info(expected_type).is_none()
+            && let Some(tail) = std_record_mismatch(&normalize_type(expected_type), text, value)
+        {
+            return Some(tail);
         }
         return check_type_mismatch(value, expected_type);
     }
@@ -1036,7 +1230,7 @@ fn check_declared_type(
     // quote — even when a `(` turns up further in, inside an element or the
     // string, so what comes before that paren is no name.
     let head = trimmed.split('(').next().unwrap_or("").trim();
-    let named = if is_bare_name(head.strip_prefix("r#").unwrap_or(head)) {
+    let named = if is_identifier(head.strip_prefix("r#").unwrap_or(head)) {
         head
     } else {
         ""
@@ -1044,7 +1238,7 @@ fn check_declared_type(
 
     // A name that could be a type or a variant is resolved against the
     // analyzer; anything else (`42`, `"x"`) is judged by its shape below.
-    if !named.is_empty() && !is_primitive_type(named) {
+    if !named.is_empty() && !is_primitive(named) {
         // The declared type resolves here: [`validate_nested_value`] runs
         // first and reports an unresolvable one itself, which stops this check
         // from running at all.
@@ -1098,16 +1292,6 @@ fn check_declared_type(
     Some(format!("expected {}, got {}", expected_type, found))
 }
 
-/// Whether `text` is a lone identifier, the way RON writes a unit variant or a
-/// unit struct's name.
-fn is_bare_name(text: &str) -> bool {
-    let mut chars = text.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_alphabetic() || c == '_')
-        && chars.all(|c| c.is_alphanumeric() || c == '_')
-}
-
 /// What is wrong with the bare name `name` written for the non-custom type
 /// `expected_type`, worded as the tail of a "Type mismatch: ..." message.
 ///
@@ -1126,6 +1310,38 @@ fn bare_name_mismatch(name: &str, expected_type: &str) -> Option<String> {
         String::new()
     };
     Some(format!("expected {clean_type}, got '{name}'{hint}"))
+}
+
+/// What is wrong with `text`, the value written for the standard-library
+/// record type `clean` (`Duration`, `SystemTime`), worded as the tail of a
+/// "Type mismatch: ..." message. `None` when `clean` is no such type, or the
+/// value is one.
+///
+/// The analyzer has no definition of these to walk field by field, but the
+/// types themselves are right here: deserializing the value into the real one
+/// is exactly what the application will do, so it decides. A missing `nanos`,
+/// a misspelled field, a string for `secs`, a `{..}` map or a value naming
+/// some other struct all came back clean and then failed to load.
+///
+/// The wording is taken from deserializing the parsed `value` where that fails
+/// too, since it names what was found (`Expected u64 but found the floating
+/// point number `1.5` instead`) where reading the text stops at the first
+/// character it can't use (`Expected comma`). Only the text sees the struct's
+/// name and its brackets, though, so that is the fallback.
+fn std_record_mismatch(clean: &str, text: &str, value: &Value) -> Option<String> {
+    fn mismatch<T: serde::de::DeserializeOwned>(text: &str, value: &Value) -> Option<String> {
+        let error = ron::from_str::<T>(text).err()?;
+        Some(match value.clone().into_rust::<T>() {
+            Err(from_value) => from_value.to_string(),
+            Ok(_) => error.code.to_string(),
+        })
+    }
+    let reason = match clean {
+        "Duration" => mismatch::<std::time::Duration>(text, value),
+        "SystemTime" => mismatch::<std::time::SystemTime>(text, value),
+        _ => None,
+    }?;
+    Some(format!("invalid {clean}: {reason}"))
 }
 
 /// What a bare RON literal is, named the way a "got ..." message wants it.
@@ -1262,6 +1478,14 @@ fn check_type_mismatch(value: &Value, expected_type: &str) -> Option<String> {
         Value::String(_) if std_shape != Some(StdShape::Text) => {
             return Some(format!("expected {}, got string", display_type));
         }
+        // An address is a string `ron` hands to the type's `FromStr`, and a
+        // document whose string doesn't parse fails to load ("invalid IP
+        // address syntax") however much it looks like a string field.
+        Value::String(text) => {
+            return address_parser(&clean_type)
+                .filter(|accepts| !accepts(text))
+                .map(|_| format!("\"{text}\" is not a valid {display_type}"));
+        }
         Value::Seq(_) => {
             if is_wrapped_by(&clean_type, &ARRAY_WRAPPERS) {
                 // [`validate_nested_value`] walks a `Vec` or a set written as
@@ -1312,6 +1536,25 @@ fn check_type_mismatch(value: &Value, expected_type: &str) -> Option<String> {
     }
 
     None
+}
+
+/// Whether a string is a valid value of the address type `clean` — an
+/// already-normalized name — or `None` when `clean` is no address type.
+///
+/// serde reads these from a human-readable format through the type's own
+/// `FromStr`, so that is what decides: `"127.0.0.1"` is an `IpAddr` but not a
+/// `SocketAddr`, and `"[::1]:80"` a `SocketAddr` but not an `IpAddr`.
+fn address_parser(clean: &str) -> Option<fn(&str) -> bool> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    Some(match clean {
+        "IpAddr" => |s| s.parse::<IpAddr>().is_ok(),
+        "Ipv4Addr" => |s| s.parse::<Ipv4Addr>().is_ok(),
+        "Ipv6Addr" => |s| s.parse::<Ipv6Addr>().is_ok(),
+        "SocketAddr" => |s| s.parse::<SocketAddr>().is_ok(),
+        "SocketAddrV4" => |s| s.parse::<SocketAddrV4>().is_ok(),
+        "SocketAddrV6" => |s| s.parse::<SocketAddrV6>().is_ok(),
+        _ => return None,
+    })
 }
 
 /// Where to report a syntax error: the span RON failed in, translated into LSP
@@ -2413,6 +2656,21 @@ mod tests {
             ("(String, u16)", "5", "got number"),
             ("(String, u16)", r#""x""#, "got string"),
             ("(String, u16)", r#"(host: "h")"#, "got map/struct"),
+            // A name makes it a tuple struct, which `ron` refuses at the name
+            // however well the elements fit — and `ron::Value`, dropping the
+            // name, used to let through whatever elements it held.
+            (
+                "(String, u16)",
+                r#"Pair("a", 2)"#,
+                "written as a tuple, without a name, not as Pair(..)",
+            ),
+            (
+                "(String, u16)",
+                "Pair(300, 4)",
+                "written as a tuple, without a name, not as Pair(..)",
+            ),
+            ("[u32; 2]", "Pair()", "not as Pair(..)"),
+            ("Vec<(String, u16)>", r#"[Pair("a", 1)]"#, "not as Pair(..)"),
             // A wrapper around a composite is seen through to it.
             (
                 "Vec<(String, u16)>",
@@ -2674,6 +2932,171 @@ mod tests {
             assert!(
                 !errors.iter().any(|m| m.contains("Unknown type")),
                 "{literal} in {type_name} is a std type, not an unknown one: {errors:?}"
+            );
+        }
+    }
+
+    /// A `Duration` or `SystemTime` is written as the struct serde gives it,
+    /// and its fields used to go unchecked: any parenthesized value passed, so
+    /// a document missing `nanos` looked clean and then failed to load. Every
+    /// verdict below is the one `ron` 0.12 gives deserializing the real type.
+    #[test]
+    fn test_std_record_fields_are_held_to_the_real_type() {
+        for (type_name, literal) in [
+            ("Duration", "(secs: 5, nanos: 0)"),
+            ("Duration", "Duration(secs: 5, nanos: 0)"),
+            ("Duration", "(nanos: 1, secs: 2)"),
+            ("std::time::Duration", "(secs: 5, nanos: 0)"),
+            ("SystemTime", "(secs_since_epoch: 5, nanos_since_epoch: 0)"),
+            ("Option<Duration>", "Some((secs: 1, nanos: 0))"),
+            ("Vec<Duration>", "[(secs: 1, nanos: 0), (secs: 2, nanos: 3)]"),
+        ] {
+            let errors = numeric_errors(type_name, literal);
+            assert!(
+                errors.is_empty(),
+                "{literal} is a valid {type_name}, got {errors:?}"
+            );
+        }
+
+        for (type_name, literal, expected) in [
+            (
+                "Duration",
+                "(secs: 5)",
+                "invalid Duration: Unexpected missing field named `nanos`",
+            ),
+            ("Duration", "(secs: 5, nanos: 0, x: 1)", "Unexpected field named `x`"),
+            ("Duration", r#"(secs: "5", nanos: 0)"#, "Expected u64"),
+            ("Duration", "(secs: -1, nanos: 0)", "Expected u64"),
+            ("Duration", "(secs: 1.5, nanos: 0)", "floating point number `1.5`"),
+            (
+                "Duration",
+                "(secs: 18446744073709551615, nanos: 2000000000)",
+                "overflow deserializing Duration",
+            ),
+            // Only the text knows the brackets and the name, which a parsed
+            // value has already forgotten.
+            (
+                "Duration",
+                r#"{"secs": 5, "nanos": 0}"#,
+                "Expected opening `(` for struct `Duration`",
+            ),
+            (
+                "Duration",
+                "Timeout(secs: 5, nanos: 0)",
+                "Expected struct `Duration` but found `Timeout`",
+            ),
+            (
+                "SystemTime",
+                "(secs: 5, nanos: 0)",
+                "expected either `secs_since_epoch` or `nanos_since_epoch`",
+            ),
+            // Wherever the record sits.
+            ("Option<Duration>", "Some((secs: 1))", "missing field named `nanos`"),
+            (
+                "Vec<Duration>",
+                "[(secs: 1, nanos: 0), (secs: 2)]",
+                "missing field named `nanos`",
+            ),
+        ] {
+            let errors = numeric_errors(type_name, literal);
+            assert!(
+                errors.iter().any(|m| m.contains(expected)),
+                "{literal} in {type_name} should report {expected:?}, got {errors:?}"
+            );
+        }
+
+        // A workspace enum that happens to be called `Duration` is judged by
+        // its own variants, not by std's record, even where a struct variant
+        // is written in the record's shape.
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "Duration".to_string(),
+            kind: TypeKind::Enum(vec![EnumVariant {
+                name: "Long".to_string(),
+                fields: vec![FieldInfo {
+                    name: "secs".to_string(),
+                    type_name: "u64".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        let errors: Vec<_> = validate_ron_with_analyzer(
+            "Cfg(n: Long(secs: 5))",
+            None,
+            &single_field_type("Duration"),
+            &analyzer,
+        )
+        .into_iter()
+        .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+        .map(|d| d.message)
+        .collect();
+        assert!(
+            errors.is_empty(),
+            "Long is a Duration variant, got {errors:?}"
+        );
+    }
+
+    /// An address is a string `ron` reads through the type's `FromStr`, so a
+    /// string that doesn't parse fails to load ("invalid IP address syntax").
+    /// It used to pass as any string would, and the config looked clean.
+    #[test]
+    fn test_address_string_is_held_to_the_types_syntax() {
+        for (type_name, literal) in [
+            ("IpAddr", r#""127.0.0.1""#),
+            ("IpAddr", r#""::1""#),
+            ("Ipv4Addr", r#"r"10.0.0.1""#),
+            // The escape is read before the address is.
+            ("Ipv4Addr", r#""\u{31}0.0.0.1""#),
+            ("Ipv6Addr", r#""fe80::1""#),
+            ("SocketAddr", r#""[::1]:80""#),
+            ("SocketAddrV4", r#""127.0.0.1:80""#),
+            ("SocketAddrV6", r#""[::1]:80""#),
+            ("std::net::IpAddr", r#""10.0.0.1""#),
+            // A string that only looks like an address is still a string.
+            ("String", r#""nope""#),
+            ("PathBuf", r#""127.0.0.1:80""#),
+        ] {
+            let errors = numeric_errors(type_name, literal);
+            assert!(
+                errors.is_empty(),
+                "{literal} is a valid {type_name}, got {errors:?}"
+            );
+        }
+
+        for (type_name, literal, expected) in [
+            ("IpAddr", r#""nope""#, r#""nope" is not a valid IpAddr"#),
+            ("IpAddr", r#""127.0.0.1:80""#, "not a valid IpAddr"),
+            ("IpAddr", r#"" 127.0.0.1""#, "not a valid IpAddr"),
+            ("Ipv4Addr", r#""::1""#, "not a valid Ipv4Addr"),
+            ("Ipv6Addr", r#""127.0.0.1""#, "not a valid Ipv6Addr"),
+            ("SocketAddr", r#""127.0.0.1""#, "not a valid SocketAddr"),
+            ("SocketAddrV4", r#""[::1]:80""#, "not a valid SocketAddrV4"),
+            (
+                "SocketAddrV6",
+                r#""127.0.0.1:80""#,
+                "not a valid SocketAddrV6",
+            ),
+            ("std::net::IpAddr", r#""nope""#, "not a valid IpAddr"),
+            // Wherever the address sits.
+            ("Option<IpAddr>", r#"Some("nope")"#, "not a valid IpAddr"),
+            (
+                "Vec<SocketAddr>",
+                r#"["[::1]:80", "nope"]"#,
+                "not a valid SocketAddr",
+            ),
+            (
+                "HashMap<IpAddr, u8>",
+                r#"{"nope": 1}"#,
+                "not a valid IpAddr",
+            ),
+            ("Box<Ipv4Addr>", r#""nope""#, "not a valid Ipv4Addr"),
+        ] {
+            let errors = numeric_errors(type_name, literal);
+            assert!(
+                errors.iter().any(|m| m.contains(expected)),
+                "{literal} in {type_name} should report {expected:?}, got {errors:?}"
             );
         }
     }
@@ -4873,7 +5296,7 @@ mod tests {
         };
 
         // rename_all applies to the first variant, explicit rename to the second
-        for content in ["fast_mode", "legacy", "FastMode"] {
+        for content in ["fast_mode", "legacy"] {
             let diagnostics = validate_ron_with_analyzer(content, None, &type_info, &analyzer);
             assert!(
                 !diagnostics
@@ -4893,6 +5316,88 @@ mod tests {
             "Unknown variant should still error. Got: {:?}",
             diagnostics
         );
+
+        // serde matches a variant by its serialized name and nothing else, so
+        // `ron` refuses the Rust name of a renamed variant ("no such enum
+        // variant") and so does the server, pointing at the name serde wants.
+        for (content, wanted) in [
+            ("FastMode", "fast_mode"),
+            ("FAST_MODE", "fast_mode"),
+            ("OldMode", "legacy"),
+        ] {
+            let errors: Vec<_> = validate_ron_with_analyzer(content, None, &type_info, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .collect();
+            assert_eq!(errors.len(), 1, "'{content}': {errors:?}");
+            assert_eq!(
+                errors[0].code,
+                Some(NumberOrString::String(codes::UNKNOWN_VARIANT.to_string())),
+                "'{content}': {errors:?}"
+            );
+            if content != "OldMode" {
+                // `OldMode` is too far from `legacy` for a "did you mean".
+                assert!(
+                    errors[0]
+                        .message
+                        .ends_with(&format!("(did you mean '{wanted}'?)")),
+                    "'{content}': {errors:?}"
+                );
+            }
+        }
+    }
+
+    /// A variant written in another case than its declaration, on an enum
+    /// with no serde renames at all: `production` for `Production`. serde
+    /// compares variant names exactly, so `ron` refuses the document, and the
+    /// server used to accept it through a case-insensitive fallback. Reported
+    /// as an unknown variant whose "did you mean" names the right spelling —
+    /// which is also what the *Change to* quick-fix writes.
+    #[test]
+    fn test_variant_in_another_case_is_unknown() {
+        let analyzer = RustAnalyzer::new();
+        let type_info = TypeInfo {
+            name: "ServerMode".to_string(),
+            kind: TypeKind::Enum(vec![
+                EnumVariant {
+                    name: "Development".to_string(),
+                    ..Default::default()
+                },
+                EnumVariant {
+                    name: "Production".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let errors = |content: &str| -> Vec<Diagnostic> {
+            validate_ron_with_analyzer(content, None, &type_info, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .collect()
+        };
+
+        assert!(errors("Production").is_empty(), "{:?}", errors("Production"));
+        for content in ["production", "PRODUCTION", "development"] {
+            let found = errors(content);
+            assert_eq!(found.len(), 1, "'{content}': {found:?}");
+            assert_eq!(
+                found[0].code,
+                Some(NumberOrString::String(codes::UNKNOWN_VARIANT.to_string())),
+                "'{content}': {found:?}"
+            );
+            let wanted = if content == "development" {
+                "Development"
+            } else {
+                "Production"
+            };
+            assert_eq!(
+                found[0].data,
+                Some(LSPAny::String(wanted.to_string())),
+                "'{content}' should suggest '{wanted}': {found:?}"
+            );
+        }
     }
 
     /// A raw string is a string. The grammar used to lex `r"h"` on to the last
@@ -5234,6 +5739,257 @@ mod tests {
                 panic!("a tuple variant's payload must be checked. Got: {diagnostics:?}")
             });
         assert_eq!(mismatch.range.start, Position::new(0, 8));
+    }
+
+    /// A tuple struct's value and a tuple variant's payload are held to the
+    /// number of positions they declare and to each position's type, wherever
+    /// they sit: `ron` refuses every one of the documents below that this
+    /// reports, and loads every one it doesn't. Until this was checked, only a
+    /// tuple *variant*'s element types were, and `route: ("a")`,
+    /// `routes: [("a", "b")]` or `shape: Rect(1)` passed as clean.
+    #[test]
+    fn test_tuple_struct_and_variant_arity_and_elements() {
+        let mut analyzer = RustAnalyzer::new();
+        let positional = |types: &[&str], has_default: bool| -> Vec<FieldInfo> {
+            types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| FieldInfo {
+                    name: i.to_string(),
+                    type_name: t.to_string(),
+                    has_default,
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            has_default: true,
+            ..Default::default()
+        };
+        analyzer.add_type(TypeInfo {
+            name: "crate::Route".to_string(),
+            kind: TypeKind::Struct(positional(&["String", "u32"], false)),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::Port".to_string(),
+            kind: TypeKind::Struct(positional(&["u16"], false)),
+            ..Default::default()
+        });
+        // `#[serde(default)]` on the container: serde fills in what is left out.
+        analyzer.add_type(TypeInfo {
+            name: "crate::Pad".to_string(),
+            kind: TypeKind::Struct(positional(&["u8", "u8"], false)),
+            has_default: true,
+            ..Default::default()
+        });
+        // `#[serde(default)]` on the second position only.
+        let mut trailing = positional(&["u8", "u8"], false);
+        trailing[1].has_default = true;
+        analyzer.add_type(TypeInfo {
+            name: "crate::Trailing".to_string(),
+            kind: TypeKind::Struct(trailing),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::Shape".to_string(),
+            kind: TypeKind::Enum(vec![EnumVariant {
+                name: "Rect".to_string(),
+                fields: positional(&["u32", "u32"], false),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        let root = TypeInfo {
+            name: "crate::R".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("route", "Route"),
+                field("routes", "HashMap<String, Route>"),
+                field("list", "Vec<Route>"),
+                field("port", "Option<Port>"),
+                field("pad", "Pad"),
+                field("trailing", "Trailing"),
+                field("shape", "Shape"),
+            ]),
+            ..Default::default()
+        };
+        let errors = |content: &str| -> Vec<(Position, String)> {
+            validate_ron_with_analyzer(content, None, &root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| (d.range.start, d.message))
+                .collect()
+        };
+
+        for content in [
+            r#"R(route: Route("a", 1), list: [("a", 1)], routes: {"k": ("a", 2)})"#,
+            r#"R(route: ("a", 1,), port: Some(Port(80)), shape: Rect(1, 2))"#,
+            "R(pad: Pad(), trailing: Trailing(1))",
+            "R(pad: (1, 2), trailing: (1, 2))",
+        ] {
+            assert_eq!(errors(content), Vec::new(), "{content}");
+        }
+
+        let mismatch =
+            |column, tail: &str| vec![(Position::new(0, column), format!("Type mismatch: {tail}"))];
+        let cases = [
+            (
+                r#"R(route: ("a", "b"))"#,
+                mismatch(15, "expected u32, got string"),
+            ),
+            (
+                r#"R(route: Route("a"))"#,
+                mismatch(9, "expected 2 elements for Route, got 1"),
+            ),
+            (
+                r#"R(route: ("a", 1, 2))"#,
+                mismatch(9, "expected 2 elements for Route, got 3"),
+            ),
+            (
+                "R(route: ())",
+                mismatch(9, "expected 2 elements for Route, got 0"),
+            ),
+            (
+                r#"R(list: [("a", "b")])"#,
+                mismatch(15, "expected u32, got string"),
+            ),
+            (
+                r#"R(routes: {"k": Route()})"#,
+                mismatch(16, "expected 2 elements for Route, got 0"),
+            ),
+            (
+                "R(port: Some(Port()))",
+                mismatch(13, "expected 1 element for Port, got 0"),
+            ),
+            (
+                r#"R(port: Some(Port("x")))"#,
+                mismatch(18, "expected u16, got string"),
+            ),
+            (
+                "R(pad: (1, 2, 3))",
+                mismatch(7, "expected at most 2 elements for Pad, got 3"),
+            ),
+            (
+                "R(trailing: Trailing())",
+                mismatch(12, "expected 1 to 2 elements for Trailing, got 0"),
+            ),
+            (
+                "R(shape: Rect(1))",
+                mismatch(9, "expected 2 elements for variant 'Rect', got 1"),
+            ),
+            (
+                "R(shape: Rect(1, 2, 3))",
+                mismatch(9, "expected 2 elements for variant 'Rect', got 3"),
+            ),
+            (
+                "R(route: Route(a: 1, b: 2))",
+                mismatch(
+                    9,
+                    "Route is written with its values in order, not with named fields",
+                ),
+            ),
+        ];
+        for (content, expected) in cases {
+            assert_eq!(errors(content), expected, "{content}");
+        }
+
+        // A newtype *struct* is never unwrapped, `unwrap_variant_newtypes`
+        // or not: `ron` wants the `u16` itself.
+        assert_eq!(
+            errors("R(port: Some(Port(a: 1)))"),
+            mismatch(
+                13,
+                "Port is written with its value alone, not with named fields"
+            )
+        );
+    }
+
+    /// `#![enable(unwrap_variant_newtypes)]` lets a newtype variant that holds
+    /// a struct be written with that struct's fields, `V(a: 1)` for
+    /// `V(Inner(a: 1))` — and only such a variant. Those fields used to be
+    /// waved through unchecked whatever the variant held, so `Sleep(secs: 5)`
+    /// for a `Sleep(u64)` and `V(b: 1)` for an `Inner { a }` both came back
+    /// clean and then failed to load. Each case agrees with `ron` 0.12.
+    #[test]
+    fn test_newtype_variant_written_with_named_fields() {
+        let mut analyzer = RustAnalyzer::new();
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let newtype = |name: &str, type_name: &str| EnumVariant {
+            name: name.to_string(),
+            fields: vec![field("0", type_name)],
+            ..Default::default()
+        };
+        analyzer.add_type(TypeInfo {
+            name: "crate::Inner".to_string(),
+            kind: TypeKind::Struct(vec![field("a", "u8")]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::Step".to_string(),
+            kind: TypeKind::Enum(vec![
+                newtype("Sleep", "u64"),
+                newtype("Run", "Inner"),
+                newtype("Boxed", "Box<Inner>"),
+                newtype("Maybe", "Option<Inner>"),
+                newtype("Opaque", "Unregistered"),
+            ]),
+            ..Default::default()
+        });
+        let root = TypeInfo {
+            name: "crate::R".to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                has_default: true,
+                ..field("step", "Step")
+            }]),
+            ..Default::default()
+        };
+        let errors = |content: &str| -> Vec<(Position, String)> {
+            validate_ron_with_analyzer(content, None, &root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| (d.range.start, d.message))
+                .collect()
+        };
+
+        for content in [
+            "R(step: Run(a: 1))",
+            "R(step: Boxed(a: 1))",
+            "R(step: Maybe(a: 1))",
+            // Nothing to hold the fields to, so nothing is reported.
+            "R(step: Opaque(x: 1))",
+        ] {
+            assert_eq!(errors(content), Vec::new(), "{content}");
+        }
+
+        assert_eq!(
+            errors("R(step: Sleep(secs: 5))"),
+            vec![(
+                Position::new(0, 8),
+                "Type mismatch: variant 'Sleep' is written with its value alone, not with named fields"
+                    .to_string()
+            )]
+        );
+        // The unwrapped fields are the struct's, and held to it.
+        assert_eq!(
+            errors("R(step: Run(b: 1))"),
+            vec![
+                (Position::new(0, 12), "Unknown field 'b'".to_string()),
+                (Position::new(0, 8), "Required fields: a".to_string()),
+            ]
+        );
+        assert_eq!(
+            errors("R(step: Boxed(a: 300))"),
+            vec![(
+                Position::new(0, 17),
+                "Type mismatch: 300 is out of range for u8".to_string()
+            )]
+        );
     }
 
     #[test]
