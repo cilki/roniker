@@ -702,6 +702,7 @@ fn validate_nested_value<'a>(
         // [`validate_typed_value`], which the cascade pre-empted; having been
         // asked here it has nothing left to add, hence `settled`.
         let is_struct = matches!(nested_type_info.kind, TypeKind::Struct(_));
+        let mut found = Vec::new();
         if is_struct
             && let Some(tail) = check_declared_type(
                 None,
@@ -710,9 +711,9 @@ fn validate_nested_value<'a>(
                 analyzer,
             )
         {
-            diagnostics.push(type_mismatch(value_node, content, &tail));
+            found.push(type_mismatch(value_node, content, &tail));
         } else {
-            diagnostics.extend(validate_node_with_type_info(
+            found.extend(validate_node_with_type_info(
                 value_node,
                 content,
                 nested_type_info,
@@ -720,6 +721,20 @@ fn validate_nested_value<'a>(
                 false,
             ));
         }
+        // `unwrap_newtypes` is treated as always on, the way `implicit_some`
+        // is: a newtype struct may also be written as the bare value it wraps
+        // (`port: 80` for a `Port(u16)`). A value that doesn't fit the wrapped
+        // spelling is read as the inner type's instead, unless it names the
+        // newtype (`Port(..)`), which is the wrapped spelling gone wrong and
+        // keeps the wrapped reading's errors.
+        if !found.is_empty()
+            && let Some(inner_type) = newtype_inner(nested_type_info)
+            && super::ts_utils::struct_name(value_node, content)
+                != Some(short_name(&field_type_normalized))
+        {
+            found = validate_typed_value(value_node, content, inner_type, analyzer);
+        }
+        diagnostics.extend(found);
         settled |= is_struct;
     } else if is_custom_type(&field_type_normalized) {
         // Unknown custom type — report an error at the value node. A
@@ -3437,7 +3452,9 @@ mod tests {
     /// the bare value it wraps, and refuses the wrapped `Port(80)` spelling
     /// with the inner type's error. A correct `port: 80` used to be reported as
     /// `expected Port, got integer`, and the `Port(80)` that fails to load
-    /// passed. Every case here was checked against `ron` 0.12.
+    /// passed. Every header case here was checked against `ron` 0.12.
+    /// Without the header the extension is treated as always on, as
+    /// `implicit_some` is, so both spellings are accepted.
     #[test]
     fn test_unwrap_newtypes_reads_a_newtype_as_the_value_it_wraps() {
         let errors_for = |header: &str, type_name: &str, literal: &str| -> Vec<String> {
@@ -3478,9 +3495,16 @@ mod tests {
             (unwrap, "Option<Wrap>", "Some((a: 1))"),
             (unwrap, "Option<Wrap>", "Some(Inner(a: 1))"),
             ("#![enable(implicit_some, unwrap_newtypes)]", "Port", "80"),
-            // Without the extension the wrapped spelling is the right one.
+            // Without the header `unwrap_newtypes` is treated as always on,
+            // the way `implicit_some` is: both spellings are accepted.
             ("", "Port", "Port(80)"),
+            ("", "Port", "80"),
+            ("#![enable(implicit_some)]", "Port", "80"),
+            ("", "Vec<Port>", "[1, Port(2)]"),
             ("", "Option<Wrap>", "Some(Wrap((a: 1)))"),
+            ("", "Option<Wrap>", "Some((a: 1))"),
+            ("", "Option<Wrap>", "Some(Inner(a: 1))"),
+            ("", "Wrap", "(a: 1)"),
         ] {
             let errors = errors_for(header, type_name, literal);
             assert!(
@@ -3511,14 +3535,29 @@ mod tests {
                 "Some((a: 300))",
                 "300 is out of range for u8",
             ),
-            // An extension other than `unwrap_newtypes` changes nothing here.
+            // Without the header either spelling is accepted, and each is
+            // still checked against the type it stands for.
+            ("", "Port", "70000", "70000 is out of range for u16"),
+            ("", "Port", r#""x""#, "expected u16, got string"),
+            ("", "Port", r#"Port("x")"#, "expected u16, got string"),
+            (
+                "",
+                "Option<Wrap>",
+                "Some((a: 300))",
+                "300 is out of range for u8",
+            ),
+            (
+                "",
+                "Option<Wrap>",
+                "Some(Wrap((a: 300)))",
+                "300 is out of range for u8",
+            ),
             (
                 "#![enable(implicit_some)]",
-                "Port",
-                "80",
-                "expected Port, got integer",
+                "Vec<Port>",
+                "[1, true]",
+                "expected u16",
             ),
-            ("", "Port", "80", "expected Port, got integer"),
         ] {
             let errors = errors_for(header, type_name, literal);
             assert!(
