@@ -648,15 +648,31 @@ fn validate_nested_value<'a>(
         // `Vec`'s elements are above, and reported where it is written. The
         // surface check only ever asks whether the value is a map at all, so
         // without this a `{"main": Listener(prt: 80)}` passed silently and
-        // then failed to load. Anything that isn't written as a map is left to
-        // that surface check, which says so.
+        // then failed to load.
         if value_node.kind() == "map" {
             for (key, value) in super::ts_utils::map_entries(value_node) {
                 diagnostics.extend(validate_typed_value(&key, content, key_type, analyzer));
                 diagnostics.extend(validate_typed_value(&value, content, entry_type, analyzer));
             }
             settled = true;
+        } else if !super::ts_utils::struct_fields(value_node).is_empty() {
+            // The struct spelling, `(main: Listener(..))`, with or without a
+            // name in front: the mirror image of the `{..}` written for a
+            // struct, and `ron` refuses it the same way, at the parenthesis
+            // ("Expected opening `{`"). The surface check can't say so:
+            // `ron::Value` reads `(a: 1)` and `{a: 1}` into the same `Map`,
+            // which is what a map field wants, so the one spelling of a map
+            // that looks most like a correct one passed as clean. The tree
+            // keeps the two apart. Nothing inside is looked at, since `ron`
+            // never gets that far.
+            diagnostics.push(type_mismatch(
+                value_node,
+                content,
+                &format!("{field_type_normalized} is written as a map, in braces, not as a struct"),
+            ));
         }
+        // Anything else that isn't written as a map — a literal, an array, a
+        // tuple — is left to that surface check, which says so.
     } else if let Some(nested_type_info) = analyzer.get_type_info(&field_type_normalized) {
         // A plain struct/enum the workspace defines — validate the node
         // directly. Asked before the standard-library table below, so a
@@ -5058,6 +5074,85 @@ mod tests {
             "Config(listeners: {\"a\": Listener(port: 1), \"b\": (port: 2)}, limits: {1: 2})",
         ] {
             assert_eq!(errors(content), Vec::new(), "{content}");
+        }
+    }
+
+    /// A map is written in braces, and `ron` refuses the struct spelling for
+    /// one at the parenthesis ("Expected opening `{`"). `ron::Value` reads
+    /// `(a: 1)` and `{a: 1}` into the same `Map`, so the surface check took the
+    /// struct spelling for the map the field wants: `env: (PATH: "/bin")`
+    /// raised nothing in the editor and then failed to load.
+    #[test]
+    fn test_struct_written_for_a_map_is_reported() {
+        const NOT_A_STRUCT: &str = "is written as a map, in braces, not as a struct";
+
+        for (type_name, literal) in [
+            ("HashMap<String, u8>", "(a: 1)"),
+            ("HashMap<u16, String>", r#"(a: "http")"#),
+            // A name in front of the parentheses changes nothing.
+            ("BTreeMap<String, u8>", "Map(a: 1)"),
+            ("HashMap<String, u8>", "HashMap(a: 1)"),
+            // Reported once, on the value: `ron` never reads what is inside,
+            // so nothing in there is held to the map's key or value type.
+            ("HashMap<String, u8>", r#"(a: "not a u8", b: 70000)"#),
+            // A wrapper around the map is seen through to it.
+            ("Option<HashMap<String, u8>>", "Some((a: 1))"),
+            ("Option<HashMap<String, u8>>", "(a: 1)"),
+            ("Box<BTreeMap<String, u8>>", "(a: 1)"),
+            ("Vec<BTreeMap<String, u8>>", r#"[{"a": 1}, (b: 2)]"#),
+            ("HashMap<String, HashMap<String, u8>>", r#"{"a": (b: 2)}"#),
+        ] {
+            let errors = numeric_errors(type_name, literal);
+            assert!(
+                errors.len() == 1 && errors[0].contains(NOT_A_STRUCT),
+                "{literal} in {type_name} should report only {NOT_A_STRUCT:?}, got {errors:?}"
+            );
+        }
+        assert_eq!(
+            numeric_errors("std::collections::HashMap<String, u8>", "(a: 1)"),
+            vec![format!("Type mismatch: HashMap<String,u8> {NOT_A_STRUCT}")]
+        );
+
+        // It is reported where the value is written, not on the field's line.
+        let content = "Cfg(\n    n: [\n        {\"a\": 1},\n        (b: 2),\n    ],\n)";
+        let found: Vec<_> = validate_ron_with_analyzer(
+            content,
+            None,
+            &single_field_type("Vec<HashMap<String, u8>>"),
+            &RustAnalyzer::new(),
+        )
+        .into_iter()
+        .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+        .map(|d| (d.range.start.line, d.range.start.character))
+        .collect();
+        assert_eq!(found, vec![(3, 8)]);
+
+        // Every other value that is no map keeps the wording it had.
+        for (type_name, literal, expected) in [
+            ("HashMap<String, u8>", "()", "got ()"),
+            ("HashMap<String, u8>", r#"("a", 1)"#, "got array"),
+            ("HashMap<String, u8>", r#"Some({"a": 1})"#, "got Some(...)"),
+            ("HashMap<String, u8>", "5", "got number"),
+        ] {
+            let errors = numeric_errors(type_name, literal);
+            assert!(
+                errors.len() == 1 && errors[0].contains(expected),
+                "{literal} in {type_name} should report only {expected:?}, got {errors:?}"
+            );
+        }
+
+        // And a map in braces is still a map, whatever its keys look like.
+        for (type_name, literal) in [
+            ("HashMap<String, u8>", "{}"),
+            ("HashMap<String, u8>", r#"{"a": 1}"#),
+            ("Option<HashMap<String, u8>>", r#"Some({"a": 1})"#),
+            ("Vec<BTreeMap<String, u8>>", r#"[{"a": 1}, {}]"#),
+        ] {
+            assert_eq!(
+                numeric_errors(type_name, literal),
+                Vec::<String>::new(),
+                "{literal} in {type_name}"
+            );
         }
     }
 

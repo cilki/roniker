@@ -189,6 +189,14 @@ whole, and the one message lands on the array (`in Vec: expected u16, got
 string`). Either way a non-array written where a `Vec` belongs is reported as
 the mismatch it is (`expected Vec<String>, got number`).
 
+A `HashMap` or `BTreeMap` is walked the same way, each key and each value
+checked against the type the map declares for it and marked where it is
+written. The map itself has to be in braces. The struct spelling,
+`env: (PATH: "/bin")`, is the one `ron` refuses at the parenthesis, and it is
+reported on the value as `HashMap<String,String> is written as a map, in
+braces, not as a struct` — with or without a name in front of the parentheses,
+and without a word about what is inside, which `ron` never reads.
+
 ### Code actions
 
 - *Add N required fields* and *Add all N missing fields* on the root value,
