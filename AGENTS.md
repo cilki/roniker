@@ -366,7 +366,23 @@ the application will deserialize:
   container-level `#[serde(default)]`. A bare `#[derive(Default)]` is *not*
   enough: it decides what `Default::default()` builds, not what serde will
   accept, so a field with no default of its own is still required and leaving it
-  out is still reported.
+  out is still reported. Nor is `Option<T>` enough on a field read through
+  `with` or `deserialize_with` (below): serde fills a missing `Option` in with
+  `None` only when it reads the field itself, so that one is required unless it
+  carries a default as well.
+- `#[serde(with = "...")]` and `#[serde(deserialize_with = "...")]` hand the
+  field's value to a function of the consumer's own, and the declared type is
+  what that function returns, not what it reads: a `Duration` behind
+  `humantime_serde` is written `"30s"`. Nothing is reported for such a value,
+  whatever it is, and its declared type need not be registered — a
+  `time::OffsetDateTime` read through `time::serde::rfc3339` raises no
+  `unknown-type`. That holds for a struct's field, a position of a tuple struct
+  and a variant's field alike; the fields next to it, and the number of
+  positions, are checked as usual. Completion, hover and the quick-fixes still
+  go by the declared type, which is the best guess there is and the wrong one
+  wherever the function reads another shape: *Add N required fields* fills that
+  `Duration` in as `(secs: 0, nanos: 0)`. The two attributes are read on fields
+  only, not on an enum variant.
 
 Names containing a hyphen are **not** supported: that means
 `rename_all = "kebab-case"`, `rename_all = "SCREAMING-KEBAB-CASE"`, and any

@@ -286,10 +286,10 @@ fn validate_struct_node(
             });
         }
 
-        diagnostics.extend(validate_typed_value(
+        diagnostics.extend(validate_field_value(
             &value_node,
             content,
-            &field_info.type_name,
+            field_info,
             analyzer,
         ));
     }
@@ -313,6 +313,29 @@ fn validate_struct_node(
     }
 
     diagnostics
+}
+
+/// Validate the value written for `field` against the type the field is
+/// declared as, through [`validate_typed_value`].
+///
+/// Unless the field is read by a function of the consumer's own
+/// (`#[serde(with = "...")]`, `#[serde(deserialize_with = "...")]`). The
+/// declared type is then what that function returns, not what it reads: a
+/// `Duration` behind `humantime_serde` is written `"30s"`, and a timestamp
+/// from a crate the build script never saw as a string or a number. Only the
+/// function knows which, so nothing is reported for the value, whatever it
+/// is — where holding it to the declared type marked a file the application
+/// loads as `expected Duration, got string`, or `unknown-type`.
+fn validate_field_value(
+    value_node: &tree_sitter::Node<'_>,
+    content: &str,
+    field: &FieldInfo,
+    analyzer: &RustAnalyzer,
+) -> Vec<Diagnostic> {
+    if field.deserialize_with {
+        return Vec::new();
+    }
+    validate_typed_value(value_node, content, &field.type_name, analyzer)
 }
 
 /// Validate one value against the type it is declared as.
@@ -786,35 +809,35 @@ fn validate_tuple_value(
         &elements,
         element_types,
         element_types.len(),
-        analyzer,
+        |value, declared| validate_typed_value(value, content, declared, analyzer),
     ))
 }
 
-/// Check the `values` written inside `node` against the `types` its positions
-/// declare: by count first — no more than `types`, and no fewer than
-/// `required` — and then value by value against the type of its position.
-/// `label` names the type in the count message.
-fn validate_elements(
+/// Check the `values` written inside `node` against the `positions` it
+/// declares: by count first — no more than `positions`, and no fewer than
+/// `required` — and then value by value, each handed to `validate` along with
+/// what its position declares. `label` names the type in the count message.
+fn validate_elements<'t, P>(
     node: &tree_sitter::Node,
     content: &str,
     label: &str,
-    values: &[tree_sitter::Node],
-    types: &[&str],
+    values: &[tree_sitter::Node<'t>],
+    positions: &[P],
     required: usize,
-    analyzer: &RustAnalyzer,
+    validate: impl Fn(&tree_sitter::Node<'t>, &P) -> Vec<Diagnostic>,
 ) -> Vec<Diagnostic> {
-    if values.len() > types.len() || values.len() < required {
+    if values.len() > positions.len() || values.len() < required {
         let expected = match required {
-            r if r == types.len() => r.to_string(),
-            0 => format!("at most {}", types.len()),
-            r => format!("{r} to {}", types.len()),
+            r if r == positions.len() => r.to_string(),
+            0 => format!("at most {}", positions.len()),
+            r => format!("{r} to {}", positions.len()),
         };
         return vec![type_mismatch(
             node,
             content,
             &format!(
                 "expected {expected} element{} for {label}, got {}",
-                if types.len() == 1 { "" } else { "s" },
+                if positions.len() == 1 { "" } else { "s" },
                 values.len()
             ),
         )];
@@ -822,8 +845,8 @@ fn validate_elements(
 
     values
         .iter()
-        .zip(types)
-        .flat_map(|(value, declared)| validate_typed_value(value, content, declared, analyzer))
+        .zip(positions)
+        .flat_map(|(value, declared)| validate(value, declared))
         .collect()
 }
 
@@ -867,6 +890,11 @@ fn validate_positional_values(
         "struct" => {
             if !ts_utils::struct_fields(node).is_empty() {
                 if is_variant && let [(_, field)] = fields {
+                    // Whether a payload read by the consumer's own function
+                    // takes named fields is that function's business.
+                    if field.deserialize_with {
+                        return Vec::new();
+                    }
                     match unwrapped_newtype_struct(&field.type_name, analyzer) {
                         Unwrapped::Struct(inner) => {
                             let expected = ExpectedStruct {
@@ -917,8 +945,15 @@ fn validate_positional_values(
             .rposition(|(_, f)| !f.has_default)
             .map_or(0, |last| last + 1)
     };
-    let types: Vec<&str> = fields.iter().map(|(_, f)| f.type_name.as_str()).collect();
-    validate_elements(node, content, label, &values, &types, required, analyzer)
+    validate_elements(
+        node,
+        content,
+        label,
+        &values,
+        fields,
+        required,
+        |value, (_, field)| validate_field_value(value, content, field, analyzer),
+    )
 }
 
 /// What a newtype variant's single position holds, as far as writing its
@@ -5573,6 +5608,133 @@ mod tests {
                 "'{content}' is valid and should raise nothing. Got: {diagnostics:?}"
             );
         }
+    }
+
+    /// End to end from Rust source: a field read through `#[serde(with)]` or
+    /// `#[serde(deserialize_with)]` is written the way that function reads it,
+    /// which the type it returns says nothing about. `humantime_serde` on a
+    /// `Duration` is how most configuration files come to hold `"30s"`, and
+    /// every such field came back `expected Duration, got string` on a file
+    /// the application loads — or `unknown-type`, for a timestamp out of a
+    /// crate the build script never read.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_custom_deserialized_field_is_not_held_to_its_declared_type() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                #[derive(Deserialize)]
+                pub struct Config {
+                    #[serde(with = "humantime_serde")]
+                    pub timeout: Duration,
+                    #[serde(deserialize_with = "level_from_name")]
+                    pub level: u8,
+                    #[serde(with = "time::serde::rfc3339")]
+                    pub started: OffsetDateTime,
+                    #[serde(default, deserialize_with = "optional_secs")]
+                    pub linger: Option<Duration>,
+                    pub port: u16,
+                    pub grace: Grace,
+                    pub retry: Retry,
+                }
+
+                #[derive(Deserialize)]
+                pub struct Grace(#[serde(with = "humantime_serde")] pub Duration);
+
+                #[derive(Deserialize)]
+                pub enum Retry {
+                    Never,
+                    After(#[serde(with = "humantime_serde")] Duration, u8),
+                    Every {
+                        #[serde(with = "humantime_serde")]
+                        interval: Duration,
+                    },
+                }
+                "#,
+            )
+            .unwrap();
+        let root = analyzer.get_type_info("crate::Config").expect("Config");
+
+        let errors = |content: &str| {
+            validate_ron_with_analyzer(content, None, root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+        };
+        let document = |port: &str, grace: &str, retry: &str| {
+            format!(
+                "Config(\n    timeout: \"30s\",\n    level: \"debug\",\n    \
+                 started: \"2026-01-01T00:00:00Z\",\n    port: {port},\n    \
+                 grace: {grace},\n    retry: {retry},\n)"
+            )
+        };
+
+        // Every spelling here is one the declared type would refuse.
+        for retry in ["After(\"1s\", 3)", "Every(interval: \"1s\")", "Never"] {
+            let content = document("80", "Grace(\"5s\")", retry);
+            assert_eq!(errors(&content), Vec::<String>::new(), "{content}");
+        }
+        let content = "Config(timeout: 30, level: Debug, started: 0, linger: 5, port: 80, \
+                       grace: Grace(5), retry: Never)";
+        assert_eq!(errors(content), Vec::<String>::new());
+
+        // What sits next to such a field is checked as before: a plain field,
+        // the position after it, and how many positions there are.
+        assert_eq!(
+            errors(&document("\"80\"", "Grace(\"5s\")", "After(\"1s\", 300)")),
+            vec![
+                "Type mismatch: expected u16, got string".to_string(),
+                "Type mismatch: 300 is out of range for u8".to_string(),
+            ]
+        );
+        assert_eq!(
+            errors(&document("80", "Grace(\"5s\", 1)", "After(\"1s\")")),
+            vec![
+                "Type mismatch: expected 1 element for Grace, got 2".to_string(),
+                "Type mismatch: expected 2 elements for variant 'After', got 1".to_string(),
+            ]
+        );
+    }
+
+    /// An `Option` field is filled in with `None` when the document leaves it
+    /// out — by serde, when serde reads the field. One handed to a
+    /// `deserialize_with` function is a "missing field" error like any other
+    /// unless it carries a `#[serde(default)]` as well, so leaving it out is
+    /// reported.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_custom_deserialized_option_is_required_without_a_default() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                #[derive(Deserialize)]
+                pub struct Config {
+                    pub plain: Option<u8>,
+                    #[serde(deserialize_with = "optional_secs")]
+                    pub required: Option<Duration>,
+                    #[serde(default, with = "humantime_serde")]
+                    pub defaulted: Option<Duration>,
+                }
+                "#,
+            )
+            .unwrap();
+        let root = analyzer.get_type_info("crate::Config").expect("Config");
+
+        let errors = |content: &str| {
+            validate_ron_with_analyzer(content, None, root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(errors("Config()"), vec!["Required fields: required"]);
+        assert_eq!(errors("Config(required: \"5s\")"), Vec::<String>::new());
     }
 
     /// End to end from Rust source: `#[derive(Default)]` on a config struct must

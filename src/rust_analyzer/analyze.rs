@@ -365,6 +365,7 @@ fn extract_fields(fields: &Fields, scope: Scope<'_>) -> Vec<FieldInfo> {
                 aliases: serde_attrs.aliases,
                 skip: serde_attrs.skip,
                 flatten: serde_attrs.flatten,
+                deserialize_with: serde_attrs.deserialize_with,
             }
         })
         .collect()
@@ -440,7 +441,8 @@ fn normalize_type_tokens(s: &str) -> String {
 /// Serde attributes that are understood, and those that are not.
 ///
 /// `extract_serde_attributes` reads `default`, `rename`, `alias`, `rename_all`,
-/// `skip`/`skip_deserializing` and `flatten`. Every other serde attribute is
+/// `skip`/`skip_deserializing`, `flatten` and `with`/`deserialize_with`. Every
+/// other serde attribute is
 /// silently ignored, which is harmless for the ones that only affect
 /// serialization but not for these four, each of which changes the names or the
 /// shape a config file must use:
@@ -469,6 +471,7 @@ mod serde_attributes {
         pub rename_all: Option<String>,
         pub skip: bool,
         pub flatten: bool,
+        pub deserialize_with: bool,
     }
 
     /// Extract serde attributes from a field, variant, or container attribute list.
@@ -499,6 +502,10 @@ mod serde_attributes {
                     out.skip = true;
                 } else if meta.path.is_ident("flatten") {
                     out.flatten = true;
+                } else if meta.path.is_ident("with") || meta.path.is_ident("deserialize_with") {
+                    // #[serde(with = "module")], #[serde(deserialize_with = "path")]
+                    let _: LitStr = meta.value()?.parse()?;
+                    out.deserialize_with = true;
                 } else if meta.input.peek(Token![=]) {
                     // Consume values of other attributes so parsing continues
                     let _: syn::Lit = meta.value()?.parse()?;
@@ -1409,6 +1416,63 @@ mod tests {
         let variant: EnumVariant = serde_json::from_str(variant_json).unwrap();
         assert_eq!(variant.name, "Active");
         assert_eq!(variant.rename, None);
+    }
+
+    /// `with` and `deserialize_with` mark the field they are on — a named
+    /// field, a tuple struct's position, a variant's field — and only that
+    /// one. The attributes sharing the list with one are still read, on
+    /// either side of it, and the serialize-only half is not the reading
+    /// direction.
+    #[test]
+    fn test_extract_deserialize_with() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                #[derive(serde::Deserialize)]
+                pub struct Config {
+                    #[serde(with = "humantime_serde")]
+                    pub timeout: Duration,
+                    #[serde(rename = "lvl", deserialize_with = "level_from_name", default)]
+                    pub level: u8,
+                    #[serde(serialize_with = "as_hex")]
+                    pub mask: u32,
+                    pub port: u16,
+                }
+
+                #[derive(serde::Deserialize)]
+                pub struct Grace(#[serde(with = "humantime_serde")] pub Duration, pub u8);
+
+                #[derive(serde::Deserialize)]
+                pub enum Retry {
+                    Every {
+                        #[serde(with = "humantime_serde")]
+                        interval: Duration,
+                        jitter: bool,
+                    },
+                }
+                "#,
+            )
+            .unwrap();
+
+        let custom = |type_name: &str, field: &str| {
+            let info = analyzer.get_type_info(type_name).unwrap();
+            info.find_field(field).unwrap().deserialize_with
+        };
+        assert!(custom("crate::Config", "timeout"));
+        assert!(custom("crate::Config", "level"));
+        assert!(!custom("crate::Config", "mask"));
+        assert!(!custom("crate::Config", "port"));
+        assert!(custom("crate::Grace", "0"));
+        assert!(!custom("crate::Grace", "1"));
+        assert!(custom("crate::Retry", "interval"));
+        assert!(!custom("crate::Retry", "jitter"));
+
+        let level = analyzer.get_type_info("crate::Config").unwrap();
+        let level = level.find_field("level").unwrap();
+        assert_eq!(level.rename.as_deref(), Some("lvl"));
+        assert!(level.has_default);
     }
 
     #[test]
