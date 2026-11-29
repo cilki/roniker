@@ -760,53 +760,30 @@ fn create_location_response(
     })))
 }
 
-fn get_word_at_position(content: &str, position: Position) -> Option<String> {
+/// The identifier the cursor is on: the one it is inside of, or that starts or
+/// ends right at it. `None` between two separators, on a number, and past the
+/// end of the line.
+fn get_word_at_position(content: &str, position: Position) -> Option<&str> {
     let line = content.lines().nth(position.line as usize)?;
 
     // The LSP character offset is a column in UTF-16 code units, not a byte
-    // index. Convert it to a char index and work over the line's chars, so a
-    // multibyte character (in a string value or comment) earlier on the line
-    // neither shifts the word boundaries nor lets us slice mid-codepoint.
-    let chars: Vec<char> = line.chars().collect();
+    // index, so a multibyte character (in a string value or comment) earlier
+    // on the line shifts the two apart.
     if position.character > ts_utils::utf16_column(line, line.len()) {
         return None;
     }
-    let byte_col = ts_utils::utf16_column_to_byte(line, position.character as usize);
-    let col = line[..byte_col].chars().count();
+    let cursor = ts_utils::utf16_column_to_byte(line, position.character as usize);
 
+    // The word is whatever word characters run up to the cursor from the left
+    // and on from it to the right, so one that only touches the cursor is
+    // found the same way as one around it.
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let start = line[..cursor].trim_end_matches(is_word).len();
+    let end = line.len() - line[cursor..].trim_start_matches(is_word).len();
+    let word = &line[start..end];
 
-    // If the cursor isn't on a word character but sits just after one, step
-    // back so a word ending at the cursor is still found. A cursor on the
-    // first character of a word stays put: stepping back from there lands on
-    // the separator before it and finds nothing.
-    let on_word = chars.get(col).is_some_and(|&c| is_word(c));
-    let actual_col = if !on_word && col > 0 && is_word(chars[col - 1]) {
-        col - 1
-    } else {
-        col
-    };
-
-    // Find word boundaries around actual_col.
-    let start = chars[..actual_col]
-        .iter()
-        .rposition(|&c| !is_word(c))
-        .map_or(0, |i| i + 1);
-
-    let end = chars[actual_col..]
-        .iter()
-        .position(|&c| !is_word(c))
-        .map_or(chars.len(), |i| actual_col + i);
-
-    if start < end {
-        let word: String = chars[start..end].iter().collect();
-        // Only return identifiers (starts with a letter or underscore, not a number).
-        if type_utils::is_identifier(&word) {
-            return Some(word);
-        }
-    }
-
-    None
+    // Only identifiers: a word starting with a digit is a number.
+    type_utils::is_identifier(word).then_some(word)
 }
 
 impl Backend {
@@ -850,7 +827,6 @@ impl Backend {
         position: Position,
     ) -> Option<Symbol<'_>> {
         let word = get_word_at_position(content, position)?;
-        let word = word.as_str();
         if let Some(owner) = self.resolve_owner_type_at(content, tree, position) {
             let cursor_field = tree_sitter_parser::get_field_at_position(tree, content, position);
 
@@ -3405,7 +3381,7 @@ Document::new(content.to_string()),
         let position = Position::new(0, 8); // On "length"
 
         let word = get_word_at_position(content, position);
-        assert_eq!(word, Some("length".to_string()));
+        assert_eq!(word, Some("length"));
     }
 
     /// A cursor on the first character of a word — where an editor puts it
@@ -3417,12 +3393,15 @@ Document::new(content.to_string()),
         for (column, expected) in [(4, "length"), (12, "Some"), (17, "Detailed")] {
             assert_eq!(
                 get_word_at_position(content, Position::new(0, column)),
-                Some(expected.to_string()),
+                Some(expected),
                 "column {column}"
             );
         }
         // Between two separators there is no word to find.
         assert_eq!(get_word_at_position(content, Position::new(0, 2)), None);
+        // Nor is a number one, or anything past the end of the line.
+        assert_eq!(get_word_at_position("port: 8080", Position::new(0, 8)), None);
+        assert_eq!(get_word_at_position("port", Position::new(0, 5)), None);
     }
 
     #[test]
@@ -3433,12 +3412,12 @@ Document::new(content.to_string()),
         // the byte string at a non-char boundary and panic.
         let content = "café: x";
         let word = get_word_at_position(content, Position::new(0, 4));
-        assert_eq!(word, Some("café".to_string()));
+        assert_eq!(word, Some("café"));
 
         // Cursor just after the trailing identifier resolves to it, unaffected
         // by the multibyte char earlier on the line.
         let word = get_word_at_position(content, Position::new(0, 7));
-        assert_eq!(word, Some("x".to_string()));
+        assert_eq!(word, Some("x"));
     }
 
     #[test]
@@ -3510,7 +3489,7 @@ Document::new(content.to_string()),
         let column = prefix.encode_utf16().count() as u32;
         assert_eq!(
             get_word_at_position(content, Position::new(0, column)),
-            Some("host".to_string())
+            Some("host")
         );
     }
 
