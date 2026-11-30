@@ -1069,6 +1069,11 @@ fn validate_node_with_type_info<'a>(
                     analyzer,
                 );
             }
+            if let Some(diagnostic) =
+                values_in_order_error(node, content, short_name(&type_info.name))
+            {
+                return vec![diagnostic];
+            }
             let expected = ExpectedStruct {
                 fields,
                 allow_unknown_fields: type_info.has_unresolved_flatten(analyzer),
@@ -1080,6 +1085,37 @@ fn validate_node_with_type_info<'a>(
         }
         TypeKind::Enum(_) => validate_enum_node(node, content, type_info, analyzer),
     }
+}
+
+/// A struct or struct variant with named fields written with values in order
+/// instead — `Limits(1, 2)`, `(1, 2)`, `Basic("u", "p")` — the mirror image of
+/// a tuple struct written with named fields in [`validate_positional_values`].
+///
+/// `ron` reads such a value's fields by name, and stops at the first value
+/// with "Found invalid std identifier", before reading anything else. Nothing
+/// was reported for it: the value has no named fields to walk, so a struct
+/// whose fields all have defaults came out clean, and any other one only
+/// listed every field as missing. `label` names the type or variant in the
+/// message. A value the grammar could not parse (see #203) is left alone.
+fn values_in_order_error(
+    node: &tree_sitter::Node<'_>,
+    content: &str,
+    label: &str,
+) -> Option<Diagnostic> {
+    let in_order = match node.kind() {
+        "struct" => !super::ts_utils::struct_values(node, content).is_empty(),
+        "tuple" => true,
+        _ => false,
+    };
+    let mut cursor = node.walk();
+    if !in_order || node.children(&mut cursor).any(|child| child.is_error()) {
+        return None;
+    }
+    Some(type_mismatch(
+        node,
+        content,
+        &format!("{label} is written with named fields, not with values in order"),
+    ))
 }
 
 /// A struct value written in the spelling of the other kind of struct, which
@@ -1100,7 +1136,8 @@ fn struct_spelling_error(
 ) -> Option<Diagnostic> {
     let name = short_name(&type_info.name);
     if type_info.unit {
-        if node.kind() != "struct" {
+        // `(1, 2)` carries data just as `Marker(1, 2)` does.
+        if !matches!(node.kind(), "struct" | "tuple") {
             return None;
         }
         let message = if super::ts_utils::struct_name(node, content).is_some()
@@ -1208,6 +1245,10 @@ fn validate_enum_node(
             type_info.has_default,
             analyzer,
         );
+    }
+    let label = format!("variant '{}'", named.name);
+    if let Some(diagnostic) = values_in_order_error(node, content, &label) {
+        return vec![diagnostic];
     }
 
     let expected = ExpectedStruct {
@@ -3882,6 +3923,7 @@ mod tests {
         for content in [
             "Cfg(m: Marker(1), b: (), s: None)",
             "Cfg(m: (x: 1), b: (), s: None)",
+            "Cfg(m: (1, 2), b: (), s: None)",
         ] {
             assert_eq!(
                 messages(content),
@@ -3899,6 +3941,105 @@ mod tests {
             messages("Cfg(m: Marker, b: (), s: Some(Server))"),
             vec!["Struct 'Server' must be written with parentheses: Server(...)"]
         );
+    }
+
+    /// A struct or struct variant with named fields written with values in
+    /// order — `Limits(1, 2)`, `(1, 2)`, `Basic("u", "p")` — is refused by
+    /// `ron` at the first value ("Found invalid std identifier"), and reported
+    /// on the value and nothing else. It used to be clean when every field had
+    /// a default, and otherwise a list of every field as missing.
+    #[test]
+    fn test_named_field_struct_written_with_values_in_order() {
+        let mut analyzer = RustAnalyzer::new();
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        analyzer.add_type(TypeInfo {
+            name: "crate::Limits".to_string(),
+            kind: TypeKind::Struct(vec![field("rps", "u32"), field("burst", "u32")]),
+            has_default: true,
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::Route".to_string(),
+            kind: TypeKind::Struct(vec![field("path", "String")]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::Auth".to_string(),
+            kind: TypeKind::Enum(vec![
+                EnumVariant {
+                    name: "Basic".to_string(),
+                    fields: vec![field("user", "String")],
+                    ..Default::default()
+                },
+                EnumVariant {
+                    name: "Token".to_string(),
+                    fields: vec![field("0", "String")],
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        });
+        let root = TypeInfo {
+            name: "crate::Cfg".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("limits", "Limits"),
+                field("routes", "Vec<Route>"),
+                field("auth", "Option<Auth>"),
+            ]),
+            ..Default::default()
+        };
+        let errors = |content: &str| -> Vec<(Position, String)> {
+            validate_ron_with_analyzer(content, None, &root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| (d.range.start, d.message))
+                .collect()
+        };
+
+        // Every spelling `ron` reads.
+        for content in [
+            r#"Cfg(limits: Limits(rps: 1), routes: [(path: "/")], auth: Some(Basic(user: "u")))"#,
+            r#"Cfg(limits: (), routes: [Route(path: "/")], auth: Some(Token("t")))"#,
+        ] {
+            assert_eq!(errors(content), Vec::new(), "{content}");
+        }
+
+        let mismatch = |column, label: &str| {
+            vec![(
+                Position::new(0, column),
+                format!(
+                    "Type mismatch: {label} is written with named fields, not with values in order"
+                ),
+            )]
+        };
+        for (content, expected) in [
+            (
+                "Cfg(limits: Limits(1, 2), routes: [], auth: None)",
+                mismatch(12, "Limits"),
+            ),
+            (
+                "Cfg(limits: (1, 2), routes: [], auth: None)",
+                mismatch(12, "Limits"),
+            ),
+            (
+                r#"Cfg(limits: (), routes: [Route("/")], auth: None)"#,
+                mismatch(25, "Route"),
+            ),
+            (
+                r#"Cfg(limits: (), routes: [("/", "/")], auth: None)"#,
+                mismatch(25, "Route"),
+            ),
+            (
+                r#"Cfg(limits: (), routes: [], auth: Some(Basic("u")))"#,
+                mismatch(39, "variant 'Basic'"),
+            ),
+        ] {
+            assert_eq!(errors(content), expected, "{content}");
+        }
     }
 
     /// A field declared through a type alias is validated as the type the

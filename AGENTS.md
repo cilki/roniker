@@ -158,7 +158,10 @@ Each error is tagged with a stable code so editors can filter them:
   any other struct — one declared with empty braces included — is written
   with its parentheses and never as a bare `Server`, even when every field
   has a default. A type registered by hand rather than through `add_file` is
-  a unit struct only when its `TypeInfo` sets `unit: true`. The root value is
+  a unit struct only when its `TypeInfo` sets `unit: true`. A struct with
+  named fields, and a variant that declares them, takes them by name only:
+  `Limits(1, 2)`, `(1, 2)` and `Basic("u", "p")` are reported as written
+  with values in order, which `ron` refuses at the first value. The root value is
   held to the root type the same way: a document that opens `ServerConfig(`
   where the root type is `Configuration` gets
   `expected Configuration, got ServerConfig` on that first line and nothing
