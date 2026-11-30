@@ -137,8 +137,10 @@ Each error is tagged with a stable code so editors can filter them:
 - `type-mismatch` - the value doesn't fit the type the field is declared as.
   That is a primitive of the wrong shape, e.g. a string where a `u16` is
   expected, or an integer the field's type can't hold (`port: -1` for a
-  `u16`), which `ron` refuses to deserialize. An integer literal in a float
-  field is fine — serde widens it — and is not reported. It is also every way
+  `u16`), which `ron` refuses to deserialize. A decimal integer literal in a
+  float field is fine — serde widens it — and is not reported, but a
+  hexadecimal, octal or binary one (`weight: 0x10`) is: `ron` reads a float's
+  digits as a float and stops at the `x`. It is also every way
   a value can contradict a struct or enum it is written for: naming a
   different type (`expected ServerConfig, got ServerMode`) or naming a type
   nothing in the workspace defines (`unknown type 'Bogus'`) — each reported

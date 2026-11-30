@@ -404,14 +404,20 @@ fn validate_typed_value(
         .collect()
 }
 
-/// What is wrong with a suffixed number literal (`5u8`, `1.5f32`) written for
+/// What is wrong with the spelling of a number literal written for
 /// `declared_type`, worded as the tail of a "Type mismatch: ..." message.
 ///
 /// `ron` reads a suffixed literal only into the type its suffix names, however
 /// well the value would fit another: `5u8` for a `u16` is "Expected an 16-bit
 /// unsigned integer but found 5u8 instead", and `5i32` for an `f64` is not a
-/// float at all. `None` for a literal with no suffix, and for a declared type
-/// that is no number, which the checks after this one report by shape.
+/// float at all. Nor does it read a hexadecimal, octal or binary literal
+/// (`0x10`, `0o7`, `0b1`) into a float: serde widens a decimal integer into a
+/// float field, but `ron` parses a float's digits as a float, stops at the
+/// `x` and refuses the document with "Expected comma".
+///
+/// `None` for a literal spelled in a way the declared type reads, and for a
+/// declared type that is no number, which the checks after this one report by
+/// shape.
 fn number_suffix_mismatch(
     node: &tree_sitter::Node,
     content: &str,
@@ -421,11 +427,23 @@ fn number_suffix_mismatch(
         return None;
     }
     let text = super::ts_utils::node_text(node, content)?;
-    let suffix = super::ts_utils::number_suffix(text)?;
     let declared = normalize_type(declared_type);
+    let Some(suffix) = super::ts_utils::number_suffix(text) else {
+        return (has_radix_prefix(text) && matches!(declared.as_ref(), "f32" | "f64"))
+            .then(|| format!("expected {declared}, got {text}, which reads only as an integer"));
+    };
     let required = required_number_suffix(&declared)?;
     (suffix != required)
         .then(|| format!("expected {declared}, got {text}, which reads only as {suffix}"))
+}
+
+/// Whether the number literal `text` is written in hexadecimal, octal or
+/// binary (`0x10`, `-0o7`, `+0b1`), which `ron` reads only as an integer.
+fn has_radix_prefix(text: &str) -> bool {
+    let digits = text.trim_start_matches(['-', '+']);
+    ["0x", "0o", "0b"]
+        .into_iter()
+        .any(|prefix| digits.starts_with(prefix))
 }
 
 /// The suffix `ron` requires on a number written for the numeric type
@@ -515,8 +533,12 @@ fn tree_satisfies(node: &tree_sitter::Node, content: &str, declared: &str) -> bo
     match (node.kind(), declared) {
         ("boolean", "bool") | ("char", "char") => true,
         // An integer literal in a float field is fine — serde widens it — and
-        // [`check_type_mismatch`] deliberately lets it through.
-        ("float" | "integer", "f32" | "f64") => true,
+        // [`check_type_mismatch`] deliberately lets it through — as long as it
+        // is decimal, since `ron` reads a float's digits as a float.
+        ("float", "f32" | "f64") => true,
+        ("integer", "f32" | "f64") => {
+            !super::ts_utils::node_text(node, content).is_some_and(has_radix_prefix)
+        }
         ("integer", _) => {
             // The document has already been deserialized once, so the literal
             // is one `ron` accepts; what is left to check is whether the
@@ -2404,6 +2426,69 @@ mod tests {
                 "Vec<u16>",
                 "[1u16, 2u8]",
                 "expected u16, got 2u8, which reads only as u8",
+            ),
+        ] {
+            let errors = numeric_errors(type_name, literal);
+            assert!(
+                errors.iter().any(|e| e.contains(expected)),
+                "{literal} for {type_name} should report '{expected}', got {errors:?}"
+            );
+        }
+    }
+
+    /// serde widens an integer into a float field, but only a decimal one gets
+    /// that far: `ron` parses a float's digits as a float, so `0x10` for an
+    /// `f64` stops at the `x` ("Expected comma") and the document fails to
+    /// load. It used to pass as the integer 16, at any depth.
+    #[test]
+    fn test_radix_integer_is_not_a_float() {
+        for (type_name, literal) in [
+            ("f64", "16"),
+            ("f64", "-3"),
+            ("f32", "1_000"),
+            ("u8", "0x10"),
+            ("i8", "-0b1"),
+            ("u16", "0o7"),
+            ("Vec<f64>", "[1, 2.5]"),
+        ] {
+            let errors = numeric_errors(type_name, literal);
+            assert!(
+                errors.is_empty(),
+                "{literal} is a valid {type_name}, got {errors:?}"
+            );
+        }
+
+        for (type_name, literal, expected) in [
+            (
+                "f64",
+                "0x10",
+                "expected f64, got 0x10, which reads only as an integer",
+            ),
+            (
+                "f32",
+                "-0o7",
+                "expected f32, got -0o7, which reads only as an integer",
+            ),
+            (
+                "f64",
+                "+0b1",
+                "expected f64, got +0b1, which reads only as an integer",
+            ),
+            // `f` is a hexadecimal digit, so this is no `f32` suffix either.
+            (
+                "f32",
+                "0x1f32",
+                "expected f32, got 0x1f32, which reads only as an integer",
+            ),
+            (
+                "Option<f64>",
+                "Some(0x10)",
+                "expected f64, got 0x10, which reads only as an integer",
+            ),
+            (
+                "Vec<f32>",
+                "[1.5, 0b11]",
+                "expected f32, got 0b11, which reads only as an integer",
             ),
         ] {
             let errors = numeric_errors(type_name, literal);
