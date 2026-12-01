@@ -304,6 +304,35 @@ A composite with no arity for the type name to fix — a slice `[T]`, or an arra
 whose length is a const generic — is still written as a tuple, but nothing
 checks how many elements it has.
 
+### `unwrap_variant_newtypes`
+
+A document that opens with `#![enable(unwrap_variant_newtypes)]` writes an
+inhabited `Option` with the parentheses of the wrapped value left out: what
+stands between the `Some`'s own parentheses is that value's contents.
+
+- a struct's fields: `tls: Some(cert: "a", key: "b")` for an `Option<Tls>`
+- a tuple's, a fixed-size array's or a tuple struct's values: `Some(1, 2)`
+- nothing at all for a unit struct or `()`: `Some()`
+
+Under that header `ron` takes no other spelling for those, so the server reads
+it too. The contents are checked against the wrapped type the way that value's
+own parentheses would be — unknown, duplicate and missing fields, arity, each
+value's type — with a struct's missing fields reported on the `Some`. Inside
+such a `Some(..)` holding a struct's fields, completion offers the fields not
+written yet, hover and go-to-definition resolve a field, rename stays within
+the struct, and *Add N required fields* puts the fields between the `Some`'s
+parentheses. A `Box` around the wrapped type is seen through, a second `Option`
+is not: an `Option<Option<Tls>>` is `Some(Some(cert: "a", key: "b"))`.
+
+What the header does *not* change:
+
+- The wrapped spelling `Some(Tls(cert: "a", key: "b"))` is still accepted,
+  though `ron` refuses it once the extension is on.
+- An empty `Some(|)` is still completed with the wrapped spelling, `Tls(..)`,
+  and the positions of a `Some(1, |)` are not completed by position.
+- Without the header, `Some(cert: "a", key: "b")` is a `syntax-error`
+  (``Expected closing `)` ``), which is what `ron` makes of it.
+
 ### Formatting
 
 Formatting the whole document lays the root value out again from the parse tree:
