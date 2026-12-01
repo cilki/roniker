@@ -131,9 +131,18 @@ pub fn find_type_context_at_position(
 ///
 /// `place` is where the node sits, which the caller supplies because it is
 /// walking the tree and so already has it — see [`ValuePlace::for_child`].
+///
+/// A `Some` that gets here is no wrapper around one value (callers leave
+/// [`is_some_wrapper`] out): it is the `Some(a: 1)` that
+/// `#![enable(unwrap_variant_newtypes)]` writes for `Some(Inner(a: 1))`, whose
+/// parentheses hold the fields of the type the owning field declares. `Some`
+/// names no type to look those fields up by, so it is treated as the value
+/// with its name left out that it amounts to, and resolved from the field.
 pub fn struct_type_context(node: &Node, content: &str, place: &ValuePlace) -> TypeContext {
+    let type_name =
+        struct_name(node, content).filter(|name| *name != "Some" || place.field.is_none());
     TypeContext {
-        type_name: struct_name(node, content).map(str::to_string),
+        type_name: type_name.map(str::to_string),
         field_name: place.field.map(str::to_string),
         positions: place.positions.clone(),
         payload_of: place
@@ -333,6 +342,36 @@ mod tests {
                 (Some("C"), Some("c")),
                 (Some("D"), Some("d")),
             ]
+        );
+    }
+
+    /// `Some(port: 1)` is how `#![enable(unwrap_variant_newtypes)]` writes
+    /// `Some(Server(port: 1))`. The `Some` names no type, so the value is
+    /// resolved from its field like one written without a name — but only
+    /// where there is a field to resolve it from.
+    #[test]
+    fn test_find_type_context_some_holding_fields() {
+        let contexts_at = |content: &str| {
+            let column = content.find("port").unwrap() as u32;
+            find_type_context_at_position(&parse(content), content, Position::new(0, column))
+                .into_iter()
+                .map(|c| (c.type_name, c.field_name))
+                .collect::<Vec<_>>()
+        };
+        let name = |name: &str| Some(name.to_string());
+
+        assert_eq!(
+            contexts_at("Config(server: Some(port: 1, host: \"x\"))"),
+            vec![(name("Config"), None), (None, name("server"))]
+        );
+        assert_eq!(
+            contexts_at("Config(servers: [Some(port: 1)])"),
+            vec![(name("Config"), None), (None, name("servers"))]
+        );
+        // The payload of a tuple struct is the value of no field.
+        assert_eq!(
+            contexts_at("Wrapper(Some(port: 1, host: \"x\"))"),
+            vec![(name("Wrapper"), None), (name("Some"), None)]
         );
     }
 

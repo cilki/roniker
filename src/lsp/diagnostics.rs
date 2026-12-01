@@ -644,9 +644,21 @@ fn validate_nested_value<'a>(
         if unregistered(inner_type) {
             diagnostics.push(unknown_type_diag(inner_type));
         } else {
-            let is_none = field_type_normalized.starts_with("Option<")
-                && super::ts_utils::node_text(value_node, content) == Some("None");
-            if !is_none {
+            //
+            // Nor is there with the `Some(..)` that `unwrap_variant_newtypes`
+            // writes, whose parentheses hold the wrapped value's fields or
+            // elements rather than the wrapped value: see
+            // [`validate_unwrapped_some`].
+            let is_option = field_type_normalized.starts_with("Option<");
+            let is_none =
+                is_option && super::ts_utils::node_text(value_node, content) == Some("None");
+            let unwrapped = match is_option {
+                true => validate_unwrapped_some(value_node, content, inner_type, analyzer),
+                false => None,
+            };
+            if let Some(found) = unwrapped {
+                diagnostics.extend(found);
+            } else if !is_none {
                 let inner =
                     super::ts_utils::unwrap_some(value_node, content).unwrap_or(*value_node);
                 diagnostics.extend(validate_typed_value(&inner, content, inner_type, analyzer));
@@ -1024,34 +1036,164 @@ fn validate_node_with_type_info<'a>(
             if let Some(diagnostic) = struct_spelling_error(node, content, type_info) {
                 return vec![diagnostic];
             }
-            // The names serde accepts: serialized names, `skip` excluded,
-            // `flatten` expanded when the analyzer can resolve the target.
-            let fields = analyzer.effective_fields(type_info);
-            if is_positional(&fields) {
-                return validate_positional_values(
-                    node,
-                    content,
-                    type_info.written_name(),
-                    false,
-                    &fields,
-                    type_info.has_default,
-                    analyzer,
-                );
-            }
-            if let Some(diagnostic) = values_in_order_error(node, content, type_info.written_name())
-            {
-                return vec![diagnostic];
-            }
-            let expected = ExpectedStruct {
-                fields,
-                allow_unknown_fields: type_info.has_unresolved_flatten(analyzer),
-                has_default: type_info.has_default,
-                variant: None,
-                at_root,
-            };
-            validate_struct_node(node, content, &expected, analyzer)
+            validate_struct_contents(node, content, type_info, analyzer, at_root)
         }
         TypeKind::Enum(_) => validate_enum_node(node, content, type_info, analyzer),
+    }
+}
+
+/// Validate what is written between the parentheses of `node` against the
+/// struct `type_info`: its values in order for a tuple struct, its named
+/// fields for any other. The name in front of the parentheses is the caller's
+/// to judge — it is the struct's own, or left out, or the `Some` of
+/// [`validate_unwrapped_some`].
+fn validate_struct_contents(
+    node: &tree_sitter::Node<'_>,
+    content: &str,
+    type_info: &TypeInfo,
+    analyzer: &RustAnalyzer,
+    at_root: bool,
+) -> Vec<Diagnostic> {
+    // The names serde accepts: serialized names, `skip` excluded,
+    // `flatten` expanded when the analyzer can resolve the target.
+    let fields = analyzer.effective_fields(type_info);
+    if is_positional(&fields) {
+        return validate_positional_values(
+            node,
+            content,
+            type_info.written_name(),
+            false,
+            &fields,
+            type_info.has_default,
+            analyzer,
+        );
+    }
+    if let Some(diagnostic) = values_in_order_error(node, content, type_info.written_name()) {
+        return vec![diagnostic];
+    }
+    let expected = ExpectedStruct {
+        fields,
+        allow_unknown_fields: type_info.has_unresolved_flatten(analyzer),
+        has_default: type_info.has_default,
+        variant: None,
+        at_root,
+    };
+    validate_struct_node(node, content, &expected, analyzer)
+}
+
+/// Validate an `Option`'s `Some(..)` written with the parentheses of the value
+/// it wraps left out, when `value_node` is one: `Some(a: 1)` for
+/// `Some(Inner(a: 1))`, `Some(1, 2)` for `Some((1, 2))`, `Some()` for
+/// `Some(Marker)`. That is how `#![enable(unwrap_variant_newtypes)]` writes
+/// it — `ron` treats `Some` as the newtype variant it is — and under that
+/// header it is the *only* spelling `ron` takes for a wrapped struct, tuple or
+/// fixed-size array.
+///
+/// What stands between the `Some`'s parentheses is then the contents of a
+/// value of `inner_type`, the type the `Option` holds, and is held to it the
+/// way that value's own parentheses would be. Read as a value in its own right
+/// instead, the `Some(..)` was a struct called `Some` that nothing defines, so
+/// every correct document using the extension came back with `unknown type
+/// 'Some'` on each inhabited `Option` of a struct, and `(u8,u8) is written as
+/// a tuple, without a name, not as Some(..)` on each one of a tuple.
+///
+/// `None` when the value is not that spelling — a `Some` around exactly one
+/// value is the wrapped spelling, which the caller unwraps — or when
+/// `inner_type` is nothing the spelling exists for (a primitive, an enum, a
+/// collection), which the caller reports the way it did before.
+///
+/// Only a document that enables the extension gets this far. In any other,
+/// `ron` closes a `Some(` after one value, so the syntax check in
+/// [`validate_ron_with_analyzer`] has already reported the spelling and
+/// stopped there.
+fn validate_unwrapped_some(
+    value_node: &tree_sitter::Node<'_>,
+    content: &str,
+    inner_type: &str,
+    analyzer: &RustAnalyzer,
+) -> Option<Vec<Diagnostic>> {
+    use super::ts_utils;
+
+    if ts_utils::struct_name(value_node, content) != Some("Some") {
+        return None;
+    }
+    let named = !ts_utils::struct_fields(value_node).is_empty();
+    let values = ts_utils::struct_values(value_node, content);
+    if !named && values.len() == 1 {
+        return None;
+    }
+
+    // `ron` looks through a `Box` to the value it holds, but not through a
+    // second `Option`, which has a `Some(..)` of its own to write.
+    let mut clean = normalize_type(inner_type);
+    while let Some(inner) = wrapped_type(&clean, &TRANSPARENT_WRAPPERS) {
+        clean = Cow::Owned(inner.to_string());
+    }
+
+    // Left to the caller, the `Some(..)` would be read as a bare value of that
+    // second `Option` and come back here as its own `Some`, one level too
+    // deep: `Some(a: 1)` passing for an `Option<Option<Inner>>`.
+    if clean.starts_with("Option<") {
+        return Some(vec![type_mismatch(
+            value_node,
+            content,
+            &format!("expected {clean} inside Some(..), written Some(..) or None"),
+        )]);
+    }
+
+    if let Some(element_types) = tuple_element_types(&clean) {
+        // Named fields are no tuple's, and the caller says so.
+        if named {
+            return None;
+        }
+        return Some(validate_elements(
+            value_node,
+            content,
+            &clean,
+            &values,
+            &element_types,
+            element_types.len(),
+            |value, declared| validate_typed_value(value, content, declared, analyzer),
+        ));
+    }
+
+    match analyzer.get_type_info(&clean) {
+        Some(type_info) if matches!(type_info.kind, TypeKind::Struct(_)) => {
+            // A unit struct has nothing to write between the parentheses.
+            if type_info.unit {
+                if !named && values.is_empty() {
+                    return Some(Vec::new());
+                }
+                return Some(vec![error(
+                    struct_name_range(value_node, content),
+                    codes::TYPE_MISMATCH,
+                    format!(
+                        "Struct '{}' is a unit struct and cannot have data",
+                        type_info.written_name()
+                    ),
+                )]);
+            }
+            Some(validate_struct_contents(
+                value_node, content, type_info, analyzer, false,
+            ))
+        }
+        Some(_) => None,
+        // `Duration` and `SystemTime`, which the analyzer has no definition of
+        // and which are checked by deserializing the value into the real type:
+        // the parentheses the `Some` stands in front of are the record's own.
+        None => {
+            super::navigation::std_record_type(&clean)?;
+            let record = ts_utils::node_text(value_node, content)?
+                .strip_prefix("Some")?
+                .trim_start();
+            let value = ron::from_str::<Value>(record).ok()?;
+            Some(
+                std_record_mismatch(&clean, record, &value)
+                    .map(|tail| type_mismatch(value_node, content, &tail))
+                    .into_iter()
+                    .collect(),
+            )
+        }
     }
 }
 
@@ -6351,6 +6493,186 @@ mod tests {
                 "Type mismatch: 300 is out of range for u8".to_string()
             )]
         );
+    }
+
+    /// End to end from Rust source: under `#![enable(unwrap_variant_newtypes)]`
+    /// an `Option`'s `Some(..)` holds the *contents* of the value it wraps —
+    /// `Some(a: 1)` for a struct, `Some(1, 2)` for a tuple, `Some()` for a unit
+    /// struct — and `ron` takes no other spelling for those. Each inhabited
+    /// `Option` of one came back `unknown type 'Some'`, or `(u8,u8) is written
+    /// as a tuple, without a name, not as Some(..)`, on a document the
+    /// application loads.
+    ///
+    /// The types are compiled as well as analyzed, so every case is checked
+    /// against what `ron` makes of it.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_some_written_with_the_wrapped_values_contents() {
+        use serde::Deserialize;
+
+        macro_rules! declare {
+            ($($source:tt)*) => {
+                $($source)*
+                const SOURCE: &str = stringify!($($source)*);
+            };
+        }
+        declare! {
+            #[derive(Deserialize)]
+            #[allow(dead_code)]
+            pub struct Config {
+                pub inner: Option<Inner>,
+                pub boxed: Option<Box<Inner>>,
+                pub deep: Option<Option<Inner>>,
+                pub list: Option<Vec<Option<Inner>>>,
+                pub pair: Option<(u8, u8)>,
+                pub triple: Option<[u8; 3]>,
+                pub route: Option<Route>,
+                pub marker: Option<Marker>,
+                pub unit: Option<()>,
+                pub timeout: Option<std::time::Duration>,
+                pub mode: Option<Mode>,
+            }
+
+            #[derive(Deserialize)]
+            #[allow(dead_code)]
+            pub struct Inner {
+                pub a: u8,
+                pub mode: Option<Mode>,
+            }
+
+            #[derive(Deserialize)]
+            #[allow(dead_code)]
+            pub struct Route(pub String, pub u16);
+
+            #[derive(Deserialize)]
+            pub struct Marker;
+
+            #[derive(Deserialize)]
+            #[allow(dead_code)]
+            pub enum Mode {
+                Fast,
+                Slow { ms: u32 },
+            }
+        }
+
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_source_with_prefix("crate", SOURCE).unwrap();
+        let root = analyzer.get_type_info("crate::Config").expect("Config");
+
+        // Each field is written on line 2, eight columns in.
+        let document =
+            |field: &str| format!("#![enable(unwrap_variant_newtypes)]\nConfig(\n    {field},\n)");
+        let errors = |field: &str| {
+            let content = document(field);
+            let errors = validate_ron_with_analyzer(&content, None, root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| (d.range.start.character, d.message))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                errors.is_empty(),
+                ron::from_str::<Config>(&content).is_ok(),
+                "{field}: ron disagrees with {errors:?}"
+            );
+            errors
+        };
+
+        for field in [
+            "inner: Some(a: 1)",
+            "inner: Some(a: 1, mode: Some(Slow(ms: 5)))",
+            "boxed: Some(a: 1)",
+            "deep: Some(Some(a: 1))",
+            "list: Some([Some(a: 1), None])",
+            "pair: Some(1, 2)",
+            "triple: Some(1, 2, 3)",
+            "route: Some(\"/\", 80)",
+            "marker: Some()",
+            "unit: Some()",
+            "timeout: Some(secs: 1, nanos: 0)",
+            // An enum has parentheses of its own to keep.
+            "mode: Some(Fast)",
+            "mode: Some(Slow(ms: 5))",
+        ] {
+            assert_eq!(errors(field), Vec::new(), "{field}");
+        }
+
+        // What is inside is held to the wrapped type, and reported where it
+        // is written — a struct's missing fields on the `Some` that stands
+        // where its name would.
+        let cases: [(&str, &[(u32, &str)]); 13] = [
+            (
+                "inner: Some(b: 1)",
+                &[(16, "Unknown field 'b'"), (11, "Required fields: a")],
+            ),
+            // A second `Option` keeps a `Some(..)` of its own.
+            (
+                "deep: Some(a: 1)",
+                &[(
+                    10,
+                    "Type mismatch: expected Option<Inner> inside Some(..), written Some(..) or None",
+                )],
+            ),
+            ("inner: Some()", &[(11, "Required fields: a")]),
+            (
+                "inner: Some(a: 300)",
+                &[(19, "Type mismatch: 300 is out of range for u8")],
+            ),
+            (
+                "inner: Some(1, 2)",
+                &[(
+                    11,
+                    "Type mismatch: Inner is written with named fields, not with values in order",
+                )],
+            ),
+            (
+                "list: Some([Some(a: \"x\")])",
+                &[(24, "Type mismatch: expected u8, got string")],
+            ),
+            (
+                "pair: Some(1, 2, 3)",
+                &[(10, "Type mismatch: expected 2 elements for (u8,u8), got 3")],
+            ),
+            (
+                "pair: Some(1, \"x\")",
+                &[(18, "Type mismatch: expected u8, got string")],
+            ),
+            (
+                "triple: Some(1, 2)",
+                &[(12, "Type mismatch: expected 3 elements for [u8;3], got 2")],
+            ),
+            (
+                "route: Some(80, \"/\")",
+                &[
+                    (16, "Type mismatch: expected String, got number"),
+                    (20, "Type mismatch: expected u16, got string"),
+                ],
+            ),
+            (
+                "route: Some(path: \"/\")",
+                &[(
+                    11,
+                    "Type mismatch: Route is written with its values in order, not with named fields",
+                )],
+            ),
+            (
+                "marker: Some(1, 2)",
+                &[(12, "Struct 'Marker' is a unit struct and cannot have data")],
+            ),
+            (
+                "timeout: Some(secs: 1)",
+                &[(
+                    13,
+                    "Type mismatch: invalid Duration: Unexpected missing field named `nanos`",
+                )],
+            ),
+        ];
+        for (field, expected) in cases {
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(column, message)| (*column, message.to_string()))
+                .collect();
+            assert_eq!(errors(field), expected, "{field}");
+        }
     }
 
     #[test]

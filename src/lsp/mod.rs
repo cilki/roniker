@@ -2212,6 +2212,10 @@ Document::new(content.to_string()),
     /// resolved to no type: hover found nothing, completion offered nothing,
     /// and rename fell back to matching by name, renaming the root's own
     /// `port` along with the server's.
+    ///
+    /// So did the `Some(..)` that `#![enable(unwrap_variant_newtypes)]` writes
+    /// with the server's parentheses left out, `Some(port: 80)`: it is no
+    /// wrapper around one value, and was looked up as a struct called `Some`.
     #[tokio::test]
     async fn test_nested_resolution_sees_through_some() {
         let mut analyzer = RustAnalyzer::with_root_type("crate::Config");
@@ -2256,9 +2260,9 @@ Document::new(content.to_string()),
             position,
         };
 
-        for nested in ["Server", ""] {
+        for (nested, close) in [("Server(", "))"), ("(", "))"), ("", ")")] {
             let content = format!(
-                "(\n    server: Some({nested}(\n        port: 80,\n    )),\n    port: 1,\n)"
+                "(\n    server: Some({nested}\n        port: 80,\n    {close},\n    port: 1,\n)"
             );
             backend
                 .documents
@@ -2278,11 +2282,11 @@ Document::new(content.to_string()),
                 ..
             }) = hover
             else {
-                panic!("hover on 'port' inside Some({nested}(..)) returned nothing");
+                panic!("hover on 'port' inside Some({nested}..{close} returned nothing");
             };
             assert!(
                 markup.value.contains("Port to bind"),
-                "hover inside Some({nested}(..)) should document Server::port. Got: {}",
+                "hover inside Some({nested}..{close} should document Server::port. Got: {}",
                 markup.value
             );
 
@@ -2300,11 +2304,11 @@ Document::new(content.to_string()),
             assert_eq!(
                 lines,
                 vec![2],
-                "rename inside Some({nested}(..)) should leave Config::port alone"
+                "rename inside Some({nested}..{close} should leave Config::port alone"
             );
 
             let with_blank_line = format!(
-                "(\n    server: Some({nested}(\n        port: 80,\n        \n    )),\n    port: 1,\n)"
+                "(\n    server: Some({nested}\n        port: 80,\n        \n    {close},\n    port: 1,\n)"
             );
             backend
                 .documents
@@ -2321,13 +2325,13 @@ Document::new(content.to_string()),
                 .await
                 .unwrap();
             let Some(CompletionResponse::Array(items)) = completion else {
-                panic!("completion inside Some({nested}(..)) returned nothing");
+                panic!("completion inside Some({nested}..{close} returned nothing");
             };
             let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
             assert_eq!(
                 labels,
                 vec!["host"],
-                "completion inside Some({nested}(..)) should offer Server's unwritten fields"
+                "completion inside Some({nested}..{close} should offer Server's unwritten fields"
             );
         }
     }
