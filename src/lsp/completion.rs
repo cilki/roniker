@@ -22,10 +22,10 @@ use tree_sitter::Tree;
 enum CompletionContext {
     /// Completing field names (e.g., after comma or opening paren)
     FieldName,
-    /// Completing a value after a colon
+    /// Completing a value after a colon, whether none of it is typed yet
+    /// (`mode: |`) or it is a word half typed (`mode: Pr|`): the client
+    /// filters what is offered by that word, so both are offered the same.
     FieldValue(ValueSlot),
-    /// Completing the struct type name of a nested value
-    StructType(ValueSlot),
     /// Completing the name of a value whose parentheses are already written —
     /// `Serv|erConfig(host: "x")`, `cus|tom(verbosity: 3)` — so only the name
     /// is inserted, not another pair of them.
@@ -633,7 +633,7 @@ fn struct_body_context(
 }
 
 /// The context for a cursor somewhere within `field_node`: a value (or the name
-/// of the type that value is about to be given) once the cursor is past the
+/// of one whose parentheses are already written) once the cursor is past the
 /// field's name, and otherwise the field name itself.
 fn field_completion_context(
     field_node: &tree_sitter::Node,
@@ -679,23 +679,14 @@ fn value_context(
 
     // On the name of a struct value or variant that already has its
     // parentheses.
-    if innermost.is_some_and(|value| {
+    let on_name = innermost.is_some_and(|value| {
         !ts_utils::is_some_wrapper(&value, content)
             && tree_sitter_parser::cursor_on_struct_name(&value, cursor)
-    }) {
-        return CompletionContext::ValueName(slot);
+    });
+    match on_name {
+        true => CompletionContext::ValueName(slot),
+        false => CompletionContext::FieldValue(slot),
     }
-
-    // Check if there's already some text (might be completing a type)
-    if let Some(val_text) = innermost.and_then(|value| ts_utils::node_text(&value, content))
-        && val_text
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
-    {
-        return CompletionContext::StructType(slot);
-    }
-
-    CompletionContext::FieldValue(slot)
 }
 
 /// Generate completions for a given type (already navigated to the innermost type).
@@ -772,19 +763,6 @@ fn value_completions(
                 completions
             }
         }
-        // A bare word is the start of a type or variant name — or of any other
-        // value spelled as a word: `t` on the way to `true`, `So` to `Some(..)`.
-        // A field whose type names no workspace type gets its plain values, or
-        // a half-typed `debug: t` was offered nothing at all.
-        CompletionContext::StructType(slot) => field_type(slot)
-            .map(|t| {
-                let types = generate_type_completions_by_type(&t, analyzer);
-                match types.is_empty() {
-                    true => generate_value_completions_by_type(&t, analyzer),
-                    false => types,
-                }
-            })
-            .unwrap_or_default(),
         CompletionContext::ValueName(slot) => field_type(slot)
             .map(|t| generate_type_completions_by_type(&t, analyzer))
             .unwrap_or_default()
@@ -1067,13 +1045,14 @@ fn workspace_type_completions(type_info: &TypeInfo) -> Vec<CompletionItem> {
     }
 }
 
-/// Type completions for a field whose value is being written as a bare
-/// identifier, looking through the wrappers it is declared with — see
-/// [`value_type`](super::navigation::value_type).
+/// The names a value already written with its parentheses can take, for a
+/// field declared as `field_type`: the workspace type it holds, found through
+/// the wrappers it is declared with — see
+/// [`value_type`](super::navigation::value_type). The wrappers are looked
+/// through because the name sits inside whatever the document wrote for them.
 ///
-/// An enum field's value is a variant name, which the syntactic context
-/// detection can't tell apart from a struct type name (both are bare
-/// identifiers), so an enum offers its variants rather than its own name.
+/// An enum's value is named by a variant, so an enum offers its variants
+/// rather than its own name.
 fn generate_type_completions_by_type(
     field_type: &str,
     analyzer: &RustAnalyzer,
@@ -1602,8 +1581,8 @@ mod tests {
     #[test]
     fn test_enum_field_value_completes_variants_not_type_name() {
         // A struct field whose type is an enum. When the user starts typing the
-        // value (e.g. `mode: P`), the syntactic context is `StructType`, but the
-        // value they want is an enum variant, not the enum's type name.
+        // value (e.g. `mode: P`), the value they want is an enum variant, not
+        // the enum's type name.
         let parent = TypeInfo {
             name: "Config".to_string(),
             kind: TypeKind::Struct(vec![FieldInfo {
@@ -1691,8 +1670,6 @@ mod tests {
         analyzer.add_type(enum_type);
         analyzer.add_type(unrelated);
 
-        // A value not typed yet puts the cursor in `FieldValue` (not
-        // `StructType`) context, since there is no identifier to complete.
         let content = "Config(\n    mode: \n)";
         let position = Position::new(1, 10); // after `mode: `
         let tree = crate::lsp::ts_utils::parse(content);
@@ -2261,6 +2238,68 @@ mod tests {
                 labels.contains(&expected.to_string()),
                 "{expected} should be offered for {content:?}: {labels:?}"
             );
+        }
+    }
+
+    /// A word half typed used to be completed along a path of its own, which
+    /// looked through every wrapper of the field's type for a workspace type
+    /// to name. An `Option<Mode>` was offered a bare `Fast` and no `None`, a
+    /// `Vec<Mode>` a `Fast` with no brackets around it, a map its value type
+    /// with no braces, and a field whose type was never registered nothing at
+    /// all. The word is what the client filters the list by, so it is offered
+    /// what the same field is offered before anything is typed.
+    #[test]
+    fn test_half_typed_word_completed_like_a_value_not_typed_yet() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let mode = TypeInfo {
+            name: "Mode".to_string(),
+            kind: TypeKind::Enum(vec![EnumVariant {
+                name: "Fast".to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let limits = TypeInfo {
+            name: "Limits".to_string(),
+            kind: TypeKind::Struct(vec![field("max", "u32")]),
+            ..Default::default()
+        };
+
+        for (type_name, expected) in [
+            ("Mode", vec!["Fast"]),
+            ("Option<Mode>", vec!["Some(Fast)", "None"]),
+            ("Vec<Mode>", vec!["[]", "[...]"]),
+            ("HashMap<String, Limits>", vec!["{}", "{...}"]),
+            ("Option<Limits>", vec!["Some(Limits)", "None"]),
+            ("Option<Box<Mode>>", vec!["Some(Fast)", "None"]),
+            // The fallback: every registered type.
+            ("Unregistered", vec!["Config", "Limits", "Mode"]),
+        ] {
+            let root = TypeInfo {
+                name: "Config".to_string(),
+                kind: TypeKind::Struct(vec![field("value", type_name)]),
+                ..Default::default()
+            };
+            let mut analyzer = RustAnalyzer::new();
+            analyzer.add_type(root.clone());
+            analyzer.add_type(mode.clone());
+            analyzer.add_type(limits.clone());
+
+            for (content, character) in [
+                ("Config(value: )", 14),
+                ("Config(value: S)", 15),
+                ("Config(value: No,)", 16),
+            ] {
+                let mut labels = labels_at(content, Position::new(0, character), &root, &analyzer);
+                labels.sort();
+                let mut expected: Vec<String> = expected.iter().map(|l| l.to_string()).collect();
+                expected.sort();
+                assert_eq!(labels, expected, "{type_name} for {content:?}");
+            }
         }
     }
 

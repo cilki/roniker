@@ -460,6 +460,9 @@ What gets offered depends on where in the value the cursor sits:
   (`server: Serv|erConfig(..)`, `mode: Cu|stom(level: 1)`): the names that fit
   there — the struct the field is declared as, or the enum's variants — and
   only the name is inserted, so the parentheses and what is in them are kept.
+- On a value half typed as a bare word (`mode: Pr|`, `timeout: No|`): exactly
+  what the same position is offered before anything is typed. The word is what
+  the client filters the list by; it doesn't change the list.
 - Every registered type, as a fallback, when the field's declared type yields
   none of the above — anything the build script was not given the source for.
 
