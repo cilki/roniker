@@ -146,10 +146,11 @@ Each error is tagged with a stable code so editors can filter them:
   nothing in the workspace defines (`unknown type 'Bogus'`) — each reported
   on the misnamed value and nothing else, wherever it sits in the document,
   since `ron` stops at the name before reading a field and the fields inside
-  are the named type's, not the expected type's gone wrong —, a literal where
-  a struct belongs (`expected ServerConfig, got integer`), a value that names
-  no variant at all in an enum field (`unknown variant '42' for enum
-  ServerMode`), a unit variant written with parentheses (`storage: Memory()`,
+  are the named type's, not the expected type's gone wrong —, a literal, an
+  array or a map where a struct or an enum belongs (`expected ServerConfig,
+  got integer`, `expected ServerMode, got string`), whichever way the literal
+  is spelled (`0x2A`, `r"raw"`) and whichever way the field's declaration
+  spells the type, a unit variant written with parentheses (`storage: Memory()`,
   with or without data inside — `ron` reads a unit variant as its bare name
   and nothing else), or a variant that declares fields written as a bare
   name (`storage: S3` for an `S3(String)` variant, which `ron` refuses for
@@ -167,8 +168,8 @@ Each error is tagged with a stable code so editors can filter them:
   `expected Configuration, got ServerConfig` on that first line and nothing
   else, since `ron` stops there too and the fields inside are not
   `Configuration`'s fields gone wrong. Mind the code when filtering by it: a
-  message reading *unknown type* or *unknown variant* is still tagged
-  `type-mismatch`, not `unknown-type` or `unknown-variant`. Lastly it is the
+  message reading *unknown type* is still tagged `type-mismatch`, not
+  `unknown-type`. Lastly it is the
   four ways a tuple or fixed-size array field can go wrong, for which see
   [Tuples and arrays](#tuples-and-arrays) below: the bracket spelling
   (`[u32; 3] is written as a tuple, not an array`), a name in front of the
