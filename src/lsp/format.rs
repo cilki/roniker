@@ -20,46 +20,11 @@ pub fn indent_unit(tab_size: u32, insert_spaces: bool) -> String {
     }
 }
 
-/// Represents a comment found in the source
-#[derive(Debug, Clone)]
-struct Comment {
-    /// The comment's text. A line comment in a CRLF document runs up to the
-    /// `\n`, so its `\r` is cut off here: the formatter ends the line itself.
-    text: String,
-    /// The byte position where this comment starts
-    start_byte: usize,
-    /// The byte position where this comment ends
-    end_byte: usize,
-    /// True if this comment follows one of the items being laid out on that
-    /// item's own line, and so stays after it there.
-    is_trailing: bool,
-}
-
-/// Collect the comments among `node`'s children, `items` being the children
-/// that are laid out one per line.
-///
-/// A comment is trailing when an item ends on the line it starts on. Only an
-/// item counts: the struct name ahead of the `(` and the punctuation between
-/// items are never anchors, so `Foo( // c` keeps its comment above the first
-/// item, while `A, // c` keeps it after `A` — whatever kind of node `A` is.
-fn collect_inner_comments(node: &Node, content: &str, items: &[Node]) -> Vec<Comment> {
+/// The comments among `node`'s children, in document order.
+fn comments<'t>(node: &Node<'t>) -> Vec<Node<'t>> {
     let mut cursor = node.walk();
     node.children(&mut cursor)
         .filter(ts_utils::is_comment)
-        .filter_map(|child| {
-            let text = ts_utils::node_text(&child, content)?;
-            let start_byte = child.start_byte();
-            let is_trailing = items.iter().any(|item| {
-                item.end_byte() <= start_byte
-                    && !content[item.end_byte()..start_byte].contains('\n')
-            });
-            Some(Comment {
-                text: text.trim_end_matches('\r').to_string(),
-                start_byte,
-                end_byte: child.end_byte(),
-                is_trailing,
-            })
-        })
         .collect()
 }
 
@@ -299,15 +264,28 @@ impl Formatter<'_> {
     /// Lay out `items`, the children of `node`, one per line at `level` levels
     /// of indentation, with `node`'s comments kept in their place: leading
     /// comments above the item, the item itself followed by `terminator` and
-    /// any trailing comment after it, and the comments that follow the last
+    /// any trailing comments after it, and the comments that follow the last
     /// item on lines of their own after it. Every line written ends in a line
     /// break, the last one included.
+    ///
+    /// The comments are taken in document order, each by the first of those
+    /// three places it reaches, so every one of them is written exactly once.
+    ///
+    /// A comment is trailing when the item ends on the line it starts on. Only
+    /// an item counts: the struct name ahead of the `(` and the punctuation
+    /// between items are never anchors, so `Foo( // c` keeps its comment above
+    /// the first item, while `A, // c` keeps it after `A` — whatever kind of
+    /// node `A` is.
     fn lines(&mut self, node: &Node, items: &[Node<'_>], level: usize, terminator: &str) {
-        let comments = collect_inner_comments(node, self.content, items);
+        let content = self.content;
+        let comments = comments(node);
+        let mut comments = comments.iter().peekable();
 
         self.prev_end = None;
         for (i, item) in items.iter().enumerate() {
-            self.leading_comments(&comments, items, i, level);
+            while let Some(comment) = comments.next_if(|c| c.start_byte() < item.start_byte()) {
+                self.own_line_comment(comment, level);
+            }
 
             self.separate_from_previous(item.start_byte());
             self.indent(level);
@@ -315,11 +293,20 @@ impl Formatter<'_> {
             self.prev_end = Some(item.end_byte());
             self.output.push_str(terminator);
 
-            self.trailing_comment(&comments, items, i);
+            let next_start = items.get(i + 1).map_or(usize::MAX, Node::start_byte);
+            while let Some(comment) = comments.next_if(|c| {
+                c.start_byte() < next_start
+                    && !content[item.end_byte()..c.start_byte()].contains('\n')
+            }) {
+                self.output.push(' ');
+                self.output.push_str(comment_text(comment, content));
+            }
             self.output.push_str(self.newline);
         }
 
-        self.remaining_comments(&comments, items, level);
+        for comment in comments {
+            self.own_line_comment(comment, level);
+        }
     }
 
     /// Lay out a struct value: `Name(...)`, or `(...)` when the document leaves
@@ -358,7 +345,7 @@ impl Formatter<'_> {
         // A comment among the values is the one thing that line can't hold, so
         // it gives up the shorter form rather than the comment.
         if let [only] = values.as_slice()
-            && collect_inner_comments(node, self.content, &values).is_empty()
+            && comments(node).is_empty()
         {
             self.output.push('(');
             self.node(only, level);
@@ -392,71 +379,24 @@ impl Formatter<'_> {
         self.node(&value, level);
     }
 
-    /// Emit the leading (non-trailing) comments that fall before `items[i]` and
-    /// after the item before it, one per line at `level` levels of indentation.
-    ///
-    /// No comment reaches this twice, so nothing records which ones have
-    /// already been written. The window each `i` accepts — past `items[i - 1]`
-    /// and before `items[i]` — is disjoint from every other `i`'s, from the
-    /// window [`Formatter::trailing_comment`] accepts (which wants a *trailing*
-    /// comment), and from [`Formatter::remaining_comments`]' (which starts past
-    /// the last item). A comment belongs to exactly one of them, and the three
-    /// only ever look at one node's own children.
-    fn leading_comments(
-        &mut self,
-        comments: &[Comment],
-        items: &[Node<'_>],
-        i: usize,
-        level: usize,
-    ) {
-        for comment in comments {
-            if !comment.is_trailing
-                && comment.end_byte <= items[i].start_byte()
-                && (i == 0 || comment.start_byte > items[i - 1].end_byte())
-            {
-                self.own_line_comment(comment, level);
-            }
-        }
-    }
-
-    /// Emit the single trailing comment (if any) that belongs after `items[i]`
-    /// and before the next item.
-    fn trailing_comment(&mut self, comments: &[Comment], items: &[Node<'_>], i: usize) {
-        let next_start = items.get(i + 1).map(|n| n.start_byte());
-        let trailing = comments.iter().find(|comment| {
-            comment.is_trailing
-                && comment.start_byte > items[i].end_byte()
-                && next_start.is_none_or(|start| comment.end_byte <= start)
-        });
-
-        if let Some(comment) = trailing {
-            self.output.push(' ');
-            self.output.push_str(&comment.text);
-        }
-    }
-
-    /// Emit the non-trailing comments that follow the last item in a container,
-    /// one per line at `level` levels of indentation.
-    fn remaining_comments(&mut self, comments: &[Comment], items: &[Node<'_>], level: usize) {
-        let Some(last) = items.last() else {
-            return;
-        };
-        for comment in comments {
-            if !comment.is_trailing && comment.start_byte > last.end_byte() {
-                self.own_line_comment(comment, level);
-            }
-        }
-    }
-
     /// Write `comment` on a line of its own at `level` levels of indentation,
     /// after a blank line if the source had one before it.
-    fn own_line_comment(&mut self, comment: &Comment, level: usize) {
-        self.separate_from_previous(comment.start_byte);
+    fn own_line_comment(&mut self, comment: &Node, level: usize) {
+        self.separate_from_previous(comment.start_byte());
         self.indent(level);
-        self.output.push_str(&comment.text);
+        self.output.push_str(comment_text(comment, self.content));
         self.output.push_str(self.newline);
-        self.prev_end = Some(comment.end_byte);
+        self.prev_end = Some(comment.end_byte());
     }
+}
+
+/// A comment's text as it is written out. A line comment in a CRLF document
+/// runs up to the `\n`, so its `\r` is cut off here: the formatter ends the
+/// line itself.
+fn comment_text<'a>(comment: &Node, content: &'a str) -> &'a str {
+    ts_utils::node_text(comment, content)
+        .unwrap_or_default()
+        .trim_end_matches('\r')
 }
 
 #[cfg(test)]
@@ -565,6 +505,28 @@ mod tests {
             format_ron("Foo( // c\n    A,\n    B,\n)"),
             "Foo(\n    // c\n    A,\n    B,\n)"
         );
+    }
+
+    /// Every comment after an item on its line stays there, not only the first
+    /// of them, and so does one written straight after the item with no space
+    /// between. Both used to be left out of the layout, and so deleted.
+    #[test]
+    fn test_every_inline_comment_after_an_item_is_kept() {
+        for (input, expected) in [
+            (
+                "(a: 1, /* x */ /* y */\n b: 2)",
+                "(\n    a: 1, /* x */ /* y */\n    b: 2,\n)",
+            ),
+            (
+                "[1, /* a */ /* b */ 2 /* c */ // d\n]",
+                "[\n    1, /* a */ /* b */\n    2, /* c */ // d\n]",
+            ),
+            ("(a: 1/* c */, b: 2)", "(\n    a: 1, /* c */\n    b: 2,\n)"),
+        ] {
+            assert_eq!(format_ron(input), expected, "{input}");
+            // Laying the result out again changes nothing.
+            assert_eq!(format_ron(expected), expected, "{expected}");
+        }
     }
 
     #[test]

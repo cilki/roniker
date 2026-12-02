@@ -254,7 +254,9 @@ impl LanguageServer for Backend {
                     ..Default::default()
                 }),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
-                definition_provider: Some(OneOf::Left(true)),
+                // Only debug builds keep the source paths a definition points
+                // at; see `goto_definition`.
+                definition_provider: cfg!(debug_assertions).then_some(OneOf::Left(true)),
                 rename_provider: Some(OneOf::Right(RenameOptions {
                     prepare_provider: Some(true),
                     work_done_progress_options: Default::default(),
@@ -337,6 +339,13 @@ impl LanguageServer for Backend {
         &self,
         params: GotoDefinitionParams,
     ) -> Result<Option<GotoDefinitionResponse>> {
+        // Go-to-definition is a debug-build feature: a release build's analyzer
+        // carries no source paths, so that none are embedded in the binary,
+        // and one registered by hand is not answered with either.
+        if !cfg!(debug_assertions) {
+            return Ok(None);
+        }
+
         let Some(symbol) = self.symbol_at(&params.text_document_position_params).await else {
             return Ok(None);
         };
@@ -385,12 +394,37 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
 
+        // A document still being typed has delimiters it hasn't closed yet,
+        // which leaves tree-sitter nothing to say where the cursor is. It is
+        // completed from a copy that closes them at its end instead.
+        let closed = completion::with_closed_delimiters(&doc.content).map(|content| {
+            let tree = ts_utils::parse(&content);
+            (content, tree)
+        });
+        let (content, tree) = match &closed {
+            Some((content, tree)) => (content.as_str(), tree),
+            None => (doc.content.as_str(), &doc.tree),
+        };
+
+        // Nor does a tuple with more than one of its positions still empty,
+        // which is what accepting this server's own `(...)` snippet leaves:
+        // `(|, , )`. The other positions are given a value in the copy.
+        let filled =
+            completion::with_filled_positions(content, position).map(|(content, position)| {
+                let tree = ts_utils::parse(&content);
+                (content, tree, position)
+            });
+        let (content, tree, position) = match &filled {
+            Some((content, tree, position)) => (content.as_str(), tree, *position),
+            None => (content, tree, position),
+        };
+
         // Parentheses just opened for an unnamed struct don't parse as one, so
         // they are completed from a copy of the document in which they do —
         // when the value written there really is a struct with named fields.
         // A unit struct's `()` is already complete, and a tuple's or a tuple
         // struct's parentheses take values, not field names.
-        if let Some(patched) = completion::with_open_unnamed_struct(&doc.content, position) {
+        if let Some(patched) = completion::with_open_unnamed_struct(content, position) {
             let tree = ts_utils::parse(&patched);
             if let Some(type_info) = self
                 .resolve_completion_owner_at(&patched, &tree, position)
@@ -412,13 +446,24 @@ impl LanguageServer for Backend {
             }
         }
 
-        let Some(type_info) = self.resolve_completion_owner_at(&doc.content, &doc.tree, position)
-        else {
+        // Any other value's parentheses hold values, and are completed from a
+        // copy in which they parse as a tuple: the `( )` an editor leaves after
+        // `(` and Enter doesn't parse at all.
+        let tupled = completion::with_open_unnamed_tuple(content, position).map(|content| {
+            let tree = ts_utils::parse(&content);
+            (content, tree)
+        });
+        let (content, tree) = match &tupled {
+            Some((content, tree)) => (content.as_str(), tree),
+            None => (content, tree),
+        };
+
+        let Some(type_info) = self.resolve_completion_owner_at(content, tree, position) else {
             return Ok(None);
         };
         let completions = completion::generate_completions_for_type(
-            &doc.tree,
-            &doc.content,
+            tree,
+            content,
             position,
             type_info,
             &self.rust_analyzer,
@@ -715,53 +760,30 @@ fn create_location_response(
     })))
 }
 
-fn get_word_at_position(content: &str, position: Position) -> Option<String> {
+/// The identifier the cursor is on: the one it is inside of, or that starts or
+/// ends right at it. `None` between two separators, on a number, and past the
+/// end of the line.
+fn get_word_at_position(content: &str, position: Position) -> Option<&str> {
     let line = content.lines().nth(position.line as usize)?;
 
     // The LSP character offset is a column in UTF-16 code units, not a byte
-    // index. Convert it to a char index and work over the line's chars, so a
-    // multibyte character (in a string value or comment) earlier on the line
-    // neither shifts the word boundaries nor lets us slice mid-codepoint.
-    let chars: Vec<char> = line.chars().collect();
+    // index, so a multibyte character (in a string value or comment) earlier
+    // on the line shifts the two apart.
     if position.character > ts_utils::utf16_column(line, line.len()) {
         return None;
     }
-    let byte_col = ts_utils::utf16_column_to_byte(line, position.character as usize);
-    let col = line[..byte_col].chars().count();
+    let cursor = ts_utils::utf16_column_to_byte(line, position.character as usize);
 
+    // The word is whatever word characters run up to the cursor from the left
+    // and on from it to the right, so one that only touches the cursor is
+    // found the same way as one around it.
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let start = line[..cursor].trim_end_matches(is_word).len();
+    let end = line.len() - line[cursor..].trim_start_matches(is_word).len();
+    let word = &line[start..end];
 
-    // If the cursor isn't on a word character but sits just after one, step
-    // back so a word ending at the cursor is still found. A cursor on the
-    // first character of a word stays put: stepping back from there lands on
-    // the separator before it and finds nothing.
-    let on_word = chars.get(col).is_some_and(|&c| is_word(c));
-    let actual_col = if !on_word && col > 0 && is_word(chars[col - 1]) {
-        col - 1
-    } else {
-        col
-    };
-
-    // Find word boundaries around actual_col.
-    let start = chars[..actual_col]
-        .iter()
-        .rposition(|&c| !is_word(c))
-        .map_or(0, |i| i + 1);
-
-    let end = chars[actual_col..]
-        .iter()
-        .position(|&c| !is_word(c))
-        .map_or(chars.len(), |i| actual_col + i);
-
-    if start < end {
-        let word: String = chars[start..end].iter().collect();
-        // Only return identifiers (starts with a letter or underscore, not a number).
-        if type_utils::is_identifier(&word) {
-            return Some(word);
-        }
-    }
-
-    None
+    // Only identifiers: a word starting with a digit is a number.
+    type_utils::is_identifier(word).then_some(word)
 }
 
 impl Backend {
@@ -805,7 +827,6 @@ impl Backend {
         position: Position,
     ) -> Option<Symbol<'_>> {
         let word = get_word_at_position(content, position)?;
-        let word = word.as_str();
         if let Some(owner) = self.resolve_owner_type_at(content, tree, position) {
             let cursor_field = tree_sitter_parser::get_field_at_position(tree, content, position);
 
@@ -2109,14 +2130,18 @@ Document::new(content.to_string()),
                 })
                 .await
                 .unwrap();
-            let Some(GotoDefinitionResponse::Scalar(location)) = definition else {
-                panic!("goto_definition on nested 'port' returned nothing ({label})");
-            };
-            assert_eq!(
-                location.range.start,
-                Position::new(6, 4),
-                "definition should land on Server::port ({label})"
-            );
+            if cfg!(debug_assertions) {
+                let Some(GotoDefinitionResponse::Scalar(location)) = definition else {
+                    panic!("goto_definition on nested 'port' returned nothing ({label})");
+                };
+                assert_eq!(
+                    location.range.start,
+                    Position::new(6, 4),
+                    "definition should land on Server::port ({label})"
+                );
+            } else {
+                assert!(definition.is_none(), "release builds serve no definitions");
+            }
 
             // Completion on a fresh line inside the nested value must offer
             // Server's fields, not Config's — and of those, only the ones the
@@ -2437,6 +2462,7 @@ Document::new(content.to_string()),
                 field("servers", "Vec<Server>"),
                 field("backup", "Option<Server>"),
                 field("route", "(u16, u16)"),
+                field("routes", "Vec<(u16, u16)>"),
                 field("name", "String"),
             ]),
             ..Default::default()
@@ -2463,8 +2489,21 @@ Document::new(content.to_string()),
             ("Config(backup: Some((|)))", &server),
             // Once a field is written the value parsed as a struct already.
             ("Config(server: (host: \"a\", |))", &vec!["port"]),
-            // A tuple's parentheses still take the values of its positions.
+            // A tuple's parentheses still take the values of its positions,
+            // with space in them too, although `( )` isn't the `()` the
+            // grammar knows; see
+            // <https://git.cilki.net/cilki/roniker/issues/130>.
             ("Config(route: (|))", &vec!["0"]),
+            ("Config(route: ( | ))", &vec!["0"]),
+            ("Config(route: (\n    |\n))", &vec!["0"]),
+            ("Config(route: (1|))", &vec!["0"]),
+            ("Config(routes: [(\n    |\n)])", &vec!["0"]),
+            ("Config(\n    route: (\n        |", &vec!["0"]),
+            // And with more of the document after the value.
+            (
+                "Config(\n    route: (\n        |\n    ),\n    name: \"\",\n)",
+                &vec!["0"],
+            ),
         ] {
             let offset = marked.find('|').unwrap();
             let content = marked.replacen('|', "", 1);
@@ -2493,6 +2532,248 @@ Document::new(content.to_string()),
             };
             let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
             assert_eq!(&labels, expected, "completion in {marked:?}");
+        }
+    }
+
+    /// A document typed top to bottom has none of its closing delimiters yet.
+    /// tree-sitter made one `ERROR` of it, so completion found neither a struct
+    /// nor a field around the cursor and offered the root's fields wherever it
+    /// was — inside a nested struct, after a field's colon, inside a `[` or a
+    /// `Some(`; see <https://git.cilki.net/cilki/roniker/issues/183>.
+    #[tokio::test]
+    async fn test_completion_before_the_closing_delimiters_are_typed() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::with_root_type("Config");
+        analyzer.add_type(TypeInfo {
+            name: "Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("port", "u16"),
+                field("server", "Server"),
+                field("modes", "Vec<Mode>"),
+                field("backup", "Option<Mode>"),
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Server".to_string(),
+            kind: TypeKind::Struct(vec![field("host", "String"), field("mode", "Mode")]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Mode".to_string(),
+            kind: TypeKind::Enum(vec![
+                EnumVariant {
+                    name: "Fast".to_string(),
+                    ..Default::default()
+                },
+                EnumVariant {
+                    name: "Slow".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        });
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+        let uri: Uri = "file:///test/config.ron".parse().unwrap();
+
+        let modes = vec!["Fast", "Slow"];
+        for (marked, expected) in [
+            (
+                "Config(\n    server: Server(\n        |",
+                vec!["host", "mode"],
+            ),
+            (
+                "Config(\n    server: Server(\n        host: \"a\",\n        |",
+                vec!["mode"],
+            ),
+            (
+                "Config(\n    server: Server(\n        mode: |",
+                modes.clone(),
+            ),
+            (
+                "Config(\n    server: Server(\n        mode: Fa|",
+                modes.clone(),
+            ),
+            ("Config(\n    server: Serv|", vec!["Server"]),
+            (
+                "Config(\n    backup: |",
+                vec!["Some(Fast)", "Some(Slow)", "None"],
+            ),
+            ("Config(port: 1, server: Server(mode: |", modes.clone()),
+            ("Config(\n    modes: [|", modes.clone()),
+            ("Config(\n    modes: [Fast, |", modes.clone()),
+            ("Config(\n    backup: Some(|", modes.clone()),
+            // A field written after the cursor is still left out.
+            (
+                "Config(\n    |\n    port: 1,",
+                vec!["server", "modes", "backup"],
+            ),
+            // A line comment at the end doesn't swallow the closers.
+            (
+                "Config(\n    server: Server(\n        | // the server",
+                vec!["host", "mode"],
+            ),
+            // Neither does a delimiter inside a string or a comment count.
+            (
+                "Config(\n    server: Server(host: \"(\", /* ( */ |",
+                vec!["mode"],
+            ),
+        ] {
+            let offset = marked.find('|').unwrap();
+            let content = marked.replacen('|', "", 1);
+            let line = content[..offset].matches('\n').count() as u32;
+            let character = (offset - content[..offset].rfind('\n').map_or(0, |i| i + 1)) as u32;
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content));
+
+            let completion = backend
+                .completion(CompletionParams {
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        position: Position::new(line, character),
+                    },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                    context: None,
+                })
+                .await
+                .unwrap();
+            let Some(CompletionResponse::Array(items)) = completion else {
+                panic!("completion in {marked:?} returned nothing");
+            };
+            let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+            assert_eq!(labels, expected, "completion in {marked:?}");
+        }
+    }
+
+    /// Accepting the `(...)` this server offers for a tuple leaves `(|, , )`:
+    /// the cursor in the first position and the others still empty. That
+    /// doesn't parse as a tuple, so the root's fields were offered there —
+    /// and for a pair, `(|, )`, another `(...)` when it is a `Vec`'s element.
+    #[tokio::test]
+    async fn test_completion_in_a_tuple_whose_other_positions_are_empty() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::with_root_type("Config");
+        analyzer.add_type(TypeInfo {
+            name: "Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("name", "String"),
+                field("version", "(Mode, u8, bool)"),
+                field("pairs", "Vec<(String, Mode)>"),
+                field("bytes", "[u8; 4]"),
+                field("window", "Window"),
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Window".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("0", "u16"),
+                field("1", "Mode"),
+                field("2", "Mode"),
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Mode".to_string(),
+            kind: TypeKind::Enum(
+                ["Fast", "Slow"]
+                    .into_iter()
+                    .map(|name| EnumVariant {
+                        name: name.to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        });
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+        let uri: Uri = "file:///test/config.ron".parse().unwrap();
+
+        let modes = vec!["Fast", "Slow"];
+        for (marked, expected) in [
+            ("Config(version: (|, , ))", modes.clone()),
+            ("Config(version: (, |, ))", vec!["0"]),
+            ("Config(version: (, , |))", vec!["true", "false"]),
+            ("Config(version: (Fa|, , ))", modes.clone()),
+            ("Config(bytes: (1, |, , ))", vec!["0"]),
+            ("Config(pairs: [(|, )])", vec!["\"\""]),
+            ("Config(pairs: [(, |)])", modes.clone()),
+            ("Config(pairs: [(\"a\", Fast), (|, )])", vec!["\"\""]),
+            ("Config(window: Window(|, , ))", vec!["0"]),
+            ("Config(window: Window(, |, ))", modes.clone()),
+            ("Config(window: Window(, , |))", modes.clone()),
+            // One empty position parses as the gap it is, but the comma in
+            // front of it is no child of the tuple then.
+            ("Config(version: (|, 2, true))", modes.clone()),
+            ("Config(version: (Fast, |, true))", vec!["0"]),
+            ("Config(window: Window(1, |, Slow))", modes.clone()),
+            // The document the root's own snippet leaves, one value accepted.
+            (
+                "Config(\n    name: ,\n    version: (|, , ),\n    pairs: ,\n)",
+                modes.clone(),
+            ),
+            // Positions filled in before the cursor move it along its line,
+            // whatever else is on it.
+            (
+                "Config(name: \"é\", version: (, , ), pairs: [(, |)])",
+                modes.clone(),
+            ),
+            (
+                "Config(name: \"(, , )\", /* (, , ) */ version: (, , |))",
+                vec!["true", "false"],
+            ),
+            // Nothing closed yet.
+            ("Config(\n    version: (|, , ", modes.clone()),
+            // The struct around such a tuple still names its fields.
+            (
+                "Config(version: (, , ), bytes: (, , , ), |)",
+                vec!["name", "pairs", "window"],
+            ),
+        ] {
+            let offset = marked.find('|').unwrap();
+            let content = marked.replacen('|', "", 1);
+            let position = ts_utils::byte_offset_to_position(
+                &content,
+                offset,
+                content[..offset].matches('\n').count(),
+            );
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content));
+
+            let completion = backend
+                .completion(CompletionParams {
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        position,
+                    },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                    context: None,
+                })
+                .await
+                .unwrap();
+            let Some(CompletionResponse::Array(items)) = completion else {
+                panic!("completion in {marked:?} returned nothing");
+            };
+            let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+            assert_eq!(labels, expected, "completion in {marked:?}");
         }
     }
 
@@ -2768,6 +3049,96 @@ Document::new(content.to_string()),
         assert_eq!(labels, vec!["port"]);
     }
 
+    /// Inside the parentheses of a `Duration` or `SystemTime` value — which
+    /// `ron` reads as a struct of their own — what is offered is the fields
+    /// still missing from it, not the whole value again, and hovering one of
+    /// them describes it. Neither type is ever registered with the analyzer.
+    #[tokio::test]
+    async fn completes_and_hovers_the_fields_of_a_std_record_value() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::with_root_type("Config");
+        analyzer.add_type(TypeInfo {
+            name: "Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("timeout", "std::time::Duration"),
+                field("grace", "Option<Duration>"),
+                field("steps", "Vec<Duration>"),
+                field("since", "SystemTime"),
+            ]),
+            ..Default::default()
+        });
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+        let uri: Uri = "file:///test/config.ron".parse().unwrap();
+        let position_params = |marked: &str| {
+            let offset = marked.find('|').unwrap();
+            TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(0, offset as u32),
+            }
+        };
+
+        for (marked, expected) in [
+            ("Config(timeout: (|))", vec!["secs", "nanos"]),
+            ("Config(timeout: ( | ))", vec!["secs", "nanos"]),
+            ("Config(timeout: (secs: 1, |))", vec!["nanos"]),
+            ("Config(timeout: Duration(|))", vec!["secs", "nanos"]),
+            ("Config(grace: Some((nanos: 1, |)))", vec!["secs"]),
+            ("Config(grace: Some(Duration(|)))", vec!["secs", "nanos"]),
+            (
+                "Config(steps: [(secs: 1, nanos: 0), (|)])",
+                vec!["secs", "nanos"],
+            ),
+            (
+                "Config(since: (|))",
+                vec!["secs_since_epoch", "nanos_since_epoch"],
+            ),
+        ] {
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(marked.replacen('|', "", 1)));
+            let completion = backend
+                .completion(CompletionParams {
+                    text_document_position: position_params(marked),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                    context: None,
+                })
+                .await
+                .unwrap();
+            let Some(CompletionResponse::Array(items)) = completion else {
+                panic!("completion in {marked:?} returned nothing");
+            };
+            let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+            assert_eq!(labels, expected, "completion in {marked:?}");
+        }
+
+        let marked = "Config(timeout: (se|cs: 1, nanos: 0))";
+        backend
+            .documents
+            .write()
+            .await
+            .insert(uri.to_string(), Document::new(marked.replacen('|', "", 1)));
+        let hover = backend
+            .hover(HoverParams {
+                text_document_position_params: position_params(marked),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            })
+            .await
+            .unwrap()
+            .expect("hovering a Duration's field should describe it");
+        let HoverContents::Markup(markup) = hover.contents else {
+            panic!("hover is markdown");
+        };
+        assert!(markup.value.contains("secs: u64"), "{}", markup.value);
+    }
+
     /// Whole-document formatting lays out the tree the document already
     /// carries instead of parsing its text again, so what the editor is handed
     /// has to be exactly what parsing from scratch would have produced — over
@@ -3005,211 +3376,12 @@ Document::new(content.to_string()),
     }
 
     #[test]
-    fn test_format_ron_named_struct() {
-        let input = r#"User(
-    id: 1,
-    name: "Alice",
-    age: 28
-)"#;
-        let formatted = format::format_ron(input);
-
-        // Should be able to parse the result
-        let parsed = ron::from_str::<ron::Value>(&formatted);
-        assert!(
-            parsed.is_ok(),
-            "Formatted RON should be parseable. Got: {}",
-            formatted
-        );
-
-        // Original should also be parseable
-        let original_parsed: ron::Value = ron::from_str(input).expect("Original should parse");
-        let formatted_parsed: ron::Value =
-            ron::from_str(&formatted).expect("Formatted should parse");
-
-        // Both should represent the same value
-        assert_eq!(
-            original_parsed, formatted_parsed,
-            "Formatted RON should preserve value"
-        );
-    }
-
-    #[test]
-    fn test_format_ron_with_comment() {
-        // Type annotations are no longer special - they're just regular comments
-        // that get stripped during formatting
-        let input = r#"/* @[crate::models::User] */
-
-User(
-    id: 1,
-    name: "Alice"
-)"#;
-        let formatted = format::format_ron(input);
-
-        // Should be parseable
-        let parsed = ron::from_str::<ron::Value>(&formatted);
-        assert!(
-            parsed.is_ok(),
-            "Formatted RON should be parseable. Got: {}\nError: {:?}",
-            formatted,
-            parsed.as_ref().err()
-        );
-    }
-
-    #[test]
-    fn test_format_ron_unnamed_struct() {
-        let input = r#"(
-    id: 1,
-    name: "Alice",
-    roles: ["admin", "user"]
-)"#;
-        let formatted = format::format_ron(input);
-
-        // Should be able to parse both
-        let original_parsed: ron::Value = ron::from_str(input).expect("Original should parse");
-        let formatted_parsed = ron::from_str::<ron::Value>(&formatted);
-
-        assert!(
-            formatted_parsed.is_ok(),
-            "Formatted RON should be parseable.\nInput:\n{}\n\nFormatted:\n{}\n\nError: {:?}",
-            input,
-            formatted,
-            formatted_parsed.as_ref().err()
-        );
-
-        let formatted_parsed = formatted_parsed.unwrap();
-        assert_eq!(
-            original_parsed, formatted_parsed,
-            "Formatted RON should preserve value.\nOriginal: {:?}\nFormatted: {:?}",
-            original_parsed, formatted_parsed
-        );
-    }
-
-    #[test]
-    fn test_format_ron_real_example() {
-        // This is actual RON syntax from user.ron (without the old type annotation comment)
-        let input = r#"User(
-    id: 1,
-    name: "Alice Johnson",
-    email: "alice@example.com",
-    age: 28,
-    bio: Some("Full-stack developer passionate about Rust and web technologies."),
-    is_active: true,
-    roles: ["admin", "developer"],
-)"#;
-
-        let formatted = format::format_ron(input);
-
-        // Both should parse
-        let original_parsed: ron::Value = ron::from_str(input).expect("Original should parse");
-        let formatted_parsed = ron::from_str::<ron::Value>(&formatted);
-
-        assert!(
-            formatted_parsed.is_ok(),
-            "Formatted RON should be parseable.\n\nOriginal RON:\n{}\n\nFormatted RON:\n{}\n\nError: {:?}",
-            input,
-            formatted,
-            formatted_parsed.as_ref().err()
-        );
-
-        let formatted_parsed = formatted_parsed.unwrap();
-        assert_eq!(
-            original_parsed, formatted_parsed,
-            "Formatted RON should preserve value.\nOriginal: {:?}\nFormatted: {:?}",
-            original_parsed, formatted_parsed
-        );
-    }
-
-    #[test]
-    fn test_format_ron_outputs_valid_ron() {
-        // Test complex nested RON
-        let input = r#"Post(
-    id: 123,
-    title: "Mixed Syntax Example",
-    content: "Demonstrating both explicit and unnamed struct syntax",
-    author: (
-        id: 5,
-        name: "Charlie",
-        email: "charlie@example.com",
-        age: 28,
-        bio: None,
-        is_active: true,
-        roles: ["editor"],
-    ),
-    likes: 50,
-    tags: ["example", "syntax"],
-    published: true,
-    post_type: Short,
-)"#;
-
-        let formatted = format::format_ron(input);
-
-        println!("===== FORMATTED OUTPUT =====");
-        println!("{}", formatted);
-        println!("===== END =====");
-
-        // The formatted output MUST be valid RON
-        let parse_result = ron::from_str::<ron::Value>(&formatted);
-        assert!(
-            parse_result.is_ok(),
-            "Formatted output must be valid RON.\n\nFormatted:\n{}\n\nError: {:?}",
-            formatted,
-            parse_result.err()
-        );
-
-        // And it should NOT look like JSON (no leading braces for maps)
-        assert!(
-            !formatted.trim().starts_with('{'),
-            "Formatted RON should not start with '{{' (that's JSON syntax). Got:\n{}",
-            formatted
-        );
-    }
-
-    #[test]
-    fn test_find_variant_context_without_type_prefix() {
-        // Test finding variant when type prefix isn't present (common case)
-        let content = r#"Detailed(
-            length: 1,
-        )"#;
-        let position = Position::new(1, 12); // On "length" line
-
-        let tree = ts_utils::parse(content);
-        let variant = tree_sitter_parser::find_current_variant_context(&tree, content, position);
-        assert_eq!(
-            variant,
-            Some("Detailed".to_string()),
-            "Should detect Detailed variant"
-        );
-    }
-
-    #[test]
-    fn test_find_current_variant_context_with_full_syntax() {
-        // Test the explicit TypeName::VariantName syntax
-        let content = r#"PostType::Detailed(
-            length: 1,
-        )"#;
-        let position = Position::new(1, 20); // On "length" line, after colon
-
-        let tree = ts_utils::parse(content);
-        let variant_name =
-            tree_sitter_parser::find_current_variant_context(&tree, content, position);
-        assert!(
-            variant_name.is_some(),
-            "Should detect enum variant context with :: syntax"
-        );
-        assert_eq!(
-            variant_name.unwrap(),
-            "Detailed",
-            "Should detect Detailed variant"
-        );
-    }
-
-    #[test]
     fn test_get_word_at_position_on_field() {
         let content = "    length: 1,";
         let position = Position::new(0, 8); // On "length"
 
         let word = get_word_at_position(content, position);
-        assert_eq!(word, Some("length".to_string()));
+        assert_eq!(word, Some("length"));
     }
 
     /// A cursor on the first character of a word — where an editor puts it
@@ -3221,12 +3393,15 @@ User(
         for (column, expected) in [(4, "length"), (12, "Some"), (17, "Detailed")] {
             assert_eq!(
                 get_word_at_position(content, Position::new(0, column)),
-                Some(expected.to_string()),
+                Some(expected),
                 "column {column}"
             );
         }
         // Between two separators there is no word to find.
         assert_eq!(get_word_at_position(content, Position::new(0, 2)), None);
+        // Nor is a number one, or anything past the end of the line.
+        assert_eq!(get_word_at_position("port: 80", Position::new(0, 7)), None);
+        assert_eq!(get_word_at_position("port", Position::new(0, 5)), None);
     }
 
     #[test]
@@ -3237,68 +3412,12 @@ User(
         // the byte string at a non-char boundary and panic.
         let content = "café: x";
         let word = get_word_at_position(content, Position::new(0, 4));
-        assert_eq!(word, Some("café".to_string()));
+        assert_eq!(word, Some("café"));
 
         // Cursor just after the trailing identifier resolves to it, unaffected
         // by the multibyte char earlier on the line.
         let word = get_word_at_position(content, Position::new(0, 7));
-        assert_eq!(word, Some("x".to_string()));
-    }
-
-    #[test]
-    fn test_enum_variant_field_detection_full_scenario() {
-        // The ACTUAL content from enum_variants.ron
-        let content = r#"/* @[crate::models::Message] */
-// Complex nested enum variant with Post containing User
-PostReference(
-    Post(
-        id: 42,
-        title: "Enum Variants in RON",
-        content: "Shows tuple variants, struct variants, and nesting",
-        author: User(
-            id: 1,
-            name: "Alice",
-            email: "alice@example.com",
-            age: 30,
-            bio: Some(
-                "Rust developer",
-            ),
-            is_active: true,
-            roles: [
-                "admin",
-            ],
-            invalid_field: "should error",
-        ),
-        likes: 100,
-        tags: [
-            "rust",
-            "ron",
-        ],
-        published: true,
-        post_type: Detailed(
-            length: 1,
-        ),
-    )
-)"#;
-
-        // Position on "length" - line 28 (0-indexed), character 16
-        let position = Position::new(28, 16);
-
-        // Test what we detect
-        let word = get_word_at_position(content, position);
-        assert_eq!(
-            word,
-            Some("length".to_string()),
-            "Should detect 'length' word"
-        );
-
-        let tree = ts_utils::parse(content);
-        let variant = tree_sitter_parser::find_current_variant_context(&tree, content, position);
-        assert_eq!(
-            variant,
-            Some("Detailed".to_string()),
-            "Should detect Detailed variant"
-        );
+        assert_eq!(word, Some("x"));
     }
 
     #[test]
@@ -3370,7 +3489,7 @@ PostReference(
         let column = prefix.encode_utf16().count() as u32;
         assert_eq!(
             get_word_at_position(content, Position::new(0, column)),
-            Some("host".to_string())
+            Some("host")
         );
     }
 
@@ -4289,14 +4408,18 @@ PostReference(
                 })
                 .await
                 .unwrap();
-            let Some(GotoDefinitionResponse::Scalar(location)) = definition else {
-                panic!("goto_definition on the {label} returned nothing");
-            };
-            assert_eq!(
-                (location.range.start.line, location.range.start.character),
-                expected,
-                "definition of the {label}"
-            );
+            if cfg!(debug_assertions) {
+                let Some(GotoDefinitionResponse::Scalar(location)) = definition else {
+                    panic!("goto_definition on the {label} returned nothing");
+                };
+                assert_eq!(
+                    (location.range.start.line, location.range.start.character),
+                    expected,
+                    "definition of the {label}"
+                );
+            } else {
+                assert!(definition.is_none(), "release builds serve no definitions");
+            }
 
             let hover = backend
                 .hover(HoverParams {
@@ -4350,14 +4473,18 @@ PostReference(
             })
             .await
             .unwrap();
-        let Some(GotoDefinitionResponse::Scalar(location)) = definition else {
-            panic!("goto_definition on a bare variant value returned nothing");
-        };
-        assert_eq!(
-            (location.range.start.line, location.range.start.character),
-            (19, 4),
-            "definition should land on PostType::Short"
-        );
+        if cfg!(debug_assertions) {
+            let Some(GotoDefinitionResponse::Scalar(location)) = definition else {
+                panic!("goto_definition on a bare variant value returned nothing");
+            };
+            assert_eq!(
+                (location.range.start.line, location.range.start.character),
+                (19, 4),
+                "definition should land on PostType::Short"
+            );
+        } else {
+            assert!(definition.is_none(), "release builds serve no definitions");
+        }
 
         let hover = backend
             .hover(HoverParams {

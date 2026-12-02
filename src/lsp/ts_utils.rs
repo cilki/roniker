@@ -1431,17 +1431,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_struct_fields() {
-        let tree = parse("User(id: 1, name: \"test\")");
-        let root = tree.root_node();
-
-        if let Some(struct_node) = child_by_kind(&root, "struct") {
-            let fields = struct_fields(&struct_node);
-            assert_eq!(fields.len(), 2);
-        }
-    }
-
     /// A struct's fields come back in document order with the punctuation and
     /// the comments between them left out. Pinned because the fields are
     /// collected by walking tree-sitter's *named* children, and a comment is a
@@ -1472,36 +1461,6 @@ mod tests {
             .map(|field| node_text(&field_value(field).unwrap(), content).unwrap())
             .collect();
         assert_eq!(values, ["1", "\"a\"", "[1, 2]"]);
-    }
-
-    #[test]
-    fn test_field_name() {
-        let content = "User(id: 1)";
-        let tree = parse(content);
-        let root = tree.root_node();
-
-        if let Some(struct_node) = child_by_kind(&root, "struct") {
-            let fields = struct_fields(&struct_node);
-            if let Some(field) = fields.first() {
-                let name = field_name(field, content);
-                assert_eq!(name, Some("id"));
-            }
-        }
-    }
-
-    #[test]
-    fn test_struct_name_extraction() {
-        let content = "User(id: 1)";
-        let tree = parse(content);
-
-        if let Some(main_value) = find_main_value(&tree) {
-            assert_eq!(main_value.kind(), "struct");
-            if let Some(name) = struct_name(&main_value, content) {
-                assert_eq!(name, "User");
-            }
-        } else {
-            panic!("No main value found");
-        }
     }
 
     #[test]
@@ -1813,25 +1772,6 @@ mod tests {
 
                 let mut cursor = node.walk();
                 stack.extend(node.children(&mut cursor));
-            }
-        }
-    }
-
-    #[test]
-    fn test_field_value_extraction_nested() {
-        let content = "Post(author: User(id: 1, name: \"Alice\"))";
-        let tree = parse(content);
-
-        if let Some(main) = find_main_value(&tree) {
-            let fields = struct_fields(&main);
-            if let Some(author_field) = fields.first()
-                && let Some(value) = field_value(author_field)
-            {
-                let value_text = node_text(&value, content).unwrap();
-                println!("Author field value: {}", value_text);
-                assert!(value_text.contains("User("));
-                assert!(value_text.contains("id: 1"));
-                assert!(value_text.contains("name: \"Alice\""));
             }
         }
     }

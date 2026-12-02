@@ -407,12 +407,25 @@ pub struct FieldInfo {
     /// `#[serde(flatten)]` on the field
     #[serde(default)]
     pub flatten: bool,
+    /// `#[serde(with = "...")]` or `#[serde(deserialize_with = "...")]` on the
+    /// field: its value is read by a function of the consumer's own, so
+    /// `type_name` is what the application ends up holding and says nothing
+    /// about how the document writes it. A `Duration` read through
+    /// `humantime_serde` is written `"30s"`.
+    #[serde(default)]
+    pub deserialize_with: bool,
 }
 
 impl FieldInfo {
     pub fn is_optional(&self) -> bool {
         if self.has_default {
             return true;
+        }
+        // serde fills a missing `Option<T>` in with `None` only when it reads
+        // the field itself. One it hands to a `deserialize_with` function is
+        // a "missing field" error like any other, unless it has a default.
+        if self.deserialize_with {
+            return false;
         }
         // Normalize first: type names from `quote!` are tokenized with spaces
         // (e.g. "Option < String >"), and a crate that doesn't import the type
@@ -958,6 +971,10 @@ impl RustAnalyzer {
     /// - A standard library generic (Option, Vec, HashMap, etc.)
     /// - A type registered with this analyzer
     ///
+    /// A field read through `#[serde(with = "...")]` or
+    /// `#[serde(deserialize_with = "...")]` is not asked: its value is never
+    /// held to its declared type, so the type has no need to be known.
+    ///
     /// # Returns
     /// A list of (type_name, field_name, unknown_type) tuples for any unknown types found.
     pub fn validate_field_types(&self) -> Vec<(String, String, String)> {
@@ -965,6 +982,9 @@ impl RustAnalyzer {
 
         for type_info in self.type_cache.values() {
             for field in type_info.all_fields() {
+                if field.deserialize_with {
+                    continue;
+                }
                 if let Some(unknown) = self.check_field_type_known(&field.type_name) {
                     errors.push((type_info.name.clone(), field.name.clone(), unknown));
                 }
@@ -1328,6 +1348,35 @@ mod tests {
         });
 
         assert_eq!(analyzer.validate_field_types(), Vec::new());
+    }
+
+    /// A field read by the consumer's own function is never held to its
+    /// declared type, so a type from a crate the build script cannot read
+    /// (`time::OffsetDateTime` behind `time::serde::rfc3339`) is not a source
+    /// file it forgot.
+    #[test]
+    fn test_validate_field_types_skips_a_custom_deserialized_field() {
+        let field = |name: &str, deserialize_with| FieldInfo {
+            name: name.to_string(),
+            type_name: "OffsetDateTime".to_string(),
+            deserialize_with,
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "crate::Config".to_string(),
+            kind: TypeKind::Struct(vec![field("started", true), field("stopped", false)]),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            analyzer.validate_field_types(),
+            vec![(
+                "crate::Config".to_string(),
+                "stopped".to_string(),
+                "OffsetDateTime".to_string()
+            )]
+        );
     }
 
     /// The one thing the check is for is still reported, through the wrappers
