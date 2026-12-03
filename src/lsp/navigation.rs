@@ -4,7 +4,7 @@ use super::type_utils::{
     ARRAY_WRAPPERS, map_entry_types, normalize_type, short_name, single_value_wrapped_type,
     wrapped_type,
 };
-use crate::rust_analyzer::{RustAnalyzer, TypeInfo};
+use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
 
 /// Navigate through nested type contexts to find the innermost type.
 /// The first context is the document's root value, which the caller has
@@ -35,76 +35,68 @@ pub fn step_type_context<'a>(
     info: &TypeInfo,
     context: &TypeContext,
 ) -> Option<&'a TypeInfo> {
+    let field = context.field_name.as_deref();
     match &context.type_name {
-        Some(type_name) => step_by_type_name(analyzer, info, type_name),
+        Some(type_name) => step_by_type_name(analyzer, info, type_name, field),
         // The value omitted its struct name, so there is no name to look the
         // type up by. The field it is the value of declares it.
-        None => context
-            .field_name
-            .as_deref()
-            .and_then(|field| step_by_field_name(analyzer, info, field)),
+        None => field_value_type(analyzer, info.find_field_serialized(field?)?),
     }
 }
 
-/// Resolve the type of a named struct value nested in `info`.
+/// Resolve the type of a struct value written with `name` and nested in
+/// `info`.
+///
+/// The field the value is written for declares it, when `name` is what a value
+/// of that field's type is written with (see [`written_for`]): the
+/// `Custom(..)` of `b: Custom(..)` is a variant of `b`'s enum whatever
+/// `Custom` another field's enum has, and the `Prod(..)` of `mode: Prod(..)`
+/// one of `mode`'s even with a struct named `Prod` in the workspace. A value
+/// written for no field is one of the values of a tuple struct or a tuple
+/// variant — `Not(Flag(..))` — and the document doesn't say which, so every
+/// positional field of `info` is asked, an enum's being those of its variants.
+///
+/// A name those don't account for is looked up as a type in its own right,
+/// and failing that guessed at from everything else `info` declares.
 fn step_by_type_name<'a>(
     analyzer: &'a RustAnalyzer,
     info: &TypeInfo,
-    context_name: &str,
+    name: &str,
+    field: Option<&str>,
 ) -> Option<&'a TypeInfo> {
-    // Try to find the context type as a field's type.
-    // Use exact match on the last component of the type name to avoid
-    // substring matches (e.g., don't match "Post" with "PostType").
-    if let Some(fields) = info.fields()
-        && let Some(field) = fields.iter().find(|f| {
-            let field_type_last = short_name(&f.type_name);
-            // Remove generic parameters for comparison
-            let field_type_base = field_type_last.split('<').next().unwrap_or(field_type_last);
-            field_type_base == context_name
-        })
-    {
-        return struct_value_type(analyzer, &normalize_type(&field.type_name));
-    }
-
-    // Try as direct type lookup
-    if let Some(direct_lookup) = analyzer.get_type_info(context_name) {
-        return Some(direct_lookup);
-    }
-
-    // The context name might be a variant name.
-    // Check if current type is an enum with this variant.
-    if let Some(variant) = info.find_variant(context_name)
-        && variant.fields.len() == 1
-    {
-        // For tuple variants with one field, navigate to that field's type
-        return analyzer.get_type_info(&variant.fields[0].type_name);
-    }
-
-    // If not found as a variant of the current type, try to find it in field types
-    if let Some(fields) = info.fields() {
-        for field in fields {
-            if let Some(field_type_info) = value_type(analyzer, &field.type_name)
-                && field_type_info.find_variant(context_name).is_some()
-            {
-                return Some(field_type_info);
-            }
+    let declared = match field {
+        Some(field) => written_for(analyzer, info.find_field_serialized(field), name),
+        None => {
+            let positional = info.all_fields().filter(|field| field.is_positional());
+            written_for(analyzer, positional, name)
         }
-    }
-
-    // Last, since nothing the workspace defines may be shadowed by it: a
-    // `Duration(..)` written behind an `Option` or inside a `Vec`.
-    std_record_type(context_name)
+    };
+    declared
+        .or_else(|| analyzer.get_type_info(name))
+        .or_else(|| written_for(analyzer, info.all_fields(), name))
+        // Last, since nothing the workspace defines may be shadowed by it.
+        .or_else(|| std_record_type(name))
 }
 
-/// Resolve the type of an unnamed struct value from the field it is the value
-/// of, through whatever wrappers the field's type is declared with — see
-/// [`value_type`].
-fn step_by_field_name<'a>(
+/// The first type one of `fields` declares that a value written with `name`
+/// is a value of: an enum with a variant of that name, or the struct of that
+/// name.
+fn written_for<'a, 'f>(
     analyzer: &'a RustAnalyzer,
-    info: &TypeInfo,
-    field_name: &str,
+    fields: impl IntoIterator<Item = &'f FieldInfo>,
+    name: &str,
 ) -> Option<&'a TypeInfo> {
-    let field = info.find_field_serialized(field_name)?;
+    fields
+        .into_iter()
+        .filter_map(|field| field_value_type(analyzer, field))
+        .find(|declared| {
+            declared.find_variant(name).is_some() || short_name(&declared.name) == name
+        })
+}
+
+/// The type a struct value written for `field` belongs to, through whatever
+/// wrappers the field's type is declared with — see [`value_type`].
+fn field_value_type<'a>(analyzer: &'a RustAnalyzer, field: &FieldInfo) -> Option<&'a TypeInfo> {
     value_type_by(&field.type_name, |name| struct_value_type(analyzer, name))
 }
 
@@ -135,7 +127,7 @@ fn struct_value_type<'a>(analyzer: &'a RustAnalyzer, type_name: &str) -> Option<
 /// A type of the consumer's own that shares the name is still found first, by
 /// [`struct_value_type`].
 pub fn std_record_type(type_name: &str) -> Option<&'static TypeInfo> {
-    use crate::rust_analyzer::{FieldInfo, TypeKind};
+    use crate::rust_analyzer::TypeKind;
     use std::sync::LazyLock;
 
     fn record(name: &str, docs: &str, fields: [(&str, &str, &str); 2]) -> TypeInfo {
@@ -233,4 +225,106 @@ fn value_type_by<'a>(
         current = inner.to_string();
     }
     None
+}
+
+// The types are read from Rust source, as a build script reads them.
+#[cfg(all(test, feature = "analyze"))]
+mod tests {
+    use super::super::tree_sitter_parser::find_type_context_at_position;
+    use super::super::ts_utils;
+    use super::*;
+    use tower_lsp_server::ls_types::Position;
+
+    const SOURCE: &str = r#"
+        pub struct Config {
+            log: LogTarget,
+            caches: Vec<Cache>,
+            mode: Mode,
+            prod: Prod,
+            filter: Filter,
+        }
+        pub enum LogTarget { File { path: String }, Stderr }
+        pub enum Cache { File { dir: String }, Memory }
+        pub enum Mode { Prod { retries: u8 }, Dev }
+        pub struct Prod { region: String }
+        pub enum Filter {
+            Not(Box<Filter>),
+            Tag { name: String },
+            From { log: LogTarget, cache: Cache },
+            Cached(Cache),
+        }
+    "#;
+
+    /// The type owning the fields at the `|` of `document`, a one-line
+    /// `Config`.
+    fn owner_at(document: &str) -> Option<String> {
+        let mut analyzer = RustAnalyzer::with_root_type("Config");
+        analyzer.add_source_with_prefix("crate", SOURCE).unwrap();
+
+        let cursor = document.find('|').expect("a `|` marks the cursor");
+        let content = document.replacen('|', "", 1);
+        let tree = ts_utils::parse(&content);
+        let contexts =
+            find_type_context_at_position(&tree, &content, Position::new(0, cursor as u32));
+        navigate_type_contexts(&analyzer, analyzer.root_type_info(), &contexts)
+            .map(|info| info.name.clone())
+    }
+
+    /// A named value belongs to the type its own field declares. It was looked
+    /// up by its name alone, among all the fields of the value around it and
+    /// then among every registered type, so the first field whose enum had a
+    /// variant of that name claimed it — and a struct of that name claimed it
+    /// from any enum. Completion then offered `path` inside `caches: [File(`
+    /// and `region` inside `mode: Prod(`, and hover had nothing to say about
+    /// the `dir` and the `retries` that belong there.
+    #[test]
+    fn test_named_value_resolves_through_the_field_it_is_written_for() {
+        for (document, expected) in [
+            // Two fields whose enums both have a `File`.
+            ("Config(log: File(|))", "crate::LogTarget"),
+            ("Config(caches: [File(|)])", "crate::Cache"),
+            // A variant sharing its name with a struct of the workspace.
+            ("Config(mode: Prod(|))", "crate::Mode"),
+            ("Config(prod: Prod(|))", "crate::Prod"),
+            // The fields of a struct variant are fields like any other.
+            ("Config(filter: From(log: File(|)))", "crate::LogTarget"),
+            ("Config(filter: From(cache: File(|)))", "crate::Cache"),
+        ] {
+            assert_eq!(owner_at(document).as_deref(), Some(expected), "{document}");
+        }
+    }
+
+    /// A value of a tuple variant is written for no field, and is resolved
+    /// from the positional fields of the enum it sits in. Only a struct's
+    /// fields used to be searched, never a variant's, so nothing inside a
+    /// variant nested in another resolved at all: no completion, no hover and
+    /// no definition anywhere in the `Tag(..)` of `Not(Tag(..))`.
+    #[test]
+    fn test_named_value_in_a_tuple_variant_resolves() {
+        for (document, expected) in [
+            ("Config(filter: Not(Tag(|)))", "crate::Filter"),
+            ("Config(filter: Not(Not(Tag(name: |))))", "crate::Filter"),
+            // `Cached` declares the position, not the `log` of `From`.
+            ("Config(filter: Cached(File(|)))", "crate::Cache"),
+            ("Config(filter: Not(Cached(File(|))))", "crate::Cache"),
+        ] {
+            assert_eq!(owner_at(document).as_deref(), Some(expected), "{document}");
+        }
+    }
+
+    /// A name its own field doesn't account for still resolves, as before: to
+    /// the type it names, and failing that to an enum of the value around it
+    /// with such a variant — which is what keeps completion answering inside a
+    /// value whose field name is still misspelled.
+    #[test]
+    fn test_named_value_its_field_does_not_declare_falls_back_to_the_name() {
+        for (document, expected) in [
+            ("Config(log: Prod(|))", Some("crate::Prod")),
+            ("Config(mdoe: Dev(|))", Some("crate::Mode")),
+            ("Config(prod: Stderr(|))", Some("crate::LogTarget")),
+            ("Config(log: Bogus(|))", None),
+        ] {
+            assert_eq!(owner_at(document).as_deref(), expected, "{document}");
+        }
+    }
 }

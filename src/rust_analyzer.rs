@@ -657,7 +657,7 @@ impl TypeInfo {
 
     /// Every field the type declares: a struct's own, or those of each of an
     /// enum's variants in turn.
-    fn all_fields(&self) -> impl Iterator<Item = &FieldInfo> {
+    pub(crate) fn all_fields(&self) -> impl Iterator<Item = &FieldInfo> {
         let (fields, variants) = match &self.kind {
             TypeKind::Struct(fields) => (fields.as_slice(), &[][..]),
             TypeKind::Enum(variants) => (&[][..], variants.as_slice()),
