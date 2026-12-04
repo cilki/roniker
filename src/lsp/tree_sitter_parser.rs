@@ -238,10 +238,16 @@ pub fn find_current_variant_context(
 ) -> Option<String> {
     // Walk up to find the innermost struct node with a name. An `Option`'s
     // `Some(..)` names no variant of the enum being completed: it wraps one of
-    // the values of the variant around it, `Pair(Fast, Some(|))`.
+    // the values of the variant around it, `Pair(Fast, Some(|))`. Nor does a
+    // value the cursor is on the name of, rather than inside: the `Fast` of
+    // `Mode(Fa|st(..))` is one of the values of `Mode`, the variant around it.
+    let cursor = position_to_byte_offset(content, position);
     let current = node_at_position(tree, content, position)?;
     ancestors(tree, current).find_map(|node| {
-        if node.kind() != "struct" || is_some_wrapper(&node, content) {
+        if node.kind() != "struct"
+            || is_some_wrapper(&node, content)
+            || cursor_on_struct_name(&node, cursor)
+        {
             return None;
         }
         // Whatever the name's case: serde spells a variant renamed by
@@ -427,6 +433,17 @@ mod tests {
 )"#;
         let variant = find_current_variant_context(&parse(content), content, Position::new(1, 12));
         assert_eq!(variant, Some("Detailed".to_string()));
+
+        // On the name of a value written in a variant's parentheses, the
+        // variant being spelled out is the one around that value.
+        let content = "Mode(Fast(level: 1))";
+        for column in [5, 7, 9] {
+            let variant =
+                find_current_variant_context(&parse(content), content, Position::new(0, column));
+            assert_eq!(variant, Some("Mode".to_string()), "column {column}");
+        }
+        let variant = find_current_variant_context(&parse(content), content, Position::new(0, 10));
+        assert_eq!(variant, Some("Fast".to_string()));
     }
 
     #[test]

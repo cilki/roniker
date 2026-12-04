@@ -2882,6 +2882,11 @@ Document::new(content.to_string()),
                     fields: vec![field("radius", "f64")],
                     ..Default::default()
                 },
+                EnumVariant {
+                    name: "Nested".to_string(),
+                    fields: vec![field("0", "Level")],
+                    ..Default::default()
+                },
             ]),
             ..Default::default()
         });
@@ -2910,6 +2915,20 @@ Document::new(content.to_string()),
             // A variant serde spells in lowercase is one all the same.
             ("Config(levels: [custom(|)])", &vec!["verbosity"]),
             ("Config(levels: [pair(|)])", &modes),
+            // On the name of a value with its parentheses already written in
+            // a position, it is that position's type whose names are offered,
+            // not the variant's own enum: this used to offer `Shape`'s
+            // variants, taking the value under the cursor for the variant
+            // whose fields were being completed.
+            (
+                "Config(shapes: [Nested(cus|tom(verbosity: 1))])",
+                &vec!["info", "custom", "pair"],
+            ),
+            (
+                "Config(shapes: [Nested(|pair(Fast, Slow))])",
+                &vec!["info", "custom", "pair"],
+            ),
+            ("Config(levels: [pair(Fast, Sl|ow)])", &modes),
         ] {
             let offset = marked.find('|').unwrap();
             let content = marked.replacen('|', "", 1);
