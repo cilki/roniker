@@ -28,7 +28,7 @@ pub fn generate_code_actions(
 
     // Add actions for making struct names explicit
     actions.extend(generate_explicit_type_actions(
-        tree, content, type_info, url,
+        tree, content, type_info, url, analyzer,
     ));
 
     // Add actions for missing fields, at the root and at every depth below it
@@ -289,7 +289,7 @@ impl<'a> NestedWalk<'a> {
             };
             // A field the containing type doesn't have is already reported as
             // unknown; there is no type to validate its value against.
-            let Some(field) = super::type_utils::matching_field(expected, field_name) else {
+            let Some(field) = crate::rust_analyzer::matching_field(expected, field_name) else {
                 continue;
             };
 
@@ -506,13 +506,14 @@ impl<'a> NestedWalk<'a> {
 /// the root's field values — `author: (..)` → `author: Author(..)`.
 ///
 /// One pass over the root's field nodes, each matched to the field it supplies
-/// the way the validator matches it: under its serialized name, its Rust name
-/// or any alias.
+/// the way the validator matches it — see
+/// [`RustAnalyzer::field_written_as`].
 fn generate_explicit_type_actions(
     tree: &Tree,
     content: &str,
     type_info: &TypeInfo,
     url: &Uri,
+    analyzer: &RustAnalyzer,
 ) -> Vec<CodeActionOrCommand> {
     use super::ts_utils;
 
@@ -540,7 +541,7 @@ fn generate_explicit_type_actions(
     }
     for field_node in ts_utils::struct_fields(&main_value) {
         if let Some(field_name) = ts_utils::field_name(&field_node, content)
-            && let Some(field) = type_info.find_field_serialized(field_name)
+            && let Some(field) = analyzer.field_written_as(type_info, field_name)
             && let Some(value_node) = ts_utils::field_value(&field_node)
             && value_node.kind() == "struct"
             && ts_utils::struct_name(&value_node, content).is_none()
@@ -1373,7 +1374,13 @@ mod tests {
     ) -> Option<CodeActionOrCommand> {
         let url = "file:///test.ron".parse::<Uri>().unwrap();
         let mut actions: Vec<_> =
-            generate_explicit_type_actions(&parse(content), content, type_info, &url)
+            generate_explicit_type_actions(
+                &parse(content),
+                content,
+                type_info,
+                &url,
+                &RustAnalyzer::new(),
+            )
                 .into_iter()
                 .filter(|action| {
                     matches!(action, CodeActionOrCommand::CodeAction(a) if a.title.starts_with(title))

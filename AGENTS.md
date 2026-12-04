@@ -103,13 +103,14 @@ tells them apart.
 ### Hover and go-to-definition
 
 Hover documentation is pulled from the doc comments on the consumer's structs,
-and go-to-definition goes back to the Rust source — but a *field* resolves only
-under its Rust identifier. A field that serde renames (`rename`, `rename_all`,
-or a name reached through `alias`) answers neither request, even though
-completions and diagnostics accept exactly that spelling, so a document that
-the server itself reports as correct has fields with no hover and no definition
-until [#76](https://git.cilki.net/cilki/roniker/issues/76) is fixed. Enum
-variants are matched through serde and are not affected.
+and go-to-definition goes back to the Rust source. A field resolves under the
+names serde reads it by and no other, exactly as completions and diagnostics
+look it up (`RustAnalyzer::field_written_as`): its `rename`d or `rename_all`
+spelling, any `alias`, and the fields a `flatten` brings in, while a `skip`ped
+field and the Rust name of a renamed one resolve to nothing. A flattened field
+is reported against the struct it is flattened into, so go-to-definition on
+one opens that struct's source file at the field's line — the wrong place when
+the flattened struct is declared in another file.
 
 Go-to-definition is a debug-build feature. A server compiled without
 `debug_assertions` doesn't advertise `definitionProvider` and answers every

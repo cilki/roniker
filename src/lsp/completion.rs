@@ -702,10 +702,10 @@ pub fn generate_completions_for_type(
     analyzer: &RustAnalyzer,
 ) -> Vec<CompletionItem> {
     // The type of the value being completed: the declared type of the field it
-    // is written for, found by serialized or Rust name, followed down through
-    // the containers the cursor is inside of.
+    // is written for, found under the name serde reads it by, followed down
+    // through the containers the cursor is inside of.
     let field_type = |slot: ValueSlot| {
-        let declared = type_info.find_field_serialized(&slot.field)?;
+        let declared = analyzer.field_written_as(type_info, &slot.field)?;
         slot.resolve(declared.type_name.clone())
     };
 

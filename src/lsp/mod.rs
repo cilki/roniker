@@ -836,8 +836,10 @@ impl Backend {
                 let in_variant =
                     tree_sitter_parser::find_current_variant_context(tree, content, position)
                         .and_then(|variant_name| owner.find_variant(&variant_name))
-                        .and_then(|variant| variant.fields.iter().find(|f| f.name == word));
-                if let Some(field) = in_variant.or_else(|| owner.find_field(word)) {
+                        .and_then(|variant| variant.field_written_as(word));
+                if let Some(field) =
+                    in_variant.or_else(|| self.rust_analyzer.field_written_as(owner, word))
+                {
                     return Some(Symbol::Field { owner, field });
                 }
             }
@@ -858,7 +860,7 @@ impl Backend {
             // for because the value names no variant to navigate into. The field
             // may declare it behind wrappers: `mode: Some(Fast)`, `modes: [Fast]`.
             if let Some(field_name) = cursor_field
-                && let Some(field) = owner.find_field(&field_name)
+                && let Some(field) = self.rust_analyzer.field_written_as(owner, &field_name)
                 && let Some(field_type) =
                     navigation::value_type(&self.rust_analyzer, &field.type_name)
                 && let Some(variant) = field_type.find_variant(word)
@@ -3156,6 +3158,166 @@ Document::new(content.to_string()),
             panic!("hover is markdown");
         };
         assert!(markup.value.contains("secs: u64"), "{}", markup.value);
+    }
+
+    /// A field written in the document is the field serde fills from it, for
+    /// completion and hover as for the diagnostics: under its serde name or an
+    /// alias, through a `flatten`, and never a `skip`ped one. Each used to be
+    /// looked up by its own rule — the Rust name for hover, the serde name
+    /// with nothing flattened or skipped for completion — so the value of a
+    /// flattened field was offered every type in the workspace, a renamed or
+    /// flattened field had no hover, and a skipped one was completed.
+    #[tokio::test]
+    async fn looks_a_written_field_up_the_way_serde_reads_it() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::with_root_type("Config");
+        analyzer.add_type(TypeInfo {
+            name: "Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                FieldInfo {
+                    flatten: true,
+                    ..field("common", "Common")
+                },
+                FieldInfo {
+                    rename: Some("srv".to_string()),
+                    docs: Some("The server.".to_string()),
+                    ..field("server", "Limits")
+                },
+                FieldInfo {
+                    skip: true,
+                    ..field("hidden", "Mode")
+                },
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Common".to_string(),
+            kind: TypeKind::Struct(vec![
+                FieldInfo {
+                    aliases: vec!["lvl".to_string()],
+                    docs: Some("How fast.".to_string()),
+                    ..field("mode", "Mode")
+                },
+                field("limits", "Limits"),
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Limits".to_string(),
+            kind: TypeKind::Struct(vec![field("rps", "u32")]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Mode".to_string(),
+            kind: TypeKind::Enum(vec![
+                EnumVariant {
+                    name: "Fast".to_string(),
+                    ..Default::default()
+                },
+                EnumVariant {
+                    name: "Slow".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        });
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+        let uri: Uri = "file:///test/config.ron".parse().unwrap();
+        let open = |marked: &str| {
+            let offset = marked.find('|').unwrap();
+            let content = marked.replacen('|', "", 1);
+            let params = TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(0, offset as u32),
+            };
+            (content, params)
+        };
+
+        for (marked, expected) in [
+            ("Config(mode: |)", vec!["Fast", "Slow"]),
+            ("Config(lvl: |)", vec!["Fast", "Slow"]),
+            ("Config(limits: (|))", vec!["rps"]),
+            ("Config(srv: (|))", vec!["rps"]),
+        ] {
+            let (content, params) = open(marked);
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content));
+            let Some(CompletionResponse::Array(items)) = backend
+                .completion(CompletionParams {
+                    text_document_position: params,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                    context: None,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("completion in {marked:?} returned nothing");
+            };
+            let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+            assert_eq!(labels, expected, "completion in {marked:?}");
+        }
+
+        // A skipped field is no field serde reads, so nothing it declares is
+        // offered for its value: the fallback of every type is.
+        let (content, params) = open("Config(hidden: |)");
+        backend
+            .documents
+            .write()
+            .await
+            .insert(uri.to_string(), Document::new(content));
+        let Some(CompletionResponse::Array(items)) = backend
+            .completion(CompletionParams {
+                text_document_position: params,
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                context: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("completion for a skipped field returned nothing");
+        };
+        assert!(items.iter().any(|i| i.label == "Config"), "{items:?}");
+
+        for (marked, expected) in [
+            ("Config(mo|de: Fast)", "How fast."),
+            ("Config(l|vl: Fast)", "How fast."),
+            ("Config(s|rv: (rps: 1))", "The server."),
+            ("Config(limits: (r|ps: 1))", "rps: u32"),
+            ("Config(mode: Fa|st)", "**Variant:** `Fast`"),
+        ] {
+            let (content, params) = open(marked);
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content));
+            let hover = backend
+                .hover(HoverParams {
+                    text_document_position_params: params,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                })
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("hover in {marked:?} returned nothing"));
+            let HoverContents::Markup(markup) = hover.contents else {
+                panic!("hover is markdown");
+            };
+            assert!(
+                markup.value.contains(expected),
+                "{marked:?}: {}",
+                markup.value
+            );
+        }
     }
 
     /// An unnamed struct value written in a position — of a tuple variant, a

@@ -43,7 +43,7 @@ pub fn step_type_context<'a>(
         // position it is written in, when it is in one.
         (None, Some(field)) => positional_value_type(
             analyzer,
-            &info.find_field_serialized(field)?.type_name,
+            &analyzer.field_written_as(info, field)?.type_name,
             &context.positions,
         ),
         // Written for no field, it is in a position of `info` itself: a tuple
@@ -132,7 +132,7 @@ fn step_by_type_name<'a>(
     field: Option<&str>,
 ) -> Option<&'a TypeInfo> {
     let declared = match field {
-        Some(field) => written_for(analyzer, info.find_field_serialized(field), name),
+        Some(field) => written_for(analyzer, analyzer.field_written_as(info, field), name),
         None => {
             let positional = info.all_fields().filter(|field| field.is_positional());
             written_for(analyzer, positional, name)

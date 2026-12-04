@@ -480,6 +480,23 @@ impl FieldInfo {
     }
 }
 
+/// The field of `fields` that serde would fill from a RON field named
+/// `field_name`: the one whose serialized name — as the *containing* type
+/// spells it, which for a flattened field is not what the field's own container
+/// would produce — matches, or that has the name as an alias. The counterpart
+/// of the LSP's `missing_fields`: a name this matches is one that counts as present
+/// there, so the diagnostics and the quick-fixes cannot disagree about which
+/// field a document's name supplies.
+pub fn matching_field<'a>(
+    fields: &'a [(String, FieldInfo)],
+    field_name: &str,
+) -> Option<&'a FieldInfo> {
+    fields
+        .iter()
+        .find(|(name, f)| *name == field_name || f.answers_to_alias(field_name))
+        .map(|(_, f)| f)
+}
+
 /// Apply a serde `rename_all` convention to a field name.
 /// Mirrors serde's conversions, which assume snake_case Rust field names.
 ///
@@ -582,6 +599,14 @@ impl EnumVariant {
             .collect()
     }
 
+    /// The field of this variant that serde fills from a document's field
+    /// written `name` — see [`RustAnalyzer::field_written_as`].
+    pub fn field_written_as(&self, name: &str) -> Option<&FieldInfo> {
+        self.fields
+            .iter()
+            .find(|f| !f.skip && f.accepts_name(name, None))
+    }
+
     /// The name serde expects for this variant, honoring `#[serde(rename)]`
     /// and the enum's `#[serde(rename_all)]` convention. Borrows unless a
     /// `rename_all` convention actually has to be applied.
@@ -681,19 +706,6 @@ impl TypeInfo {
         variants
             .iter()
             .find(|v| v.accepts_name(variant_name, rename_all))
-    }
-
-    /// Find a field by the name serde expects in the serialized form
-    /// (honoring rename/rename_all) or one of its aliases — see
-    /// [`FieldInfo::accepts_name`].
-    pub fn find_field_serialized(&self, field_name: &str) -> Option<&FieldInfo> {
-        // An enum's `rename_all` renames its variants, not their fields.
-        let rename_all = match self.kind {
-            TypeKind::Struct(_) => self.rename_all.as_deref(),
-            TypeKind::Enum(_) => None,
-        };
-        self.all_fields()
-            .find(|f| f.accepts_name(field_name, rename_all))
     }
 
     /// The fields serde accepts for this struct: `skip` fields are excluded,
@@ -900,6 +912,33 @@ impl RustAnalyzer {
             // A type that was never registered has no entry; it is still
             // reachable, e.g. a root type handed straight to the validator.
             None => Cow::Owned(type_info.effective_fields(self)),
+        }
+    }
+
+    /// The field of `info` that serde fills from a document's field written
+    /// `name`: the one [`Self::effective_fields`] lists under that name or one
+    /// of its aliases — or, for an enum, the field of that name in any of its
+    /// variants, none of which is ever flattened or renamed by the enum.
+    ///
+    /// This is the one rule every feature looks a written field up by, the
+    /// same the diagnostics judge a document by. Completion, hover,
+    /// go-to-definition, the code actions and the navigation into a value
+    /// each used their own: the Rust name, or the serde name with no
+    /// `flatten` expanded and no `skip` left out. So a flattened field's value
+    /// was offered every type in the workspace, hovering a renamed field found
+    /// nothing, and a skipped one was completed as though serde would read it.
+    pub fn field_written_as<'a>(&'a self, info: &'a TypeInfo, name: &str) -> Option<&'a FieldInfo> {
+        match &info.kind {
+            TypeKind::Enum(variants) => variants.iter().find_map(|v| v.field_written_as(name)),
+            TypeKind::Struct(fields) => match self.effective_fields(info) {
+                Cow::Borrowed(effective) => matching_field(effective, name),
+                // A type that was never registered — a std record — has its
+                // fields looked up in place, which would otherwise mean a
+                // reference into a copy.
+                Cow::Owned(_) => fields.iter().find(|f| {
+                    !f.skip && !f.flatten && f.accepts_name(name, info.rename_all.as_deref())
+                }),
+            },
         }
     }
 

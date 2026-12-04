@@ -262,7 +262,8 @@ pub fn closest_name<'a>(
 ///
 /// This is the one rule the diagnostics, the field-name completion and the
 /// missing-field quick-fixes all decide presence by, so none of them can
-/// re-offer or re-demand a field another one considers written.
+/// re-offer or re-demand a field another one considers written. Its
+/// counterpart for a single name is [`matching_field`](crate::rust_analyzer::matching_field).
 pub fn missing_fields(
     fields: &[(String, FieldInfo)],
     is_present: impl Fn(&str) -> bool,
@@ -270,23 +271,6 @@ pub fn missing_fields(
     fields
         .iter()
         .filter(move |(name, f)| !is_present(name) && !f.aliases.iter().any(|a| is_present(a)))
-}
-
-/// The field of `fields` that serde would fill from a RON field named
-/// `field_name`: the one whose serialized name — as the *containing* type
-/// spells it, which for a flattened field is not what the field's own container
-/// would produce — matches, or that has the name as an alias. The counterpart
-/// of [`missing_fields`]: a name this matches is one that counts as present
-/// there, so the diagnostics and the quick-fixes cannot disagree about which
-/// field a document's name supplies.
-pub fn matching_field<'a>(
-    fields: &'a [(String, FieldInfo)],
-    field_name: &str,
-) -> Option<&'a FieldInfo> {
-    fields
-        .iter()
-        .find(|(name, f)| *name == field_name || f.answers_to_alias(field_name))
-        .map(|(_, f)| f)
 }
 
 /// The [`missing_fields`] that must be present in the RON: not `Option<T>`, no

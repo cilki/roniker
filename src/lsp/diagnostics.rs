@@ -1,12 +1,11 @@
 use super::type_utils::{
     ARRAY_WRAPPERS, MAP_WRAPPERS, TRANSPARENT_WRAPPERS, closest_name, extract_inner_type,
-    is_custom_type, is_identifier, is_wrapped_by, map_entry_types, matching_field,
-    missing_required_fields, normalize_type, short_name, single_value_wrapped_type,
-    tuple_element_types, wrapped_type,
+    is_custom_type, is_identifier, is_wrapped_by, map_entry_types, missing_required_fields,
+    normalize_type, short_name, single_value_wrapped_type, tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{
     FieldInfo, IntegerBounds, RustAnalyzer, StdShape, TypeInfo, TypeKind, integer_bounds,
-    is_primitive, std_type,
+    is_primitive, matching_field, std_type,
 };
 use ron::Value;
 use std::borrow::Cow;

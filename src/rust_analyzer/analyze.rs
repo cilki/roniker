@@ -1553,8 +1553,16 @@ mod tests {
 
         // Lookup by serialized name only: serde rejects the Rust name of a
         // field that rename_all renames
-        assert!(config.find_field_serialized("maxConnections").is_some());
-        assert!(config.find_field_serialized("max_connections").is_none());
+        assert!(
+            analyzer
+                .field_written_as(config, "maxConnections")
+                .is_some()
+        );
+        assert!(
+            analyzer
+                .field_written_as(config, "max_connections")
+                .is_none()
+        );
 
         // Every variant lookup goes through EnumVariant::accepts_name, which
         // matches the serialized name and nothing else, exactly as serde does:
@@ -1617,7 +1625,7 @@ mod tests {
         assert!(!port.accepts_name("nonsense", None));
 
         // Lookup by alias resolves to the field
-        assert!(config.find_field_serialized("old_port").is_some());
+        assert!(analyzer.field_written_as(config, "old_port").is_some());
     }
 
     #[test]
