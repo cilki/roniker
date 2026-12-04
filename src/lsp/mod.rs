@@ -946,12 +946,17 @@ impl Backend {
         let mut owners: HashMap<usize, Option<&rust_analyzer::TypeInfo>> = HashMap::new();
         let mut found = Vec::new();
         // Children are pushed in reverse so that they pop in document order.
-        // Each carries the field its value belongs to, for the same reason it
-        // carries the enclosing struct: recovering either from the node means
-        // walking back up the tree, once per value.
-        let mut stack = vec![(tree.root_node(), None, None)];
+        // Each carries where its value is written — the field it belongs to,
+        // and the positions on the way — for the same reason it carries the
+        // enclosing struct: recovering either from the node means walking
+        // back up the tree, once per value.
+        let mut stack = vec![(
+            tree.root_node(),
+            None,
+            tree_sitter_parser::ValuePlace::default(),
+        )];
 
-        while let Some((node, enclosing, owning_field)) = stack.pop() {
+        while let Some((node, enclosing, place)) = stack.pop() {
             // A `Some(..)` resolves to no type of its own: what it wraps sits
             // in the value the `Some` sits in.
             let enclosing = if node.kind() == "struct" && !ts_utils::is_some_wrapper(&node, content)
@@ -961,7 +966,7 @@ impl Backend {
                     Some(Some(outer)) => navigation::step_type_context(
                         &self.rust_analyzer,
                         outer,
-                        &tree_sitter_parser::struct_type_context(&node, content, owning_field),
+                        &tree_sitter_parser::struct_type_context(&node, content, &place),
                     ),
                     // Nothing encloses it, so it is the document's root value.
                     None => root,
@@ -981,11 +986,25 @@ impl Backend {
                 found.push((name, enclosing.and_then(|id| owners[&id])));
             }
 
-            let child_field = ts_utils::owning_field_for_children(&node, content, owning_field);
-            for i in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(i) {
-                    stack.push((child, enclosing, child_field));
-                }
+            // Both lists are in document order, so each value's position is
+            // found by walking them side by side rather than by a search.
+            let values = tree_sitter_parser::positional_values(&node, content);
+            let mut next_value = 0;
+            let children: Vec<_> = (0..node.child_count())
+                .filter_map(|i| node.child(i))
+                .map(|child| {
+                    let position = values
+                        .get(next_value)
+                        .filter(|value| value.id() == child.id())
+                        .map(|_| {
+                            next_value += 1;
+                            next_value - 1
+                        });
+                    (child, place.for_child(&node, content, position))
+                })
+                .collect();
+            for (child, child_place) in children.into_iter().rev() {
+                stack.push((child, enclosing, child_place));
             }
         }
 
@@ -3137,6 +3156,136 @@ Document::new(content.to_string()),
             panic!("hover is markdown");
         };
         assert!(markup.value.contains("secs: u64"), "{}", markup.value);
+    }
+
+    /// An unnamed struct value written in a position — of a tuple variant, a
+    /// tuple struct or a tuple — is a value of the type that position
+    /// declares. With no field around it, it used to resolve to nothing, so
+    /// the `Duration` of `Rate(5, (|))` was offered its whole value again
+    /// instead of its fields; and with one, to the field's whole type, so the
+    /// `(host: ..)` of a `Pair` written `(1, (|))` was offered `Pair`'s.
+    #[tokio::test]
+    async fn completes_and_hovers_an_unnamed_value_written_in_a_position() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::with_root_type("Config");
+        analyzer.add_type(TypeInfo {
+            name: "Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("rule", "Rule"),
+                field("pair", "Pair"),
+                field("pairs", "Option<Vec<(Inner, u8)>>"),
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Rule".to_string(),
+            kind: TypeKind::Enum(vec![
+                EnumVariant {
+                    name: "Rate".to_string(),
+                    fields: vec![field("0", "u32"), field("1", "Duration")],
+                    ..Default::default()
+                },
+                EnumVariant {
+                    name: "Route".to_string(),
+                    fields: vec![field("0", "Duration"), field("1", "Inner")],
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Pair".to_string(),
+            kind: TypeKind::Struct(vec![field("0", "u8"), field("1", "Inner")]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Inner".to_string(),
+            kind: TypeKind::Struct(vec![
+                FieldInfo {
+                    docs: Some("Where to connect.".to_string()),
+                    ..field("host", "String")
+                },
+                field("port", "u16"),
+            ]),
+            ..Default::default()
+        });
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+        let uri: Uri = "file:///test/config.ron".parse().unwrap();
+        let position_params = |marked: &str| {
+            let offset = marked.find('|').unwrap();
+            TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(0, offset as u32),
+            }
+        };
+
+        for (marked, expected) in [
+            ("Config(rule: Rate(5, (|)))", vec!["secs", "nanos"]),
+            ("Config(rule: Rate(5, (secs: 1, |)))", vec!["nanos"]),
+            // The variant named in front decides whose second position it is.
+            (
+                "Config(rule: Route((secs: 1, nanos: 0), (|)))",
+                vec!["host", "port"],
+            ),
+            ("Config(pair: Pair(1, (host: \"a\", |)))", vec!["port"]),
+            ("Config(pair: (1, (|)))", vec!["host", "port"]),
+            ("Config(pairs: Some([((port: 1, |), 2)]))", vec!["host"]),
+        ] {
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(marked.replacen('|', "", 1)));
+            let completion = backend
+                .completion(CompletionParams {
+                    text_document_position: position_params(marked),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                    context: None,
+                })
+                .await
+                .unwrap();
+            let Some(CompletionResponse::Array(items)) = completion else {
+                panic!("completion in {marked:?} returned nothing");
+            };
+            let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+            assert_eq!(labels, expected, "completion in {marked:?}");
+        }
+
+        for (marked, expected) in [
+            ("Config(rule: Rate(5, (se|cs: 1, nanos: 0)))", "secs: u64"),
+            (
+                "Config(pair: (1, (ho|st: \"a\", port: 1)))",
+                "Where to connect.",
+            ),
+        ] {
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(marked.replacen('|', "", 1)));
+            let hover = backend
+                .hover(HoverParams {
+                    text_document_position_params: position_params(marked),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                })
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("hover in {marked:?} returned nothing"));
+            let HoverContents::Markup(markup) = hover.contents else {
+                panic!("hover is markdown");
+            };
+            assert!(
+                markup.value.contains(expected),
+                "{marked:?}: {}",
+                markup.value
+            );
+        }
     }
 
     /// Whole-document formatting lays out the tree the document already

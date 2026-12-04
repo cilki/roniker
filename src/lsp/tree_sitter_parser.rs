@@ -1,7 +1,7 @@
 use super::ts_utils::{
     ancestor_chain, ancestors, child_by_kind, field_name, innermost_of_kind, is_some_wrapper,
     node_at_position, node_text, owning_field_for_children, position_to_byte_offset,
-    struct_field_names, struct_name,
+    struct_field_names, struct_name, struct_values, tuple_elements,
 };
 use std::collections::HashSet;
 use tower_lsp_server::ls_types::Position;
@@ -9,7 +9,7 @@ use tree_sitter::{Node, Tree};
 
 /// One struct value the cursor is inside, i.e. one step of the nesting path
 /// from the document's root value down to the cursor.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TypeContext {
     /// The struct name written in the document, when the value has one
     /// (e.g. `User(...)`). RON lets the name be omitted (`(...)`), in which
@@ -17,8 +17,73 @@ pub struct TypeContext {
     pub type_name: Option<String>,
     /// The name of the field this value is the value of (`server` for the
     /// `(...)` in `server: (...)`), or `None` when the value belongs to no
-    /// field — which is the case for the document's root value.
+    /// field — which is the case for the document's root value, and for a
+    /// value written in a position of a tuple struct or a tuple variant.
     pub field_name: Option<String>,
+    /// The positions the value is written in on the way down from the value
+    /// of `field_name` — or, with no field, from the struct value around it:
+    /// `[1]` for the `(a: 1)` of `Rate(5, (a: 1))`, `[0]` for the one of
+    /// `pair: ((a: 1), 2)`, and empty for a value that is the field's value
+    /// itself. A tuple, a tuple struct and a tuple variant each add one; an
+    /// array, a map or a `Some(..)` adds none, since the type it is declared
+    /// with says what its elements are.
+    pub positions: Vec<usize>,
+    /// With no `field_name` and some `positions`, the name written in front of
+    /// the struct value around this one, which is what says which variant's
+    /// positions they are when that value is an enum's: the `Rate` of
+    /// `Rate(5, (a: 1))`.
+    pub payload_of: Option<String>,
+}
+
+/// Where a value sits, as a walk down the parse tree carries it from a node to
+/// that node's children: the field it is written for, and the positions
+/// between it and that field (or the struct value around it). See
+/// [`TypeContext::positions`].
+#[derive(Debug, Clone, Default)]
+pub struct ValuePlace<'a> {
+    pub field: Option<&'a str>,
+    pub positions: Vec<usize>,
+    pub payload_of: Option<&'a str>,
+}
+
+impl<'a> ValuePlace<'a> {
+    /// The place of `child`, one of `node`'s children, given that `self` is
+    /// `node`'s own. `position` is where `child` is among
+    /// [`positional_values`] of `node`, when it is one of them.
+    pub fn for_child(&self, node: &Node, content: &'a str, position: Option<usize>) -> Self {
+        let field = owning_field_for_children(node, content, self.field);
+        let mut place = if node.kind() == "field" {
+            ValuePlace {
+                field,
+                ..ValuePlace::default()
+            }
+        } else if node.kind() == "struct" && !is_some_wrapper(node, content) {
+            ValuePlace {
+                field,
+                positions: Vec::new(),
+                payload_of: struct_name(node, content),
+            }
+        } else {
+            ValuePlace {
+                field,
+                ..self.clone()
+            }
+        };
+        place.positions.extend(position);
+        place
+    }
+}
+
+/// The values of `node` that are written in a position, each standing for the
+/// declared type of that position: those of a tuple, and of a tuple struct or a
+/// tuple variant. Empty for any other node, and for a `Some(..)`, whose value
+/// is the `Option`'s and is found by unwrapping its type instead.
+pub fn positional_values<'a>(node: &Node<'a>, content: &str) -> Vec<Node<'a>> {
+    match node.kind() {
+        "tuple" => tuple_elements(node),
+        "struct" if !is_some_wrapper(node, content) => struct_values(node, content),
+        _ => Vec::new(),
+    }
 }
 
 /// Find the nested type context at a cursor position using tree-sitter.
@@ -43,28 +108,38 @@ pub fn find_type_context_at_position(
     // Each struct's owning field comes down the chain with it for the same
     // reason: asking per struct is another walk back up per struct.
     let mut contexts = Vec::new();
-    let mut owning_field = None;
-    for node in ancestor_chain(tree, current) {
+    let mut place = ValuePlace::default();
+    let chain = ancestor_chain(tree, current);
+    for (i, node) in chain.iter().enumerate() {
         // A `Some(..)` is no step of the path: the value inside it is the
         // value of the field the `Some` is written for.
-        if node.kind() == "struct" && !is_some_wrapper(&node, content) {
-            contexts.push(struct_type_context(&node, content, owning_field));
+        if node.kind() == "struct" && !is_some_wrapper(node, content) {
+            contexts.push(struct_type_context(node, content, &place));
         }
-        owning_field = owning_field_for_children(&node, content, owning_field);
+        let position = chain.get(i + 1).and_then(|child| {
+            positional_values(node, content)
+                .iter()
+                .position(|value| value.id() == child.id())
+        });
+        place = place.for_child(node, content, position);
     }
     contexts
 }
 
 /// The type context a `struct` node contributes: the type name the value writes
-/// out, when it writes one, and the field it is the value of.
+/// out, when it writes one, and where it is written — see [`TypeContext`].
 ///
-/// `owning_field` is that field's name, which the caller supplies because it is
-/// walking the tree and so already has it — see
-/// [`owning_field_for_children`](super::ts_utils::owning_field_for_children).
-pub fn struct_type_context(node: &Node, content: &str, owning_field: Option<&str>) -> TypeContext {
+/// `place` is where the node sits, which the caller supplies because it is
+/// walking the tree and so already has it — see [`ValuePlace::for_child`].
+pub fn struct_type_context(node: &Node, content: &str, place: &ValuePlace) -> TypeContext {
     TypeContext {
         type_name: struct_name(node, content).map(str::to_string),
-        field_name: owning_field.map(str::to_string),
+        field_name: place.field.map(str::to_string),
+        positions: place.positions.clone(),
+        payload_of: place
+            .payload_of
+            .filter(|_| place.field.is_none() && !place.positions.is_empty())
+            .map(str::to_string),
     }
 }
 
@@ -269,6 +344,7 @@ mod tests {
             TypeContext {
                 type_name: None,
                 field_name: None,
+                ..Default::default()
             }
         );
         assert_eq!(
@@ -276,6 +352,7 @@ mod tests {
             TypeContext {
                 type_name: None,
                 field_name: Some("server".to_string()),
+                ..Default::default()
             }
         );
     }
@@ -294,6 +371,7 @@ mod tests {
             TypeContext {
                 type_name: None,
                 field_name: Some("servers".to_string()),
+                ..Default::default()
             }
         );
     }

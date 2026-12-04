@@ -2,7 +2,7 @@
 use super::tree_sitter_parser::TypeContext;
 use super::type_utils::{
     ARRAY_WRAPPERS, map_entry_types, normalize_type, short_name, single_value_wrapped_type,
-    wrapped_type,
+    tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
 
@@ -36,12 +36,79 @@ pub fn step_type_context<'a>(
     context: &TypeContext,
 ) -> Option<&'a TypeInfo> {
     let field = context.field_name.as_deref();
-    match &context.type_name {
-        Some(type_name) => step_by_type_name(analyzer, info, type_name, field),
+    match (&context.type_name, field) {
+        (Some(type_name), _) => step_by_type_name(analyzer, info, type_name, field),
         // The value omitted its struct name, so there is no name to look the
-        // type up by. The field it is the value of declares it.
-        None => field_value_type(analyzer, info.find_field_serialized(field?)?),
+        // type up by. The field it is written for declares it — in the
+        // position it is written in, when it is in one.
+        (None, Some(field)) => positional_value_type(
+            analyzer,
+            &info.find_field_serialized(field)?.type_name,
+            &context.positions,
+        ),
+        // Written for no field, it is in a position of `info` itself: a tuple
+        // struct's, or that of the tuple variant the value around it names.
+        (None, None) => {
+            let (first, rest) = context.positions.split_first()?;
+            let variant = context
+                .payload_of
+                .as_deref()
+                .and_then(|name| info.find_variant(name));
+            let fields = match variant {
+                Some(variant) => &variant.fields,
+                None => info.fields()?,
+            };
+            let position = first.to_string();
+            let declared = fields.iter().find(|field| field.name == position)?;
+            positional_value_type(analyzer, &declared.type_name, rest)
+        }
     }
+}
+
+/// The type a struct value belongs to that is written in `positions` of a
+/// value declared as `type_name`, one position deeper per index: `Inner` for
+/// position `[0]` of a `(Inner, u8)`, or of an `Option<Vec<(Inner, u8)>>`, or
+/// of a tuple struct `Pair(Inner, u8)`. With no positions it is the value's
+/// own type, as for [`field_value_type`].
+///
+/// An unnamed struct value written in a position used to resolve to nothing
+/// when no field was around it — the `(secs: 1, |)` of `Rate(5, (secs: 1, |))`
+/// — and to the field's whole type when one was, so completion, hover and
+/// go-to-definition found nothing inside either, or the wrong type's fields.
+fn positional_value_type<'a>(
+    analyzer: &'a RustAnalyzer,
+    type_name: &str,
+    positions: &[usize],
+) -> Option<&'a TypeInfo> {
+    let mut current = normalize_type(type_name).into_owned();
+    for &position in positions {
+        current = position_type(analyzer, &current, position)?;
+    }
+    value_type_by(&current, |name| struct_value_type(analyzer, name))
+}
+
+/// The declared type of `position` in a value of `clean`, an already
+/// normalized type name: an element of a tuple or a fixed-size array, or a
+/// field of a registered tuple struct, seen through the wrappers a value of
+/// that type sits in — an `Option`, a `Box`, a `Vec`'s elements, a map's
+/// values.
+fn position_type(analyzer: &RustAnalyzer, clean: &str, position: usize) -> Option<String> {
+    let mut current = clean.to_string();
+    for _ in 0..MAX_WRAPPER_DEPTH {
+        if let Some(elements) = tuple_element_types(&current) {
+            return Some(normalize_type(elements.get(position)?).into_owned());
+        }
+        if let Some(info) = analyzer.get_type_info(&current) {
+            let position = position.to_string();
+            let field = info.fields()?.iter().find(|field| field.name == position)?;
+            return Some(normalize_type(&field.type_name).into_owned());
+        }
+        current = single_value_wrapped_type(&current)
+            .or_else(|| wrapped_type(&current, &ARRAY_WRAPPERS))
+            .or_else(|| map_entry_types(&current).map(|(_, value)| value))?
+            .to_string();
+    }
+    None
 }
 
 /// Resolve the type of a struct value written with `name` and nested in
@@ -242,7 +309,14 @@ mod tests {
             mode: Mode,
             prod: Prod,
             filter: Filter,
+            rule: Rule,
+            pair: Pair,
+            tup: (Prod, u8),
+            pairs: Option<Vec<Pair>>,
         }
+        pub enum Rule { Rate(u32, Prod), Two(Prod, Region), Nested(u8, (u8, Prod)) }
+        pub struct Pair(pub u8, pub Prod);
+        pub struct Region { name: String }
         pub enum LogTarget { File { path: String }, Stderr }
         pub enum Cache { File { dir: String }, Memory }
         pub enum Mode { Prod { retries: u8 }, Dev }
@@ -307,6 +381,35 @@ mod tests {
             // `Cached` declares the position, not the `log` of `From`.
             ("Config(filter: Cached(File(|)))", "crate::Cache"),
             ("Config(filter: Not(Cached(File(|))))", "crate::Cache"),
+        ] {
+            assert_eq!(owner_at(document).as_deref(), Some(expected), "{document}");
+        }
+    }
+
+    /// An unnamed value written in a position is a value of the type that
+    /// position declares: of the tuple variant named around it, of a tuple
+    /// struct, or of a tuple, however deep. With no field around it, it
+    /// resolved to nothing; with one, to the field's whole type, so the
+    /// `(region: ..)` of `pair: (1, (region: ..))` was taken for a `Pair`.
+    #[test]
+    fn test_unnamed_value_in_a_position_resolves_to_the_position_type() {
+        for (document, expected) in [
+            ("Config(rule: Rate(1, (region: |)))", "crate::Prod"),
+            (
+                "Config(rule: Two((region: \"a\"), (name: |)))",
+                "crate::Region",
+            ),
+            (
+                "Config(rule: Two((region: |), (name: \"b\")))",
+                "crate::Prod",
+            ),
+            ("Config(rule: Nested(1, (2, (region: |))))", "crate::Prod"),
+            ("Config(pair: Pair(1, (region: |)))", "crate::Prod"),
+            ("Config(pair: (1, (region: |)))", "crate::Prod"),
+            ("Config(tup: ((region: |), 2))", "crate::Prod"),
+            ("Config(pairs: Some([(1, (region: |))]))", "crate::Prod"),
+            // A field's own unnamed value is unchanged.
+            ("Config(prod: (region: |))", "crate::Prod"),
         ] {
             assert_eq!(owner_at(document).as_deref(), Some(expected), "{document}");
         }
