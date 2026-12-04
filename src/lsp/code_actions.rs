@@ -213,6 +213,10 @@ fn generate_missing_field_actions(
     };
 
     let mut actions = Vec::new();
+    if target.is_positional() {
+        walk.walk_positions(&root, &target, MAX_NESTING, &mut actions);
+        return actions;
+    }
     walk.offer_missing_fields(&root, &target, true, &mut actions);
     // The root's children are named by their field alone, not by the variant
     // the root spells: `server`, not `Prod.server`.
@@ -366,6 +370,33 @@ impl<'a> NestedWalk<'a> {
             return;
         }
 
+        // A tuple, a fixed-size array or a tuple struct written without its
+        // name: each element is a value of the type its position declares,
+        // named by that position the way Rust names a tuple's fields
+        // (`pair.1`). The validator reports a required field missing from a
+        // struct written in one, and without this the quick-fix never showed.
+        if value.kind() == "tuple" {
+            let declared = super::type_utils::normalize_type(declared_type);
+            for (index, element) in ts_utils::tuple_elements(value).iter().enumerate() {
+                if !self.touches(element) {
+                    continue;
+                }
+                let Some(element_type) =
+                    super::navigation::position_type(self.analyzer, &declared, index)
+                else {
+                    continue;
+                };
+                self.walk_value(
+                    element,
+                    &element_type,
+                    &format!("{path}.{index}"),
+                    depth - 1,
+                    actions,
+                );
+            }
+            return;
+        }
+
         // `unit` is the empty unnamed struct `()`: a value whose fields are all
         // missing, and which has parens of its own to insert them into.
         // A bare `None`, or any other unit variant, is an `identifier`: it
@@ -383,8 +414,40 @@ impl<'a> NestedWalk<'a> {
             return;
         };
 
+        if target.is_positional() {
+            self.walk_positions(value, &target, depth - 1, actions);
+            return;
+        }
         self.offer_missing_fields(value, &target, false, actions);
         self.walk_struct(value, &target.fields, &target.path, depth - 1, actions);
+    }
+
+    /// Descend into each value written in `node`'s parentheses — a named tuple
+    /// struct (`Wrap(1, Inner(..))`) or a tuple variant's payload
+    /// (`Move(1, (..))`) — as a value of the type its position declares.
+    /// Positions are matched to the declared fields in order, the way the
+    /// validator matches them. A positional value has no field of its own
+    /// that could be missing, so nothing is offered for `node` itself.
+    fn walk_positions(
+        &self,
+        node: &tree_sitter::Node,
+        target: &NestedTarget,
+        depth: usize,
+        actions: &mut Vec<CodeActionOrCommand>,
+    ) {
+        let values = super::ts_utils::struct_values(node, self.content);
+        for (index, (value, (_, field))) in values.iter().zip(target.fields.iter()).enumerate() {
+            if !self.touches(value) {
+                continue;
+            }
+            self.walk_value(
+                value,
+                &field.type_name,
+                &format!("{}.{index}", target.path),
+                depth,
+                actions,
+            );
+        }
     }
 
     /// Offer to insert the required fields `value` — a value expected to
@@ -465,8 +528,9 @@ impl<'a> NestedWalk<'a> {
     ///
     /// `None` when there is nothing to compare against: an enum value that
     /// names no known variant — an unknown-variant error rather than a set of
-    /// absent fields — or a tuple/newtype, whose fields are positional (`"0"`,
-    /// `"1"`, ...) and so have no name that could be inserted.
+    /// absent fields. A tuple struct or tuple variant resolves to its
+    /// positional fields (`"0"`, `"1"`, ...), which have no name that could be
+    /// inserted; see [`NestedTarget::is_positional`].
     fn target(
         &self,
         info: &TypeInfo,
@@ -490,14 +554,20 @@ impl<'a> NestedWalk<'a> {
             }
         };
 
-        match fields.iter().any(|(_, field)| field.is_positional()) {
-            true => None,
-            false => Some(NestedTarget {
-                fields,
-                has_default: info.has_default,
-                path,
-            }),
-        }
+        Some(NestedTarget {
+            fields,
+            has_default: info.has_default,
+            path,
+        })
+    }
+}
+
+impl NestedTarget<'_> {
+    /// Whether the value is a tuple struct or tuple variant, written with its
+    /// values in order rather than with named fields: there are no fields to
+    /// offer, only positions to descend into.
+    fn is_positional(&self) -> bool {
+        self.fields.iter().any(|(_, field)| field.is_positional())
     }
 }
 
@@ -2357,6 +2427,75 @@ mod tests {
                 "Add 1 required field to pinned",
                 "Add 1 required field to chain[0]"
             ]
+        );
+    }
+
+    /// A struct written in a position — of a tuple, a fixed-size array, a tuple
+    /// struct with or without its name, or a tuple variant's payload — is a
+    /// value of the type that position declares, named by the position. The
+    /// walk stopped at every one of them, so the validator's
+    /// `missing-required-field` there came with no quick-fix.
+    #[test]
+    fn test_nested_struct_walk_visits_positions() {
+        use crate::rust_analyzer::EnumVariant;
+
+        let (_, mut analyzer) = nested_struct_fixture();
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        analyzer.add_type(TypeInfo {
+            name: "Pinned".to_string(),
+            kind: TypeKind::Struct(vec![field("0", "u8"), field("1", "Tls")]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Mode".to_string(),
+            kind: TypeKind::Enum(vec![EnumVariant {
+                name: "Chain".to_string(),
+                fields: vec![field("0", "u8"), field("1", "Vec<Tls>")],
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        let root = TypeInfo {
+            name: "Cfg".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("pair", "(String, Tls)"),
+                field("pairs", "Option<Vec<(u8, Tls)>>"),
+                field("both", "[Tls; 2]"),
+                field("pinned", "Pinned"),
+                field("unnamed", "Pinned"),
+                field("mode", "Mode"),
+            ]),
+            ..Default::default()
+        };
+        let content = "Cfg(\n    pair: (\"a\", Tls()),\n    pairs: Some([(1, Tls(cert: \"x\")), (2, ())]),\n    both: (Tls(cert: \"x\"), Tls()),\n    pinned: Pinned(1, Tls()),\n    unnamed: (1, ()),\n    mode: Chain(1, [Tls()]),\n)";
+
+        let actions = missing_field_actions(content, &root, &analyzer);
+        assert_eq!(
+            actions
+                .iter()
+                .map(|(title, _)| title.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Add 1 required field to pair.1",
+                "Add 1 required field to pairs[1].1",
+                "Add 1 required field to both.1",
+                "Add 1 required field to pinned.1",
+                "Add 1 required field to unnamed.1",
+                "Add 1 required field to mode::Chain.1[0]",
+            ]
+        );
+        // Each into the value it names, and nowhere else.
+        assert_eq!(
+            actions[1].1,
+            content.replace("(2, ())", "(2, (cert: \"\"))"),
+        );
+        assert_eq!(
+            actions[5].1,
+            content.replace("[Tls()]", "[Tls(cert: \"\")]"),
         );
     }
 

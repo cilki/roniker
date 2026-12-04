@@ -92,7 +92,7 @@ fn positional_value_type<'a>(
 /// field of a registered tuple struct, seen through the wrappers a value of
 /// that type sits in — an `Option`, a `Box`, a `Vec`'s elements, a map's
 /// values.
-fn position_type(analyzer: &RustAnalyzer, clean: &str, position: usize) -> Option<String> {
+pub fn position_type(analyzer: &RustAnalyzer, clean: &str, position: usize) -> Option<String> {
     let mut current = clean.to_string();
     for _ in 0..MAX_WRAPPER_DEPTH {
         if let Some(elements) = tuple_element_types(&current) {
