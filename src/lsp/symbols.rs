@@ -24,13 +24,33 @@ pub fn document_symbols(tree: &Tree, content: &str) -> Vec<DocumentSymbol> {
 }
 
 /// Symbols for a value node: named structs become container symbols,
-/// anonymous structs contribute their fields directly, arrays recurse.
+/// anonymous structs contribute their fields directly, arrays recurse, and each
+/// map entry becomes a symbol named by its key.
+///
+/// The values written in order inside a struct's parentheses — a tuple
+/// struct's or tuple variant's payload, `Remote(Backend(host: ..))` — are
+/// outlined as that struct's children like its fields are, and an `Option`'s
+/// `Some(..)` is seen straight through to the value it wraps, so a struct
+/// nested in one of those still shows up in the outline with its fields.
 fn value_symbols(node: &Node, content: &str, lines: &LineIndex) -> Vec<DocumentSymbol> {
     match node.kind() {
+        "struct" if ts_utils::is_some_wrapper(node, content) => {
+            ts_utils::struct_values(node, content)
+                .iter()
+                .flat_map(|value| value_symbols(value, content, lines))
+                .collect()
+        }
         "struct" => {
-            let children: Vec<DocumentSymbol> = ts_utils::struct_fields(node)
+            let fields = ts_utils::struct_fields(node);
+            let values = ts_utils::struct_values(node, content);
+            let children: Vec<DocumentSymbol> = fields
                 .iter()
                 .filter_map(|f| field_symbol(f, content, lines))
+                .chain(
+                    values
+                        .iter()
+                        .flat_map(|value| value_symbols(value, content, lines)),
+                )
                 .collect();
 
             match ts_utils::struct_name(node, content) {
@@ -51,8 +71,29 @@ fn value_symbols(node: &Node, content: &str, lines: &LineIndex) -> Vec<DocumentS
             .iter()
             .flat_map(|child| value_symbols(child, content, lines))
             .collect(),
+        "map" => ts_utils::children_by_kind(node, "map_entry")
+            .iter()
+            .filter_map(|entry| entry_symbol(entry, content, lines))
+            .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Symbol for one `key: value` entry of a map, named by the key as written
+/// (`"main"`), with nested symbols from its value.
+fn entry_symbol(entry: &Node, content: &str, lines: &LineIndex) -> Option<DocumentSymbol> {
+    let (key, value) = ts_utils::map_entry_halves(entry)?;
+    let name = ts_utils::node_text(&key, content)?;
+
+    Some(symbol(
+        name.to_string(),
+        SymbolKind::KEY,
+        entry,
+        &key,
+        value_symbols(&value, content, lines),
+        content,
+        lines,
+    ))
 }
 
 /// Symbol for one `name: value` field, with nested symbols from its value.
@@ -105,6 +146,7 @@ fn symbol(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower_lsp_server::ls_types::Position;
 
     fn parse(content: &str) -> Tree {
         ts_utils::parse(content)
@@ -172,6 +214,87 @@ mod tests {
         let users = symbols[0].children.as_ref().unwrap();
         assert_eq!(users.len(), 2);
         assert!(users.iter().all(|s| s.name == "User"));
+    }
+
+    /// The names of `symbols` and of their children, depth first, each indented
+    /// by its depth, so a test can compare a whole outline at once.
+    fn outline(symbols: &[DocumentSymbol]) -> Vec<String> {
+        fn walk(symbols: &[DocumentSymbol], depth: usize, out: &mut Vec<String>) {
+            for s in symbols {
+                out.push(format!("{}{}", "  ".repeat(depth), s.name));
+                walk(s.children.as_deref().unwrap_or_default(), depth + 1, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(symbols, 0, &mut out);
+        out
+    }
+
+    /// A struct written inside a tuple variant or tuple struct's parentheses
+    /// is outlined with its fields, under the value that holds it. Only the
+    /// fields of a struct used to be walked, so the payload of
+    /// `Remote(Backend(..))` vanished from the outline, fields and all.
+    #[test]
+    fn test_positional_values_are_outlined() {
+        let content = "Config(\n    backend: Remote(Backend(host: \"h\", port: 1)),\n    pair: Pair(1, Inner(x: 2)),\n)";
+        let symbols = document_symbols(&parse(content), content);
+
+        assert_eq!(
+            outline(&symbols),
+            [
+                "Config",
+                "  backend",
+                "    Remote",
+                "      Backend",
+                "        host",
+                "        port",
+                "  pair",
+                "    Pair",
+                "      Inner",
+                "        x",
+            ]
+        );
+    }
+
+    /// `Some(..)` is how an `Option` field holding a struct is written, and the
+    /// struct inside it is outlined directly under the field, the `Some` seen
+    /// through rather than standing in for the value it wraps.
+    #[test]
+    fn test_some_is_seen_through() {
+        let content = "Config(\n    db: Some(Database(host: \"h\")),\n    limit: Some(3),\n)";
+        let symbols = document_symbols(&parse(content), content);
+
+        assert_eq!(
+            outline(&symbols),
+            ["Config", "  db", "    Database", "      host", "  limit"]
+        );
+    }
+
+    /// Each entry of a map is outlined under its key, as written, with the
+    /// struct it holds and that struct's fields below it.
+    #[test]
+    fn test_map_entries_are_outlined_by_key() {
+        let content = "Config(\n    backends: {\n        \"main\": Backend(host: \"a\"),\n        \"spare\": (host: \"b\"),\n    },\n)";
+        let symbols = document_symbols(&parse(content), content);
+
+        assert_eq!(
+            outline(&symbols),
+            [
+                "Config",
+                "  backends",
+                "    \"main\"",
+                "      Backend",
+                "        host",
+                "    \"spare\"",
+                "      host",
+            ]
+        );
+
+        let backends = &symbols[0].children.as_ref().unwrap()[0];
+        let main = &backends.children.as_ref().unwrap()[0];
+        assert_eq!(main.kind, SymbolKind::KEY);
+        assert_eq!(main.selection_range.start, Position::new(2, 8));
+        assert_eq!(main.selection_range.end, Position::new(2, 14));
     }
 
     /// The outline is built recursively, so a document nested far enough used
