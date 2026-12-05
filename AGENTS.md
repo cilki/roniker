@@ -138,7 +138,8 @@ Each error is tagged with a stable code so editors can filter them:
 - `type-mismatch` - the value doesn't fit the type the field is declared as.
   That is a primitive of the wrong shape, e.g. a string where a `u16` is
   expected, or an integer the field's type can't hold (`port: -1` for a
-  `u16`), which `ron` refuses to deserialize. A decimal integer literal in a
+  `u16`), which `ron` refuses to deserialize. So is a bare name written for
+  the unit type `()` (`nothing: Unit`): `ron` takes only `()` there. A decimal integer literal in a
   float field is fine — serde widens it — and is not reported, but a
   hexadecimal, octal or binary one (`weight: 0x10`) is: `ron` reads a float's
   digits as a float and stops at the `x`. It is also every way

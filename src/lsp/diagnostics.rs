@@ -1319,10 +1319,12 @@ fn check_declared_type(value: &Value, expected_type: &str, value_text: &str) -> 
 /// `false`, so those two get a hint at the fix.
 fn bare_name_mismatch(name: &str, expected_type: &str) -> Option<String> {
     let clean_type = normalize_type(expected_type);
-    if clean_type == "()" {
-        return None;
-    }
-    let hint = if std_type(&clean_type).map(|std| std.shape) == Some(StdShape::Text) {
+    // `ron` reads a bare name into the same `Value::Unit` as `()`, but the
+    // unit type itself is only ever written `()`: `nothing: Unit` fails to
+    // load with "Expected unit".
+    let hint = if clean_type == "()" {
+        " (the unit value is written ())".to_string()
+    } else if std_type(&clean_type).map(|std| std.shape) == Some(StdShape::Text) {
         format!(" (strings are written in quotes: \"{name}\")")
     } else if clean_type == "bool" {
         did_you_mean(name, ["true", "false"])
@@ -2713,6 +2715,10 @@ mod tests {
             ("[u32; 3]", "(1, 2)", "expected 3 elements"),
             ("(String, u16)", r#"("a", 2, 3)"#, "expected 2 elements"),
             ("()", "(1, 2)", "expected 0 elements"),
+            // `ron` reads a bare name into the same unit value as `()`, but
+            // refuses it for the unit type ("Expected unit").
+            ("()", "Unit", "expected (), got 'Unit'"),
+            ("Option<()>", "Some(Nothing)", "expected (), got 'Nothing'"),
             // Each position is checked against the type it declares.
             ("(String, u16)", "(1, 2)", "expected String, got number"),
             ("(String, u16)", r#"("a", 99999)"#, "out of range for u16"),
