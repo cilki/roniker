@@ -801,7 +801,7 @@ impl Backend {
         self.rust_analyzer.root_type_info().or_else(|| {
             let main_value = ts_utils::find_main_value(tree)?;
             let name = ts_utils::struct_name(&main_value, content)?;
-            self.rust_analyzer.get_type_info(name)
+            self.rust_analyzer.get_written_type(name)
         })
     }
 
@@ -874,7 +874,7 @@ impl Backend {
 
         // Nothing in the surrounding type accounts for the word, so it may name
         // a type outright.
-        self.rust_analyzer.get_type_info(word).map(Symbol::Type)
+        self.rust_analyzer.get_written_type(word).map(Symbol::Type)
     }
 
     /// Resolve the TypeInfo that owns the fields at `position`: the document's

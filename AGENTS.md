@@ -354,6 +354,13 @@ the application will deserialize:
   value never reaches the application. A renamed enum variant written under its
   Rust name is reported as `unknown-variant` the same way, since `ron` refuses
   it outright.
+- `#[serde(rename = "...")]` on a struct itself names the struct the way `ron`
+  checks it: a `Window` renamed `Win` is written `Win(..)`, and `Window(..)` is
+  a `type-mismatch` (`expected Win, got Window`) — the root value included.
+  Completion offers and inserts `Win`, and the quick-fixes (*Add N required
+  fields*, *Make ... explicit*) write `Win` too. Hover still shows the Rust
+  declaration, `struct Window`. On an enum the attribute changes nothing, since
+  an enum's own name is never written.
 - `#[serde(alias = "...")]` names are accepted alongside the primary one — on a
   struct field. An alias on an *enum variant* is dropped by the analyzer, so the
   `mode: production` serde accepts for an aliased `Prod` is reported as

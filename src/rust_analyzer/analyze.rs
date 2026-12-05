@@ -189,6 +189,12 @@ fn type_info(
 ) -> TypeInfo {
     let start = ident.span().start();
     let serde_attrs = serde_attributes::extract_serde_attributes(attrs);
+    // Only a struct's name is ever written in a document; an enum's value is
+    // named by its variant, whatever the enum itself is renamed to.
+    let rename = match kind {
+        TypeKind::Struct(_) => serde_attrs.rename,
+        TypeKind::Enum(_) => None,
+    };
     TypeInfo {
         name: qualified_name(module_prefix, &ident.to_string()),
         kind,
@@ -212,6 +218,7 @@ fn type_info(
         has_default: serde_attrs.has_default,
         rename_all: serde_attrs.rename_all,
         unit: false,
+        rename,
     }
 }
 
@@ -1628,7 +1635,7 @@ mod tests {
                 "crate",
                 r#"
                 #[derive(serde::Deserialize)]
-                #[serde(rename_all = "camelCase")]
+                #[serde(rename_all = "camelCase", rename(deserialize = "Cfg"))]
                 pub struct Config {
                     pub max_connections: u32,
                     #[serde(rename = "kind")]
@@ -1647,7 +1654,7 @@ mod tests {
                 }
 
                 #[derive(serde::Deserialize)]
-                #[serde(rename_all = "snake_case")]
+                #[serde(rename_all = "snake_case", rename = "M")]
                 pub enum Mode {
                     FastMode,
                     #[serde(rename = "legacy")]
@@ -1659,6 +1666,20 @@ mod tests {
 
         let config = analyzer.get_type_info("crate::Config").unwrap();
         assert_eq!(config.rename_all.as_deref(), Some("camelCase"));
+        // A struct is written under its container rename; an enum's own name
+        // never is, so its rename is not kept.
+        assert_eq!(config.written_name(), "Cfg");
+        assert!(std::ptr::eq(
+            analyzer.get_written_type("Cfg").unwrap(),
+            config
+        ));
+        assert_eq!(
+            analyzer
+                .get_type_info("crate::Extra")
+                .unwrap()
+                .written_name(),
+            "Extra"
+        );
 
         let kind = config.find_field("config_kind").unwrap();
         assert_eq!(kind.rename.as_deref(), Some("kind"));
@@ -1671,6 +1692,7 @@ mod tests {
 
         let mode = analyzer.get_type_info("crate::Mode").unwrap();
         assert_eq!(mode.rename_all.as_deref(), Some("snake_case"));
+        assert_eq!(mode.rename, None);
         let old = mode.find_variant("legacy").unwrap();
         assert_eq!(old.name, "OldMode");
         assert_eq!(old.rename.as_deref(), Some("legacy"));

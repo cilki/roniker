@@ -1,7 +1,7 @@
 use super::type_utils::{
     ARRAY_WRAPPERS, MAP_WRAPPERS, TRANSPARENT_WRAPPERS, closest_name, extract_inner_type,
     is_custom_type, is_identifier, is_wrapped_by, map_entry_types, missing_required_fields,
-    normalize_type, short_name, single_value_wrapped_type, tuple_element_types, wrapped_type,
+    normalize_type, single_value_wrapped_type, tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{
     FieldInfo, IntegerBounds, RustAnalyzer, StdShape, TypeInfo, TypeKind, integer_bounds,
@@ -1031,15 +1031,14 @@ fn validate_node_with_type_info<'a>(
                 return validate_positional_values(
                     node,
                     content,
-                    short_name(&type_info.name),
+                    type_info.written_name(),
                     false,
                     &fields,
                     type_info.has_default,
                     analyzer,
                 );
             }
-            if let Some(diagnostic) =
-                values_in_order_error(node, content, short_name(&type_info.name))
+            if let Some(diagnostic) = values_in_order_error(node, content, type_info.written_name())
             {
                 return vec![diagnostic];
             }
@@ -1103,7 +1102,7 @@ fn struct_spelling_error(
     content: &str,
     type_info: &TypeInfo,
 ) -> Option<Diagnostic> {
-    let name = short_name(&type_info.name);
+    let name = type_info.written_name();
     if type_info.unit {
         // `(1, 2)` carries data just as `Marker(1, 2)` does.
         if !matches!(node.kind(), "struct" | "tuple") {
@@ -1248,7 +1247,7 @@ fn value_kind_mismatch(
 ) -> Option<String> {
     use super::ts_utils;
 
-    let expected = short_name(&type_info.name);
+    let expected = type_info.written_name();
     let found = match node.kind() {
         // `Name(..)` or a bare `Name`. RON's unnamed struct syntax, `(..)`,
         // names nothing and leaves the type to be inferred, so it always fits.
@@ -1266,7 +1265,7 @@ fn value_kind_mismatch(
             // read as a type at all.
             if !is_primitive(name)
                 && name.starts_with(char::is_uppercase)
-                && analyzer.get_type_info(name).is_none()
+                && analyzer.get_written_type(name).is_none()
             {
                 return Some(format!("unknown type '{name}'"));
             }
@@ -4136,6 +4135,86 @@ mod tests {
                 .iter()
                 .any(|d| d.severity == Some(DiagnosticSeverity::ERROR)),
             "the bare name is valid and should raise nothing. Got: {diagnostics:?}"
+        );
+    }
+
+    /// A container `#[serde(rename)]` is the name `ron` checks a struct's
+    /// value against: `Win(..)` loads for a `Window` renamed `Win`, and
+    /// `Window(..)` is refused with "Expected struct `Win` but found
+    /// `Window`". Both used to be judged by the Rust name instead, the right
+    /// spelling reported as an unknown type and the wrong one passing — at
+    /// the root, in a field, in a `Vec` and behind `Some(..)` alike.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_container_rename_is_the_name_a_struct_is_written_by() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                #[serde(rename = "Cfg")]
+                pub struct Config {
+                    pub window: Window,
+                    #[serde(default)]
+                    pub list: Vec<Window>,
+                    #[serde(default)]
+                    pub opt: Option<Window>,
+                }
+
+                #[serde(rename = "Win")]
+                pub struct Window {
+                    pub w: u32,
+                }
+
+                #[serde(rename = "Mk")]
+                pub struct Marker;
+                "#,
+            )
+            .unwrap();
+        let root = analyzer
+            .get_type_info("crate::Config")
+            .expect("Config")
+            .clone();
+        let errors = |content: &str| {
+            validate_ron_with_analyzer(content, None, &root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+        };
+        let empty: Vec<String> = Vec::new();
+
+        assert_eq!(errors("Cfg(window: Win(w: 1))"), empty);
+        assert_eq!(
+            errors("Cfg(window: Win(w: 1), list: [Win(w: 2)], opt: Some(Win(w: 3)))"),
+            empty
+        );
+        assert_eq!(errors("(window: (w: 1))"), empty);
+        assert_eq!(
+            errors("Cfg(window: Window(w: 1))"),
+            ["Type mismatch: expected Win, got Window"]
+        );
+        assert_eq!(
+            errors("Cfg(window: Win(w: 1), list: [Window(w: 2)])"),
+            ["Type mismatch: expected Win, got Window"]
+        );
+        assert_eq!(
+            errors("Cfg(window: Win(w: 1), opt: Some(Window(w: 2)))"),
+            ["Type mismatch: expected Win, got Window"]
+        );
+        assert_eq!(
+            errors("Config(window: Win(w: 1))"),
+            ["Type mismatch: expected Cfg, got Config"]
+        );
+        // Another struct's serde name is a type the workspace defines.
+        assert_eq!(
+            errors("Cfg(window: Mk)"),
+            ["Type mismatch: expected Win, got Mk"]
+        );
+        // And a bare name is checked against the serde name too.
+        assert_eq!(
+            errors("Cfg(window: Win)"),
+            ["Struct 'Win' must be written with parentheses: Win(...)"]
         );
     }
 

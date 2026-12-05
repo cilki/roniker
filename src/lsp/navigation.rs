@@ -1,7 +1,7 @@
 //! Navigation through nested RON type contexts.
 use super::tree_sitter_parser::TypeContext;
 use super::type_utils::{
-    ARRAY_WRAPPERS, map_entry_types, normalize_type, short_name, single_value_wrapped_type,
+    ARRAY_WRAPPERS, map_entry_types, normalize_type, single_value_wrapped_type,
     tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
@@ -139,7 +139,7 @@ fn step_by_type_name<'a>(
         }
     };
     declared
-        .or_else(|| analyzer.get_type_info(name))
+        .or_else(|| analyzer.get_written_type(name))
         .or_else(|| written_for(analyzer, info.all_fields(), name))
         // Last, since nothing the workspace defines may be shadowed by it.
         .or_else(|| std_record_type(name))
@@ -156,9 +156,7 @@ fn written_for<'a, 'f>(
     fields
         .into_iter()
         .filter_map(|field| field_value_type(analyzer, field))
-        .find(|declared| {
-            declared.find_variant(name).is_some() || short_name(&declared.name) == name
-        })
+        .find(|declared| declared.find_variant(name).is_some() || declared.written_name() == name)
 }
 
 /// The type a struct value written for `field` belongs to, through whatever

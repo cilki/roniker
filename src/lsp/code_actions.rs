@@ -596,7 +596,7 @@ fn generate_explicit_type_actions(
 
     let mut actions = Vec::new();
     if ts_utils::struct_name(&main_value, content).is_none() {
-        let type_name = super::type_utils::short_name(&type_info.name);
+        let type_name = type_info.written_name();
         actions.push(insert_type_name_action(
             url,
             format!("Make struct name explicit: {type_name}"),
@@ -616,7 +616,7 @@ fn generate_explicit_type_actions(
             && value_node.kind() == "struct"
             && ts_utils::struct_name(&value_node, content).is_none()
         {
-            let type_name = written_type_name(&field.type_name);
+            let type_name = written_type_name(&field.type_name, analyzer);
             actions.push(insert_type_name_action(
                 url,
                 format!("Make field type explicit: {} {type_name}", field.name),
@@ -633,8 +633,10 @@ fn generate_explicit_type_actions(
 /// The name a RON document spells a struct value of `type_name` by: the last
 /// path segment of the type the field holds once the `Option` and the smart
 /// pointers RON writes straight through are peeled off, without its generic
-/// arguments. `Option<crate::models::Author>` is written `Author(..)`.
-fn written_type_name(type_name: &str) -> String {
+/// arguments. `Option<crate::models::Author>` is written `Author(..)`, unless
+/// `Author` carries a container `#[serde(rename)]`, whose name it is written
+/// by instead.
+fn written_type_name(type_name: &str, analyzer: &RustAnalyzer) -> String {
     use super::type_utils::{normalize_type, short_name, single_value_wrapped_type};
 
     let mut clean = normalize_type(type_name).into_owned();
@@ -642,7 +644,10 @@ fn written_type_name(type_name: &str) -> String {
         clean = normalize_type(inner).into_owned();
     }
     let head = clean.split('<').next().unwrap_or(&clean);
-    short_name(head).to_string()
+    match analyzer.get_type_info(head) {
+        Some(info) => info.written_name().to_string(),
+        None => short_name(head).to_string(),
+    }
 }
 
 /// A refactor inserting `type_name` in front of the unnamed struct `value`.
@@ -969,11 +974,15 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
             }
         }
         // A unit struct is written as its bare name: `ron` refuses `Marker()`.
-        TypeKind::Struct(_) if info.unit => short,
-        TypeKind::Struct(fields) => match positional_elements(fields, analyzer, depth) {
-            Some(elements) => format!("{short}({elements})"),
-            None => opaque(),
-        },
+        // A struct is named the way serde names it, container rename included.
+        TypeKind::Struct(_) if info.unit => info.written_name().to_string(),
+        TypeKind::Struct(fields) => {
+            let name = info.written_name();
+            match positional_elements(fields, analyzer, depth) {
+                Some(elements) => format!("{name}({elements})"),
+                None => format!("{name}()"),
+            }
+        }
     }
 }
 
@@ -1433,6 +1442,74 @@ mod tests {
         assert_eq!(generate_default_value("Marker", &analyzer), "Marker");
         assert_eq!(generate_default_value("Option<Marker>", &analyzer), "None");
         assert_eq!(generate_default_value("Braced", &analyzer), "Braced()");
+    }
+
+    /// A struct with a container `#[serde(rename)]` is written under that
+    /// name, and `ron` refuses its Rust name: the quick-fixes used to insert
+    /// `Window()` and turn a correct `window: (..)` into `window: Window(..)`
+    /// for a `Window` renamed `Win`.
+    #[test]
+    fn test_actions_write_a_renamed_struct_by_its_serde_name() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "crate::config::Window".to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "w".to_string(),
+                type_name: "u32".to_string(),
+                ..Default::default()
+            }]),
+            rename: Some("Win".to_string()),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::config::Pair".to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "0".to_string(),
+                type_name: "u8".to_string(),
+                ..Default::default()
+            }]),
+            rename: Some("P".to_string()),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::config::Marker".to_string(),
+            kind: TypeKind::Struct(Vec::new()),
+            unit: true,
+            rename: Some("Mk".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(generate_default_value("Window", &analyzer), "Win()");
+        assert_eq!(generate_default_value("Box<Window>", &analyzer), "Win()");
+        assert_eq!(generate_default_value("Pair", &analyzer), "P(0)");
+        assert_eq!(generate_default_value("Marker", &analyzer), "Mk");
+
+        let root = TypeInfo {
+            name: "crate::config::Config".to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "window".to_string(),
+                type_name: "Option<Window>".to_string(),
+                ..Default::default()
+            }]),
+            rename: Some("Cfg".to_string()),
+            ..Default::default()
+        };
+        let content = "(window: (w: 1))";
+        let url = "file:///test.ron".parse::<Uri>().unwrap();
+        let titles: Vec<String> =
+            generate_explicit_type_actions(&parse(content), content, &root, &url, &analyzer)
+                .into_iter()
+                .filter_map(|action| match action {
+                    CodeActionOrCommand::CodeAction(action) => Some(action.title),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(
+            titles,
+            [
+                "Make struct name explicit: Cfg",
+                "Make field type explicit: window Win"
+            ]
+        );
     }
 
     /// The one "make ... explicit" action, among those offered for `content`

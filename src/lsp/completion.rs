@@ -1068,6 +1068,9 @@ fn create_type_completion(type_info: &TypeInfo) -> CompletionItem {
 
     match &type_info.kind {
         TypeKind::Struct(fields) => {
+            // Written, and so offered, under its serde name: a struct renamed
+            // `Win` is `Win(..)`, and `ron` refuses `Window(..)`.
+            let type_name = type_info.written_name();
             let fields: Vec<_> = fields.iter().filter(|f| !f.skip).collect();
 
             let snippet = if type_info.unit {
@@ -2357,6 +2360,26 @@ mod tests {
         };
         assert_eq!(snippet(true), "Marker");
         assert_eq!(snippet(false), "Marker()");
+    }
+
+    /// A struct with a container `#[serde(rename)]` is offered, and inserted,
+    /// under that name: `ron` refuses the `Window(..)` that used to be
+    /// inserted for a `Window` renamed `Win`.
+    #[test]
+    fn test_renamed_struct_completed_under_its_serde_name() {
+        let item = create_type_completion(&TypeInfo {
+            name: "crate::Window".to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "w".to_string(),
+                type_name: "u32".to_string(),
+                ..Default::default()
+            }]),
+            rename: Some("Win".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(item.label, "Win");
+        assert_eq!(item.insert_text.as_deref(), Some("Win(\n    w: ${1},\n)"));
+        assert_eq!(item.detail.as_deref(), Some("struct crate::Window"));
     }
 
     /// The "already written" filter has to be read off the same value the

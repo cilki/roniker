@@ -670,9 +670,25 @@ pub struct TypeInfo {
     /// `Name`. Both have no fields to tell them apart by, so this does.
     #[serde(default)]
     pub unit: bool,
+    /// `#[serde(rename = "...")]` on the container. For a struct this is the
+    /// name `ron` expects in front of its parentheses — `Win(..)` for a
+    /// `Window` renamed `Win`, which refuses `Window(..)` — see
+    /// [`Self::written_name`]. An enum's own name is never written, so on one
+    /// it changes nothing.
+    #[serde(default)]
+    pub rename: Option<String>,
 }
 
 impl TypeInfo {
+    /// The name a document writes in front of a value of this struct: its
+    /// container `rename` if it has one, otherwise the last segment of its
+    /// path (`crate::config::Server` is written `Server(..)`).
+    pub fn written_name(&self) -> &str {
+        self.rename
+            .as_deref()
+            .unwrap_or_else(|| self.name.rsplit("::").next().unwrap_or(&self.name))
+    }
+
     pub fn fields(&self) -> Option<&Vec<FieldInfo>> {
         match &self.kind {
             TypeKind::Struct(fields) => Some(fields),
@@ -985,6 +1001,23 @@ impl RustAnalyzer {
             .get(resolved_type)
             .or_else(|| tails.get(lookup))
             .and_then(|key| self.type_cache.get(key))
+    }
+
+    /// The struct a document means by the name it writes in front of a value,
+    /// `name` in `name(..)`: one whose container `#[serde(rename)]` is `name`,
+    /// failing that whatever [`Self::get_type_info`] finds under it.
+    ///
+    /// That is the lookup for a name read *from the document*. A renamed
+    /// struct is written under its serde name, which no path the build script
+    /// registered ends with, so the `In(..)` written for a `struct Inner`
+    /// renamed `In` would otherwise resolve to nothing.
+    pub fn get_written_type(&self, name: &str) -> Option<&TypeInfo> {
+        self.type_cache
+            .values()
+            .filter(|info| info.rename.as_deref() == Some(name))
+            // Two structs renamed alike are ambiguous; pick one deterministically.
+            .min_by(|a, b| a.name.cmp(&b.name))
+            .or_else(|| self.get_type_info(name))
     }
 
     /// Get all types registered with the analyzer
