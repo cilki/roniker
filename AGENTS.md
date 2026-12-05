@@ -393,6 +393,12 @@ the application will deserialize:
   wherever the function reads another shape: *Add N required fields* fills that
   `Duration` in as `(secs: 0, nanos: 0)`. The two attributes are read on fields
   only, not on an enum variant.
+- serde_with's `#[serde_as(as = "...")]` and `#[serde_as(deserialize_as =
+  "...")]` are read as the `with` they expand to, so a
+  `#[serde_as(as = "DisplayFromStr")] port: u16` written `port: "8080"` is
+  not reported. Like the `#[serde_as]` macro, an `Option<T>` field read
+  `as = "Option<...>"` is given a default and may be left out, unless the
+  attribute also says `no_default`.
 
 Names containing a hyphen are **not** supported: that means
 `rename_all = "kebab-case"`, `rename_all = "SCREAMING-KEBAB-CASE"`, and any

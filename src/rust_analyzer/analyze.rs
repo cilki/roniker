@@ -339,7 +339,8 @@ fn extract_fields(fields: &Fields, scope: Scope<'_>) -> Vec<FieldInfo> {
         .iter()
         .enumerate()
         .map(|(index, field)| {
-            let serde_attrs = serde_attributes::extract_serde_attributes(&field.attrs);
+            let mut serde_attrs = serde_attributes::extract_serde_attributes(&field.attrs);
+            serde_attributes::extract_serde_as(&field.attrs, &field.ty, &mut serde_attrs);
             let (name, line, column) = match &field.ident {
                 Some(ident) => {
                     let start = ident.span().start();
@@ -441,8 +442,9 @@ fn normalize_type_tokens(s: &str) -> String {
 /// Serde attributes that are understood, and those that are not.
 ///
 /// `extract_serde_attributes` reads `default`, `rename`, `alias`, `rename_all`,
-/// `skip`/`skip_deserializing`, `flatten` and `with`/`deserialize_with`. Every
-/// other serde attribute is
+/// `skip`/`skip_deserializing`, `flatten` and `with`/`deserialize_with`, and
+/// `extract_serde_as` reads serde_with's `serde_as(as = ...)`, which comes to
+/// the same as a `with`. Every other serde attribute is
 /// silently ignored, which is harmless for the ones that only affect
 /// serialization but not for these four, each of which changes the names or the
 /// shape a config file must use:
@@ -523,6 +525,88 @@ mod serde_attributes {
         }
 
         out
+    }
+
+    /// What a serde_with `#[serde_as(as = "...")]` or
+    /// `#[serde_as(deserialize_as = "...")]` on a field of type `ty` does to
+    /// it. The `#[serde_as]` container macro rewrites each into a
+    /// `#[serde(with = ...)]` / `#[serde(deserialize_with = ...)]` before serde
+    /// sees the field, so the field is read by a function of its own exactly
+    /// as with those: `#[serde_as(as = "DisplayFromStr")] port: u16` is written
+    /// `port: "8080"`.
+    ///
+    /// The macro also adds `#[serde(default)]` when the field and the `as` type
+    /// are both an `Option`, unless the attribute says `no_default` — so an
+    /// `Option<u8>` read `as = "Option<DisplayFromStr>"` may be left out of the
+    /// document, where one read through a plain `with` may not.
+    ///
+    /// `as` is a keyword, which `parse_nested_meta` refuses as a path, so the
+    /// list is read as `name [= literal]` pairs of its own.
+    pub fn extract_serde_as(attrs: &[Attribute], ty: &syn::Type, out: &mut SerdeAttributes) {
+        use syn::ext::IdentExt;
+        use syn::parse::Parser;
+
+        fn entry(input: syn::parse::ParseStream) -> syn::Result<(syn::Ident, Option<syn::Lit>)> {
+            let name = syn::Ident::parse_any(input)?;
+            let value = match input.peek(Token![=]) {
+                true => {
+                    input.parse::<Token![=]>()?;
+                    Some(input.parse()?)
+                }
+                false => None,
+            };
+            Ok((name, value))
+        }
+        let entries = |input: syn::parse::ParseStream| {
+            syn::punctuated::Punctuated::<_, Token![,]>::parse_terminated_with(input, entry)
+        };
+
+        for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde_as")) {
+            let Ok(list) = attr.meta.require_list() else {
+                continue;
+            };
+            let Ok(entries) = entries.parse2(list.tokens.clone()) else {
+                continue;
+            };
+
+            let mut read_as = None;
+            let mut no_default = false;
+            for (name, value) in entries {
+                if name == "as" || name == "deserialize_as" {
+                    if let Some(syn::Lit::Str(lit)) = value {
+                        read_as = Some(lit.parse::<syn::Type>().ok());
+                    }
+                } else if name == "no_default" {
+                    no_default = true;
+                }
+            }
+
+            let Some(as_type) = read_as else {
+                continue;
+            };
+            out.deserialize_with = true;
+            if !no_default && is_std_option(ty) && as_type.as_ref().is_some_and(is_std_option) {
+                out.has_default = true;
+            }
+        }
+    }
+
+    /// Whether `ty` names `std::option::Option`, by the spellings serde_with
+    /// itself recognizes when deciding to add a default: `Option`, and
+    /// `std::option::Option` or `core::option::Option` with or without a
+    /// leading `::`.
+    fn is_std_option(ty: &syn::Type) -> bool {
+        let syn::Type::Path(syn::TypePath { qself: None, path }) = ty else {
+            return false;
+        };
+        let names: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        match names.as_slice() {
+            [option] => path.leading_colon.is_none() && option == "Option",
+            [krate, module, option] => {
+                (krate == "std" || krate == "core") && module == "option" && option == "Option"
+            }
+            _ => false,
+        }
     }
 
     /// The name a `rename`/`rename_all` attribute gives for deserializing:
@@ -1473,6 +1557,67 @@ mod tests {
         let level = level.find_field("level").unwrap();
         assert_eq!(level.rename.as_deref(), Some("lvl"));
         assert!(level.has_default);
+    }
+
+    /// serde_with's `#[serde_as(as = "...")]` and `deserialize_as` are a
+    /// `with` by another name: the `#[serde_as]` macro rewrites them into one.
+    /// It also gives an `Option` field read as an `Option` a default unless
+    /// told `no_default`, which a plain `with` never gets.
+    #[test]
+    fn test_extract_serde_as() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                #[serde_with::serde_as]
+                #[derive(serde::Deserialize)]
+                pub struct Config {
+                    #[serde_as(as = "DisplayFromStr")]
+                    pub port: u16,
+                    #[serde(rename = "secs")]
+                    #[serde_as(deserialize_as = "DurationSeconds<u64>")]
+                    pub timeout: Duration,
+                    #[serde_as(as = "Option<DisplayFromStr>")]
+                    pub retries: Option<u8>,
+                    #[serde_as(as = "std::option::Option<DisplayFromStr>", no_default)]
+                    pub strict: Option<u8>,
+                    #[serde_as(as = "DisplayFromStr")]
+                    pub whole: Option<u8>,
+                    #[serde_as(serialize_as = "DisplayFromStr")]
+                    pub mask: u32,
+                }
+
+                #[serde_with::serde_as]
+                #[derive(serde::Deserialize)]
+                pub enum Retry {
+                    Every(#[serde_as(as = "DurationSeconds")] Duration, u8),
+                }
+                "#,
+            )
+            .unwrap();
+
+        let config = analyzer.get_type_info("crate::Config").unwrap();
+        let field = |name: &str| config.find_field(name).unwrap();
+        assert!(field("port").deserialize_with);
+        assert!(!field("port").is_optional());
+        assert!(field("timeout").deserialize_with);
+        assert_eq!(field("timeout").rename.as_deref(), Some("secs"));
+        assert!(field("retries").deserialize_with);
+        assert!(field("retries").is_optional());
+        assert!(field("strict").deserialize_with);
+        assert!(!field("strict").is_optional());
+        // An `Option` read as something else gets no default from the macro.
+        assert!(field("whole").deserialize_with);
+        assert!(!field("whole").is_optional());
+        assert!(!field("mask").deserialize_with);
+
+        let retry = analyzer.get_type_info("crate::Retry").unwrap();
+        let TypeKind::Enum(variants) = &retry.kind else {
+            panic!("Retry is an enum");
+        };
+        assert!(variants[0].fields[0].deserialize_with);
+        assert!(!variants[0].fields[1].deserialize_with);
     }
 
     #[test]
