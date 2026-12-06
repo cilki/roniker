@@ -1003,10 +1003,32 @@ fn positional_completions(
     )
 }
 
+/// A snippet of a value named `name` whose (non-empty) `fields` are given as
+/// `(serialized_name, field)` pairs, with a tab stop for each field's value.
+///
+/// Positional fields — a tuple or newtype struct's, a tuple variant's — are
+/// written as their values in order, `Point(${1}, ${2})`: their names are their
+/// indices, and `Point(0: 1, 1: 2)` isn't RON. Named fields are laid out one
+/// per line, `name: ${1},`.
+fn parenthesized_snippet<N: AsRef<str>>(name: &str, fields: &[(N, &FieldInfo)]) -> String {
+    if fields.iter().all(|(_, f)| f.is_positional()) {
+        let stops: Vec<String> = (1..=fields.len()).map(|i| format!("${{{i}}}")).collect();
+        format!("{}({})", name, stops.join(", "))
+    } else {
+        let field_snippets: Vec<String> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, (field_name, _))| format!("    {}: ${{{}}}", field_name.as_ref(), i + 1))
+            .collect();
+        format!("{}(\n{},\n)", name, field_snippets.join(",\n"))
+    }
+}
+
 /// Completion items offering an enum's variants, serialized (honoring
 /// rename/rename_all), both where a variant is being named and as a field's
-/// value. A variant that carries data is inserted as a snippet with the caret in
-/// its parens.
+/// value. A variant that carries data is inserted the way a struct of the same
+/// shape is: a tab stop per position of a tuple variant, and every field of a
+/// struct variant laid out.
 fn variant_completions(type_info: &TypeInfo, variants: &[EnumVariant]) -> Vec<CompletionItem> {
     let rename_all = type_info.rename_all.as_deref();
     variants
@@ -1017,10 +1039,18 @@ fn variant_completions(type_info: &TypeInfo, variants: &[EnumVariant]) -> Vec<Co
                 Some(docs) => format!("```rust\n{}\n```\n\n{}", name, docs),
                 None => format!("```rust\n{}\n```", name),
             };
+            let fields = variant.effective_fields();
+            let fields: Vec<_> = fields.iter().map(|(n, f)| (n, f)).collect();
             let (insert_text, insert_text_format) = if variant.fields.is_empty() {
                 (name.to_string(), None)
-            } else {
+            } else if fields.is_empty() {
+                // Every field is skipped: leave the caret in the parentheses.
                 (format!("{}($0)", name), Some(InsertTextFormat::SNIPPET))
+            } else {
+                (
+                    parenthesized_snippet(&name, &fields),
+                    Some(InsertTextFormat::SNIPPET),
+                )
             };
 
             CompletionItem {
@@ -1079,21 +1109,14 @@ fn create_type_completion(type_info: &TypeInfo) -> CompletionItem {
                 type_name.to_string()
             } else if fields.is_empty() {
                 format!("{}()", type_name)
-            } else if fields.iter().all(|f| f.is_positional()) {
-                // A tuple or newtype struct is written as its values in order,
-                // `Point(1, 2)`: its fields' names are their indices, and
-                // `Point(0: 1, 1: 2)` isn't RON.
-                let stops: Vec<String> = (1..=fields.len()).map(|i| format!("${{{i}}}")).collect();
-                format!("{}({})", type_name, stops.join(", "))
             } else {
-                // One field per line, under the names serde reads.
+                // Under the names serde reads.
                 let rename_all = type_info.rename_all.as_deref();
-                let field_snippets: Vec<String> = fields
+                let fields: Vec<_> = fields
                     .iter()
-                    .enumerate()
-                    .map(|(i, f)| format!("    {}: ${{{}}}", f.serialized_name(rename_all), i + 1))
+                    .map(|f| (f.serialized_name(rename_all), *f))
                     .collect();
-                format!("{}(\n{},\n)", type_name, field_snippets.join(",\n"))
+                parenthesized_snippet(type_name, &fields)
             };
 
             CompletionItem {
@@ -1570,15 +1593,67 @@ mod tests {
         assert!(variant_labels.contains(&"UnitVariant".to_string()));
         assert!(variant_labels.contains(&"TupleVariant".to_string()));
 
-        // A variant carrying data opens its parens with the caret inside, which
-        // only works when the client is told the `$0` is a tab stop.
+        // A variant carrying data opens its parens with a tab stop inside, which
+        // only works when the client is told the `${1}` is a tab stop.
         let item = |label: &str| completions.iter().find(|c| c.label == label).unwrap();
         let tuple = item("TupleVariant");
-        assert_eq!(tuple.insert_text.as_deref(), Some("TupleVariant($0)"));
+        assert_eq!(tuple.insert_text.as_deref(), Some("TupleVariant(${1})"));
         assert_eq!(tuple.insert_text_format, Some(InsertTextFormat::SNIPPET));
         let unit = item("UnitVariant");
         assert_eq!(unit.insert_text.as_deref(), Some("UnitVariant"));
         assert_eq!(unit.insert_text_format, None);
+    }
+
+    /// A variant carrying data is laid out the way a struct of the same shape
+    /// is: one tab stop per position of a tuple variant, and every field of a
+    /// struct variant under the name serde reads, skipped fields left out.
+    /// Both used to be offered as a bare `Pair($0)`, leaving the positions
+    /// and field names to be typed out by hand.
+    #[test]
+    fn test_data_variant_completion_lays_out_its_fields() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let type_info = TypeInfo {
+            name: "Backend".to_string(),
+            kind: TypeKind::Enum(vec![
+                EnumVariant {
+                    name: "Pair".to_string(),
+                    fields: vec![field("0", "u8"), field("1", "String")],
+                    ..Default::default()
+                },
+                EnumVariant {
+                    name: "Named".to_string(),
+                    fields: vec![
+                        field("host", "String"),
+                        FieldInfo {
+                            rename: Some("p".to_string()),
+                            ..field("port", "u16")
+                        },
+                        FieldInfo {
+                            skip: true,
+                            ..field("cache", "u8")
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let TypeKind::Enum(variants) = &type_info.kind else {
+            unreachable!()
+        };
+        let completions = variant_completions(&type_info, variants);
+        let insert = |label: &str| {
+            let item = completions.iter().find(|c| c.label == label).unwrap();
+            assert_eq!(item.insert_text_format, Some(InsertTextFormat::SNIPPET));
+            item.insert_text.clone().unwrap()
+        };
+
+        assert_eq!(insert("Pair"), "Pair(${1}, ${2})");
+        assert_eq!(insert("Named"), "Named(\n    host: ${1},\n    p: ${2},\n)");
     }
 
     #[test]
@@ -1843,7 +1918,7 @@ mod tests {
             completions("Option<Auth>"),
             vec![
                 pair("Some(anonymous)", "Some(anonymous)"),
-                pair("Some(token)", "Some(token($0))"),
+                pair("Some(token)", "Some(token(${1}))"),
                 pair("None", "None"),
             ]
         );

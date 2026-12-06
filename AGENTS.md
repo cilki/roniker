@@ -464,7 +464,10 @@ What gets offered depends on where in the value the cursor sits:
   for a tuple or a fixed-size array (see [Tuples and
   arrays](#tuples-and-arrays)), `{}` and `{...}` for a `HashMap` or
   `BTreeMap`, `Some(...)` and `None` for an `Option`, the variants of an enum,
-  and for a struct a snippet of the whole value with every field laid out. The
+  and for a struct a snippet of the whole value with every field laid out. A
+  variant that carries data is laid out the same way: a struct variant with
+  every field it takes, a tuple variant with one tab stop per position
+  (`Pair(${1}, ${2})`). The
   standard-library types of [Standard-library
   types](#standard-library-types) are offered the value `ron` reads them from,
   with the caret where the value goes: `""` for a `PathBuf`, `"0.0.0.0:0"` for
