@@ -603,7 +603,7 @@ mod serde_attributes {
     /// `std::option::Option` or `core::option::Option` with or without a
     /// leading `::`.
     fn is_std_option(ty: &syn::Type) -> bool {
-        let syn::Type::Path(syn::TypePath { qself: None, path }) = ty else {
+        let syn::Type::Path(syn::TypePath { qself: None, path, .. }) = ty else {
             return false;
         };
         let names: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
