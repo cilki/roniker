@@ -24,8 +24,9 @@ pub fn document_symbols(tree: &Tree, content: &str) -> Vec<DocumentSymbol> {
 }
 
 /// Symbols for a value node: named structs become container symbols,
-/// anonymous structs contribute their fields directly, arrays recurse, and each
-/// map entry becomes a symbol named by its key.
+/// anonymous structs contribute their fields directly, arrays and tuples
+/// recurse (an anonymous struct element outlined under its position, see
+/// [`element_symbols`]), and each map entry becomes a symbol named by its key.
 ///
 /// The values written in order inside a struct's parentheses — a tuple
 /// struct's or tuple variant's payload, `Remote(Backend(host: ..))` — are
@@ -67,9 +68,15 @@ fn value_symbols(node: &Node, content: &str, lines: &LineIndex) -> Vec<DocumentS
                 None => children,
             }
         }
-        "array" | "tuple" => ts_utils::named_children(node)
+        "array" => ts_utils::array_elements(node)
             .iter()
-            .flat_map(|child| value_symbols(child, content, lines))
+            .enumerate()
+            .flat_map(|(i, element)| element_symbols(element, &format!("[{i}]"), content, lines))
+            .collect(),
+        "tuple" => ts_utils::tuple_elements(node)
+            .iter()
+            .enumerate()
+            .flat_map(|(i, element)| element_symbols(element, &i.to_string(), content, lines))
             .collect(),
         "map" => ts_utils::children_by_kind(node, "map_entry")
             .iter()
@@ -77,6 +84,52 @@ fn value_symbols(node: &Node, content: &str, lines: &LineIndex) -> Vec<DocumentS
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Symbols for one element of an array or tuple, `label` being its position
+/// as Rust names it (`[1]` in an array, `1` in a tuple).
+///
+/// An unnamed struct written as an element would hoist its fields to the
+/// array's level like any other unnamed struct, so the elements of
+/// `servers: [(host: "a"), (host: "b")]` used to run together into one list of
+/// `host`, `host` with nothing telling where one element ends and the next
+/// begins. The same goes for an element that is itself a tuple, an array or a
+/// map holding symbols — `pairs: [("a", (x: 1)), ("b", (x: 2))]`. Such an
+/// element is outlined under its position instead. An element that names its
+/// struct already has a symbol of its own and is left as it is.
+fn element_symbols(
+    element: &Node,
+    label: &str,
+    content: &str,
+    lines: &LineIndex,
+) -> Vec<DocumentSymbol> {
+    let children = value_symbols(element, content, lines);
+
+    // `Some(..)` is seen through, so it is the struct it wraps that decides.
+    let mut value = *element;
+    while ts_utils::is_some_wrapper(&value, content) {
+        match ts_utils::struct_values(&value, content).first() {
+            Some(inner) => value = *inner,
+            None => break,
+        }
+    }
+    if ts_utils::struct_name(&value, content).is_some() || children.is_empty() {
+        return children;
+    }
+    let kind = match value.kind() {
+        "array" | "tuple" => SymbolKind::ARRAY,
+        _ => SymbolKind::OBJECT,
+    };
+
+    vec![symbol(
+        label.to_string(),
+        kind,
+        element,
+        element.child(0).as_ref().unwrap_or(element),
+        children,
+        content,
+        lines,
+    )]
 }
 
 /// Symbol for one `key: value` entry of a map, named by the key as written
@@ -268,6 +321,53 @@ mod tests {
             outline(&symbols),
             ["Config", "  db", "    Database", "      host", "  limit"]
         );
+    }
+
+    /// An unnamed struct in an array or tuple is outlined under its position,
+    /// so its fields don't run together with the next element's, and so is a
+    /// tuple or map element with symbols inside. A named struct keeps its own
+    /// symbol, and an element with nothing to outline contributes nothing.
+    #[test]
+    fn test_unnamed_elements_are_outlined_by_position() {
+        let content = "Config(\n    servers: [\n        (host: \"a\", port: 1),\n        // spare\n        Some((host: \"b\")),\n        Server(host: \"c\"),\n        (),\n    ],\n    corners: ((x: 0), Point(x: 1)),\n    grid: [1, 2],\n    pairs: [(\"a\", (x: 1)), (\"b\", 2), {\"k\": (x: 3)}],\n)";
+        let symbols = document_symbols(&parse(content), content);
+
+        assert_eq!(
+            outline(&symbols),
+            [
+                "Config",
+                "  servers",
+                "    [0]",
+                "      host",
+                "      port",
+                "    [1]",
+                "      host",
+                "    Server",
+                "      host",
+                "  corners",
+                "    0",
+                "      x",
+                "    Point",
+                "      x",
+                "  grid",
+                "  pairs",
+                "    [0]",
+                "      1",
+                "        x",
+                "    [2]",
+                "      \"k\"",
+                "        x",
+            ]
+        );
+
+        let servers = &symbols[0].children.as_ref().unwrap()[0];
+        let first = &servers.children.as_ref().unwrap()[0];
+        assert_eq!(first.kind, SymbolKind::OBJECT);
+        assert_eq!(first.range.start, Position::new(2, 8));
+        assert_eq!(first.range.end, Position::new(2, 28));
+
+        let pairs = &symbols[0].children.as_ref().unwrap()[3];
+        assert_eq!(pairs.children.as_ref().unwrap()[0].kind, SymbolKind::ARRAY);
     }
 
     /// Each entry of a map is outlined under its key, as written, with the

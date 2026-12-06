@@ -769,12 +769,6 @@ pub fn child_by_kind<'a>(node: &Node<'a>, kind: &str) -> Option<Node<'a>> {
         .find(|child| child.kind() == kind)
 }
 
-/// Get all named children of a node
-pub fn named_children<'a>(node: &Node<'a>) -> Vec<Node<'a>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor).collect()
-}
-
 /// Get the text of a node's leading `identifier` child, if the node has the
 /// expected kind. Both `struct` and `field` nodes store their name this way.
 fn leading_identifier<'a>(node: &Node, content: &'a str, expected_kind: &str) -> Option<&'a str> {
