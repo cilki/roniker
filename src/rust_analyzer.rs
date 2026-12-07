@@ -703,6 +703,13 @@ pub struct TypeInfo {
     /// keeps it from being reported as the wrong shape.
     #[serde(default)]
     pub not_externally_tagged: bool,
+    /// An enum carrying `#[serde(untagged)]`, which sets
+    /// [`Self::not_externally_tagged`] as well. Its value is a variant's
+    /// content alone — `8080`, `"http"`, `[1, 2]`, `{"a": 1}` — so no shape of
+    /// value is wrong for it as such, where a `tag`ged enum still needs the
+    /// struct or map that carries its tag.
+    #[serde(default)]
+    pub untagged: bool,
 }
 
 impl TypeInfo {

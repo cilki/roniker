@@ -162,13 +162,15 @@ Each error is tagged with a stable code so editors can filter them:
   array or a map where a struct or an enum belongs (`expected ServerConfig,
   got integer`, `expected ServerMode, got string`), whichever way the literal
   is spelled (`0x2A`, `r"raw"`) and whichever way the field's declaration
-  spells the type, a value in parentheses that names no variant where an enum
-  belongs — `()`, a tuple or an unnamed struct (`expected ServerMode, got
-  ()`), since `ron` reads an enum's variant name before anything else and a
-  struct is the only one of the two written `(..)` — except for an enum
-  carrying `#[serde(tag = "...")]` or `#[serde(untagged)]`, which isn't
-  written with its variant's name in front (see [Serde
-  attributes](#serde-attributes)) —, a unit variant written with parentheses (`storage: Memory()`,
+  spells the type — except a map for an enum carrying `#[serde(tag = "...")]`,
+  and anything at all for one carrying `#[serde(untagged)]` (see [Serde
+  attributes](#serde-attributes)) —, a value in parentheses that names no
+  variant where an enum belongs — `()`, a tuple or an unnamed struct
+  (`expected ServerMode, got ()`), since `ron` reads an enum's variant name
+  before anything else and a struct is the only one of the two written `(..)`
+  — except for an enum carrying `#[serde(tag = "...")]` or
+  `#[serde(untagged)]`, which isn't written with its variant's name in front
+  —, a unit variant written with parentheses (`storage: Memory()`,
   with or without data inside — `ron` reads a unit variant as its bare name
   and nothing else), or a variant that declares fields written as a bare
   name (`storage: S3` for an `S3(String)` variant, which `ron` refuses for
@@ -495,8 +497,8 @@ chopped at the hyphen — `unknown-field 'size'` plus
 The bullet list above is the whole of what the analyzer reads. Four serde
 attributes change the names or the shape a config file has to use, and none of
 them reach the LSP beyond the analyzer noting that an enum carries `tag` or
-`untagged`, so that a value in parentheses naming no variant isn't reported as
-the wrong shape — on three of them a file the application deserializes without
+`untagged`, so that a value that names no variant isn't reported as the wrong
+shape — on three of them a file the application deserializes without
 complaint is still reported as broken. Tracked in
 [#72](https://git.cilki.net/cilki/roniker/issues/72):
 
@@ -507,20 +509,23 @@ complaint is still reported as broken. Tracked in
   `missing-required-field`, and the "did you mean" suggests `max_retries` —
   the one spelling serde rejects.
 - `#[serde(untagged)]` enums are written as the variant's content alone, with no
-  variant name. The LSP still expects a variant name, so the `port: 8080` serde
-  wants gets `unknown-variant`, while the `port: Number(8080)` serde rejects
-  passes. A variant's content in parentheses — `()`, a tuple, an unnamed
-  struct — is not reported, and not checked either.
+  variant name. The LSP accepts a value that names no variant — `port: 8080`,
+  `port: "http"`, `[1, 2]`, `{"a": 1}`, `()`, a tuple, an unnamed struct —
+  without checking it against any variant's content, so `port: true` passes
+  too. A name is still read as a variant's, so the `port: Number(8080)` serde
+  rejects passes and a bare `port: http` gets `unknown-variant`.
 - `#[serde(transparent)]` structs are written as their single field's value. The
   LSP still expects a struct, so the `limit: 10` serde wants gets
   `type-mismatch`, while the `limit: (value: 10)` serde rejects passes.
 - `#[serde(tag = "...")]` and `#[serde(tag = "...", content = "...")]` enums
   carry their variant name as a map key rather than in front of the value, so
-  `tag = "kind"` makes `backend: (kind: "Postgres", host: "h")` the correct
-  spelling and `backend: Postgres(host: "h")` an error. Nothing is reported as
-  broken here, but completion offers the bare variant name serde rejects, and
-  the tagged map that serde accepts is not checked at all — neither its tag key
-  nor any extra key inside it.
+  `tag = "kind"` makes `backend: (kind: "Postgres", host: "h")` — or the map
+  `{"kind": "Postgres", "host": "h"}` — the correct spelling and
+  `backend: Postgres(host: "h")` an error. Nothing is reported as broken here, but
+  completion offers the bare variant name serde rejects, and the tagged struct
+  or map that serde accepts is not checked at all — neither its tag key nor any
+  extra key inside it. A literal or an array is still reported, as `ron`
+  refuses both.
 
 ### Completions
 

@@ -195,7 +195,9 @@ fn type_info(
         TypeKind::Struct(_) => serde_attrs.rename,
         TypeKind::Enum(_) => None,
     };
-    let not_externally_tagged = matches!(kind, TypeKind::Enum(_)) && serde_attrs.tagged;
+    let is_enum = matches!(kind, TypeKind::Enum(_));
+    let not_externally_tagged = is_enum && (serde_attrs.tagged || serde_attrs.untagged);
+    let untagged = is_enum && serde_attrs.untagged;
     TypeInfo {
         name: qualified_name(module_prefix, &ident.to_string()),
         kind,
@@ -221,6 +223,7 @@ fn type_info(
         unit: false,
         rename,
         not_externally_tagged,
+        untagged,
     }
 }
 
@@ -454,7 +457,8 @@ fn normalize_type_tokens(s: &str) -> String {
 /// `skip`/`skip_deserializing`, `flatten` and `with`/`deserialize_with`, and
 /// `extract_serde_as` reads serde_with's `serde_as(as = ...)`, which comes to
 /// the same as a `with`. `tag` and `untagged` are only noted, so that a value
-/// naming no variant isn't reported as the wrong shape. Every other serde attribute is
+/// naming no variant isn't reported as the wrong shape (for `untagged`, no
+/// value at all). Every other serde attribute is
 /// silently ignored, which is harmless for the ones that only affect
 /// serialization but not for these four, each of which changes the names or the
 /// shape a config file must use:
@@ -462,8 +466,9 @@ fn normalize_type_tokens(s: &str) -> String {
 /// - `rename_all_fields` - the fields of an enum's struct variants keep their
 ///   Rust names here, so a file spelling them the way serde requires is
 ///   reported as unknown/missing.
-/// - `untagged` - the value carries no variant name, but the enum check still
-///   demands one.
+/// - `untagged` - the value carries no variant name, and nothing checks what it
+///   carries instead, while a variant's name in front of it, which serde
+///   rejects, is still accepted.
 /// - `transparent` - the value is the single field's value, but the struct
 ///   check still demands a struct.
 /// - `tag`/`content` - the variant name travels as a map key, so the tagged map
@@ -484,8 +489,10 @@ mod serde_attributes {
         pub skip: bool,
         pub flatten: bool,
         pub deserialize_with: bool,
-        /// `tag = "..."` or `untagged`: an enum that is not externally tagged.
+        /// `tag = "..."`: an enum that is internally or adjacently tagged.
         pub tagged: bool,
+        /// `untagged`: an enum written as its variant's content alone.
+        pub untagged: bool,
     }
 
     /// Extract serde attributes from a field, variant, or container attribute list.
@@ -525,7 +532,7 @@ mod serde_attributes {
                     let _: LitStr = meta.value()?.parse()?;
                     out.tagged = true;
                 } else if meta.path.is_ident("untagged") {
-                    out.tagged = true;
+                    out.untagged = true;
                 } else if meta.input.peek(Token![=]) {
                     // Consume values of other attributes so parsing continues
                     let _: syn::Lit = meta.value()?.parse()?;

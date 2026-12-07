@@ -1260,6 +1260,12 @@ fn value_kind_mismatch(
 
     let expected = type_info.written_name();
     let is_enum = matches!(type_info.kind, TypeKind::Enum(_));
+    // An untagged enum is written as one of its variants' content alone, so a
+    // literal, an array or a map may be exactly what serde reads (`8080`,
+    // `"http"`, `[1, 2]`); which variant it fits is not modeled (see #72).
+    if is_enum && type_info.untagged {
+        return None;
+    }
     let found = match node.kind() {
         // An enum value is always written as the name of its variant, which
         // `ron` reads before anything else ("Expected identifier"): RON's
@@ -1305,6 +1311,9 @@ fn value_kind_mismatch(
             name
         }
         "array" => "array",
+        // An internally or adjacently tagged enum reads its tag from a map as
+        // readily as from an unnamed struct: `{"kind": "Memory"}`.
+        "map" if is_enum && type_info.not_externally_tagged => return None,
         "map" => "map",
         "integer" => "integer",
         "float" => "float",
@@ -6949,6 +6958,86 @@ mod tests {
         assert_eq!(
             errors(r#"Config(backend: (kind: "Memory"), adj: (t: Num, c: 5), any: (), plain: ())"#),
             vec!["Type mismatch: expected Plain, got ()".to_string()]
+        );
+    }
+
+    /// An untagged enum is written as a variant's content alone, so a literal,
+    /// an array or a map can be just what serde reads — `8080` for a
+    /// `Number(u16)`, `[1, 2]` for a `Pair(u32, u32)` — and a tagged one reads
+    /// its tag from a map as well as from an unnamed struct. Each was reported
+    /// as `expected .., got integer` (or array, or map) on a document the
+    /// application loads, wherever the enum sat: a field, a `Vec`'s element,
+    /// an `Option`.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_literal_or_map_for_an_untagged_enum_is_not_a_mismatch() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                pub struct Config {
+                    pub port: Port,
+                    pub ports: Vec<Port>,
+                    pub spare: Option<Port>,
+                    pub backend: Backend,
+                }
+
+                #[derive(Deserialize)]
+                #[serde(untagged)]
+                pub enum Port {
+                    Number(u16),
+                    Name(String),
+                    Pair(u32, u32),
+                    Named { a: u32 },
+                }
+
+                #[derive(Deserialize)]
+                #[serde(tag = "kind")]
+                pub enum Backend {
+                    Postgres { host: String },
+                    Memory,
+                }
+                "#,
+            )
+            .unwrap();
+        let root = analyzer.get_type_info("crate::Config").unwrap().clone();
+        let errors = |content: &str| -> Vec<String> {
+            validate_ron_with_analyzer(content, None, &root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect()
+        };
+
+        for (port, ports, spare, backend) in [
+            ("8080", r#"["http", 1]"#, "Some(1)", r#"{"kind": "Memory"}"#),
+            (
+                r#""http""#,
+                "[[1, 2]]",
+                r#"Some({"a": 1})"#,
+                r#"(kind: "Memory")"#,
+            ),
+            (
+                "[1, 2]",
+                r#"[{"a": 1}]"#,
+                "None",
+                r#"{"kind": "Postgres", "host": "h"}"#,
+            ),
+        ] {
+            let content =
+                format!("Config(port: {port}, ports: {ports}, spare: {spare}, backend: {backend})");
+            assert_eq!(errors(&content), Vec::<String>::new(), "for {content}");
+        }
+
+        // A tagged enum still needs the struct or map that carries its tag.
+        assert_eq!(
+            errors(r#"Config(port: 1, ports: [], spare: None, backend: "Memory")"#),
+            vec!["Type mismatch: expected Backend, got string".to_string()]
+        );
+        assert_eq!(
+            errors(r#"Config(port: 1, ports: [], spare: None, backend: [1])"#),
+            vec!["Type mismatch: expected Backend, got array".to_string()]
         );
     }
 
