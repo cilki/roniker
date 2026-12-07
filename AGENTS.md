@@ -322,15 +322,15 @@ the document enables `unwrap_newtypes`.
 The server never decrypts and holds no identity, so it checks only what age's
 reader checks before it needs a key:
 
-- A string that opens with `-----BEGIN AGE ENCRYPTED FILE-----` is held to the
-  armor's framing: the `-----END AGE ENCRYPTED FILE-----` line, standard padded
-  base64 in between, every line but the last exactly 64 characters, and a
-  payload that opens with age's version line. Whitespace around a line is
-  not counted, since `Secret` strips it before decrypting, so an armor
-  indented to line up with the document is accepted. Anything off is a
-  `type-mismatch` (`invalid Secret<String>: line 3 of the ciphertext is not 64
-  characters long`). A well-framed ciphertext that no identity at hand
-  decrypts is not something the server can tell.
+- A string that opens with `-----BEGIN AGE ENCRYPTED FILE-----` is read by
+  age's own reader, as far as it goes without a key: the armor to its
+  `-----END AGE ENCRYPTED FILE-----` line, and the age header inside it.
+  Whitespace around a line is not counted, since `Secret` strips it before
+  decrypting, so an armor indented to line up with the document is accepted.
+  Whatever age refuses is a `type-mismatch` carrying age's own reason, the
+  one the application fails with (`invalid Secret<String>: invalid armor
+  (short line in middle of encoding)`). A well-formed ciphertext that no
+  identity at hand decrypts is not something the server can tell.
 - Any other string, and a number, `bool` or `char` (`port: 8080` for a
   `Secret<u16>`), is the plaintext the user typed, which the application
   refuses. It gets a `plaintext-secret` *warning* on the value, since this is

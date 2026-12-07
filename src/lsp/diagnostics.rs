@@ -1683,65 +1683,28 @@ fn validate_secret(node: &tree_sitter::Node, content: &str, clean: &str) -> Vec<
 
 /// The first line of an armored age file.
 const AGE_ARMOR_BEGIN: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
-/// The last line of an armored age file.
-const AGE_ARMOR_END: &str = "-----END AGE ENCRYPTED FILE-----";
 
-/// What is wrong with `armored`, a string that opens with
-/// [`AGE_ARMOR_BEGIN`], as an armored age file, or `None` when nothing is.
+/// What age's own reader refuses `armored` for before it needs a key, or
+/// `None` when it reads it: the armor, read to the end, and the header it
+/// holds. A ciphertext that passes can still be one no identity at hand
+/// decrypts, which the server, holding no identity, can't tell.
 ///
-/// This is the framing age's reader holds a file to before it gets to any
-/// key: the begin and end lines, standard base64 in between wrapped at 64
-/// columns, and a payload that opens with the age header's version line. A
-/// ciphertext that passes can still be one no identity at hand decrypts,
-/// which the server, holding no identity, can't tell.
+/// The armor is unindented first, the way `Secret` does before decrypting.
 fn age_armor_error(armored: &str) -> Option<String> {
-    const COLUMNS: usize = 64;
-    // `age-encryption.org/v1`, the first line of every age header, in base64.
-    // 21 bytes, so exactly 28 characters with no padding of their own.
-    const VERSION_LINE: &str = "YWdlLWVuY3J5cHRpb24ub3JnL3Yx";
+    use std::io::Read;
 
-    // Whitespace around a line is not part of the armor, and `Secret` strips
-    // it before handing the armor to age, so a ciphertext indented to line up
-    // with the document is held to the same framing as one that isn't.
-    let lines: Vec<&str> = armored.trim().lines().map(str::trim).collect();
-    if lines.last() != Some(&AGE_ARMOR_END) || lines.len() < 2 {
-        return Some(format!("the ciphertext doesn't end with {AGE_ARMOR_END}"));
-    }
-    let body = &lines[1..lines.len() - 1];
-    let Some((last, full)) = body.split_last() else {
-        return Some("the ciphertext is empty".to_string());
+    let armored = crate::secret::unindent(armored);
+    let mut reader = age::armor::ArmoredReader::new(armored.as_bytes());
+    let mut payload = Vec::new();
+    let error = match reader.read_to_end(&mut payload) {
+        Err(e) => e.to_string(),
+        Ok(_) => match age::Decryptor::new_buffered(&payload[..]) {
+            Err(e) => e.to_string(),
+            Ok(_) => return None,
+        },
     };
-    for (index, line) in body.iter().enumerate() {
-        let is_base64 = line
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
-        if !is_base64 || line.is_empty() {
-            return Some(format!(
-                "line {} of the ciphertext is not base64",
-                index + 2
-            ));
-        }
-    }
-    if let Some(index) = full.iter().position(|line| line.len() != COLUMNS) {
-        return Some(format!(
-            "line {} of the ciphertext is not {COLUMNS} characters long",
-            index + 2
-        ));
-    }
-    if last.len() > COLUMNS {
-        return Some(format!(
-            "line {} of the ciphertext is longer than {COLUMNS} characters",
-            body.len() + 1
-        ));
-    }
-    let joined = body.concat();
-    if joined.trim_end_matches('=').contains('=') || joined.len() % 4 != 0 {
-        return Some("the ciphertext's base64 is malformed".to_string());
-    }
-    if !joined.starts_with(VERSION_LINE) {
-        return Some("the ciphertext is not an age file".to_string());
-    }
-    None
+    // age appends advice on a line of its own to some of its errors.
+    Some(error.lines().next().unwrap_or_default().to_string())
 }
 
 /// Where to report a syntax error: the span RON failed in, translated into LSP
@@ -7418,7 +7381,6 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh
 
     /// `encrypt` is what the *Encrypt secret* action will write, so whatever
     /// it produces, post-quantum recipients included, must come back clean.
-    #[cfg(feature = "secrets")]
     #[test]
     fn test_secret_from_encrypt_is_accepted() {
         let identity = age::pq::Identity::generate();
@@ -7461,6 +7423,7 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh
     #[test]
     fn test_malformed_secret_is_a_type_mismatch() {
         let lines: Vec<&str> = AGE_FIXTURE.lines().collect();
+        let end = lines[lines.len() - 1];
         let without = |index: usize| {
             let mut lines = lines.clone();
             lines.remove(index);
@@ -7471,33 +7434,37 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh
             lines[index] = line;
             lines.join("\n")
         };
-        let not_age = format!(
-            "{}\n{}\n{}",
-            AGE_ARMOR_BEGIN, "aGVsbG8gd29ybGQ=", AGE_ARMOR_END
-        );
+        let mut stanza = lines[3].to_string();
+        stanza.replace_range(10..14, "AAAA");
         for (armored, expected) in [
-            (without(lines.len() - 1), "doesn't end with"),
-            (format!("{AGE_ARMOR_BEGIN}\n{AGE_ARMOR_END}"), "is empty"),
-            (
-                replaced(2, "not base64!"),
-                "line 3 of the ciphertext is not base64",
-            ),
-            (
-                replaced(2, &lines[2][..60]),
-                "line 3 of the ciphertext is not 64 characters long",
-            ),
-            (replaced(6, &lines[1..3].concat()), "longer than 64"),
+            (without(lines.len() - 1), "not wrapped at 64 characters"),
+            (format!("{AGE_ARMOR_BEGIN}\n{end}"), "Incomplete header"),
+            (replaced(2, "not base64!"), "invalid armor"),
+            (replaced(2, &lines[2][..60]), "short line in middle"),
+            (replaced(6, &lines[1..3].concat()), "not wrapped at 64"),
             (
                 replaced(6, "fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskP"),
-                "base64 is malformed",
+                "missing padding",
             ),
-            (not_age, "not an age file"),
+            (
+                format!("{AGE_ARMOR_BEGIN}\naGVsbG8gd29ybGQ=\n{end}"),
+                "Header is invalid",
+            ),
+            (format!("{AGE_FIXTURE}\nxyz"), "after end marker"),
+            // Framed well enough, but the header inside is not one age reads:
+            // a stanza corrupted, a line of it lost, or nothing past the
+            // version line; and base64 whose last symbol carries stray bits.
+            (replaced(3, &stanza), "Unknown age format"),
+            (without(4), "Unknown age format"),
+            (
+                format!("{AGE_ARMOR_BEGIN}\nYWdlLWVuY3J5cHRpb24ub3JnL3YxCg==\n{end}"),
+                "Incomplete header",
+            ),
+            (
+                replaced(6, "fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUysk=="),
+                "Invalid last symbol",
+            ),
         ] {
-            #[cfg(feature = "secrets")]
-            assert!(
-                age_reads(&armored).is_err(),
-                "age reads {armored:?}, which is reported as malformed"
-            );
             let found = secret_diagnostics("Secret<String>", &format!("Secret(r\"{armored}\")"));
             assert!(
                 matches!(
@@ -7506,32 +7473,11 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh
                         if code == codes::TYPE_MISMATCH
                             && message.contains("invalid Secret<String>")
                             && message.contains(expected)
+                            && !message.contains('\n')
                 ),
                 "{armored:?} should be a type-mismatch containing {expected:?}, got {found:?}"
             );
         }
-    }
-
-    /// Reads `armored` through age's own reader, to the end, without a key,
-    /// after stripping the whitespace around each line the way `Secret` does
-    /// before decrypting: the framing is all that can fail before an identity
-    /// is needed.
-    #[cfg(feature = "secrets")]
-    fn age_reads(armored: &str) -> std::io::Result<()> {
-        use std::io::Read;
-        let armored = crate::secret::unindent(armored);
-        let mut reader = age::armor::ArmoredReader::new(armored.as_bytes());
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes)?;
-        age::Decryptor::new_buffered(&bytes[..])
-            .map(|_| ())
-            .map_err(|e| std::io::Error::other(e.to_string()))
-    }
-
-    #[cfg(feature = "secrets")]
-    #[test]
-    fn test_age_reads_the_fixture() {
-        age_reads(AGE_FIXTURE).unwrap();
     }
 
     /// `Secret` strips the whitespace around each line of the armor before
@@ -7549,8 +7495,6 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh
             })
             .collect::<Vec<_>>()
             .join("\r\n");
-        #[cfg(feature = "secrets")]
-        age_reads(&indented).unwrap();
         let found = secret_diagnostics("Secret<String>", &format!("Secret(r\"{indented}\")"));
         assert!(found.is_empty(), "{indented:?} got {found:?}");
 
@@ -7561,7 +7505,7 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh
             matches!(
                 found.as_slice(),
                 [(_, DiagnosticSeverity::ERROR, message)]
-                    if message.contains("line 2 of the ciphertext is not 64 characters long")
+                    if message.contains("short line in middle of encoding")
             ),
             "{short:?} got {found:?}"
         );
