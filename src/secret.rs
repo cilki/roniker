@@ -166,14 +166,26 @@ impl Identities {
 
     fn from_reader(data: &[u8], filename: Option<String>) -> anyhow::Result<Self> {
         let name = || filename.clone().unwrap_or_else(|| "identity".to_string());
-        let is_ssh = data
+        let first_line = data
             .lines()
             .map_while(Result::ok)
-            .find(|line| !line.trim().is_empty())
-            .is_some_and(|line| line.trim_start().starts_with("-----BEGIN"));
+            .find(|line| !line.trim().is_empty());
+        let first_line = first_line.as_deref().map(str::trim).unwrap_or_default();
 
-        let identities: Vec<BoxedIdentity> = if is_ssh {
-            match age::ssh::Identity::from_buffer(data, filename.clone())? {
+        // What `age -p -a` makes of an identity file, which the age CLI asks
+        // the passphrase for. There is no one to ask here, and read as the SSH
+        // key its armor looks like, it would only be "invalid".
+        if first_line == "-----BEGIN AGE ENCRYPTED FILE-----" {
+            anyhow::bail!(
+                "{} is a passphrase-protected age identity file, which can't be used to decrypt secrets: decrypt it with `age -d` first",
+                name()
+            );
+        }
+
+        let identities: Vec<BoxedIdentity> = if first_line.starts_with("-----BEGIN") {
+            match age::ssh::Identity::from_buffer(data, filename.clone())
+                .map_err(|e| anyhow::anyhow!("{}: {e}", name()))?
+            {
                 age::ssh::Identity::Unencrypted(key) => {
                     vec![Box::new(age::ssh::Identity::Unencrypted(key))]
                 }
@@ -460,6 +472,46 @@ AAAEADBJvjZT8X6JRJI8xVq/1aU8nMVgOtVnmdwqWwrSlXG3sKLqeplhpW+uObz5dvMgjz
         let identities = Identities::parse(SSH_KEY).unwrap();
         let ciphertext = encrypt(b"hunter2", &[SSH_PUB]).unwrap();
         assert_eq!(identities.decrypt(&ciphertext).unwrap(), b"hunter2");
+    }
+
+    /// `age-keygen | age -p -a > key.age` is how age's own documentation keeps
+    /// an identity file at rest. It can't be used without its passphrase,
+    /// which nothing here can ask for, and it used to be read as an SSH key
+    /// for opening with `-----BEGIN` and reported as an "invalid SSH
+    /// identity", naming neither the file nor what is wrong with it.
+    #[test]
+    fn a_passphrase_protected_identity_file_is_named_as_such() {
+        let identity = age::pq::Identity::generate();
+        let mut armored = vec![];
+        let encryptor = age::Encryptor::with_user_passphrase("passphrase".into());
+        let mut writer = encryptor
+            .wrap_output(ArmoredWriter::wrap_output(&mut armored, Format::AsciiArmor).unwrap())
+            .unwrap();
+        writer
+            .write_all(identity.to_string().expose_secret().as_bytes())
+            .unwrap();
+        writer.finish().unwrap().finish().unwrap();
+
+        let path = std::env::temp_dir().join(format!("roniker-key-{}.age", std::process::id()));
+        std::fs::write(&path, &armored).unwrap();
+        let err = Identities::from_file(&path).err().unwrap().to_string();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            err,
+            format!(
+                "{} is a passphrase-protected age identity file, which can't be used to decrypt secrets: decrypt it with `age -d` first",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn an_ssh_key_that_does_not_parse_names_where_it_came_from() {
+        let err = Identities::parse("-----BEGIN OPENSSH PRIVATE KEY-----\nnot base64\n")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.starts_with("identity: "), "{err}");
     }
 
     #[test]
