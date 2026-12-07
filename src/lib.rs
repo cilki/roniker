@@ -6,7 +6,8 @@
 //! ## Features
 //!
 //! - `analyze` - Parse Rust source files to extract type definitions
-//! - `lsp` - Serve an LSP server with hover, completions, diagnostics, and more
+//! - `lsp` - Serve an LSP server with hover, completions, diagnostics, and more.
+//!   Enables `secrets`, which its *Encrypt secret* code action needs
 //! - `secrets` - Deserialize age-encrypted values with `Secret`
 //!
 //! ## Usage

@@ -76,6 +76,91 @@ pub fn generate_respell_actions(diagnostics: &[Diagnostic], url: &Uri) -> Vec<Co
         .collect()
 }
 
+/// *Encrypt secret* quick-fixes for the `plaintext-secret` warnings among
+/// `diagnostics`: each replaces the plaintext value with its armored age
+/// ciphertext, encrypted to `recipients`, as a raw string. A value written
+/// inside `Secret(..)` keeps the wrapper; only the value inside is replaced.
+///
+/// The plaintext is what the application parses into `T` with `FromStr`: a
+/// string's contents, a `char` on its own, and a number or `bool` as it reads
+/// (an integer in its decimal spelling, so a `0x1F` typed for a `Secret<u16>`
+/// still parses).
+///
+/// Nothing is offered without recipients, nor when they don't parse — the
+/// server has nowhere to report that but the action going missing.
+pub fn generate_encrypt_actions(
+    tree: &Tree,
+    content: &str,
+    diagnostics: &[Diagnostic],
+    url: &Uri,
+    recipients: &[String],
+) -> Vec<CodeActionOrCommand> {
+    use super::diagnostics::codes;
+    use super::ts_utils;
+
+    if recipients.is_empty() {
+        return Vec::new();
+    }
+    let recipients: Vec<&str> = recipients.iter().map(String::as_str).collect();
+
+    diagnostics
+        .iter()
+        .filter(|diag| {
+            matches!(&diag.code, Some(NumberOrString::String(c)) if c == codes::PLAINTEXT_SECRET)
+        })
+        .filter_map(|diag| {
+            let start = ts_utils::position_to_byte_offset(content, diag.range.start);
+            let innermost = ts_utils::node_at_position(tree, content, diag.range.start)?;
+            let value = ts_utils::ancestor_chain(tree, innermost)
+                .into_iter()
+                .rev()
+                .find(|node| {
+                    node.start_byte() == start
+                        && matches!(
+                            node.kind(),
+                            "string" | "char" | "integer" | "float" | "boolean"
+                        )
+                })?;
+            let text = ts_utils::node_text(&value, content)?;
+            let plaintext = match value.kind() {
+                "string" => ron::from_str::<String>(text).ok()?,
+                "char" => ron::from_str::<char>(text).ok()?.to_string(),
+                "integer" => ron::from_str::<i128>(text)
+                    .map(|n| n.to_string())
+                    .or_else(|_| ron::from_str::<u128>(text).map(|n| n.to_string()))
+                    .ok()?,
+                _ => text.to_string(),
+            };
+            let armor = crate::secret::encrypt(plaintext.as_bytes(), &recipients).ok()?;
+            let mut action = single_file_action(
+                url,
+                "Encrypt secret".to_string(),
+                CodeActionKind::QUICKFIX,
+                vec![TextEdit {
+                    range: Range::new(
+                        ts_utils::byte_offset_to_position(
+                            content,
+                            value.start_byte(),
+                            value.start_position().row,
+                        ),
+                        ts_utils::byte_offset_to_position(
+                            content,
+                            value.end_byte(),
+                            value.end_position().row,
+                        ),
+                    ),
+                    new_text: format!("r\"{}\"", armor.trim_end()),
+                }],
+                Some(vec![diag.clone()]),
+            );
+            if let CodeActionOrCommand::CodeAction(action) = &mut action {
+                action.is_preferred = Some(true);
+            }
+            Some(action)
+        })
+        .collect()
+}
+
 /// `name` the way RON writes it as a field or variant name: as it is when it is
 /// a plain identifier, and as a raw identifier (`r#max-retries`) otherwise —
 /// the only way RON can spell a serde name such as a kebab-case rename.
@@ -3155,5 +3240,150 @@ mod tests {
             "Cfg(\n    srv: (host: \"\"),\n)",
             "the field goes into the empty value's own parens"
         );
+    }
+
+    /// The *Encrypt secret* actions for every `plaintext-secret` warning in
+    /// `Cfg(n: <literal>)`, `n` declared as `type_name`, as the document each
+    /// one leaves.
+    fn encrypted(type_name: &str, literal: &str, recipients: &[String]) -> Vec<String> {
+        let content = format!("Cfg(n: {literal})");
+        let tree = parse(&content);
+        let type_info = TypeInfo {
+            name: "Cfg".to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "n".to_string(),
+                type_name: type_name.to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let diagnostics = super::super::diagnostics::validate_ron_with_analyzer(
+            &content,
+            Some(&tree),
+            &type_info,
+            &RustAnalyzer::new(),
+        );
+        let url = "file:///test.ron".parse::<Uri>().unwrap();
+        generate_encrypt_actions(&tree, &content, &diagnostics, &url, recipients)
+            .into_iter()
+            .map(|action| {
+                let CodeActionOrCommand::CodeAction(action) = action else {
+                    panic!("expected a code action");
+                };
+                assert_eq!(action.title, "Encrypt secret");
+                assert_eq!(action.is_preferred, Some(true));
+                let edits = &action.edit.unwrap().changes.unwrap()[&url];
+                apply(&content, edits)
+            })
+            .collect()
+    }
+
+    /// The plaintext is replaced with a ciphertext of what the application
+    /// parses into `T`, which the server then accepts and the application
+    /// decrypts back to the value typed, the wrapper kept as written.
+    #[test]
+    fn test_encrypt_secret_replaces_the_plaintext_with_its_ciphertext() {
+        use crate::secret::{Identities, Secret};
+        use age::secrecy::ExposeSecret;
+
+        let identity = age::pq::Identity::generate();
+        let recipients = vec![identity.to_public().to_string()];
+        let identities = Identities::parse(identity.to_string().expose_secret()).unwrap();
+
+        for (type_name, literal, plaintext, prefix) in [
+            (
+                "Secret<String>",
+                r#"Secret("hunter2")"#,
+                "hunter2",
+                "Cfg(n: Secret(r\"",
+            ),
+            ("Secret", r#""multi\nline""#, "multi\nline", "Cfg(n: r\""),
+            ("Secret<String>", r#"r"raw""#, "raw", "Cfg(n: r\""),
+            ("Secret<u16>", "0x1F", "31", "Cfg(n: r\""),
+            ("Secret<u16>", "Secret(8080)", "8080", "Cfg(n: Secret(r\""),
+            ("Secret<bool>", "true", "true", "Cfg(n: r\""),
+            ("Secret<char>", "'x'", "x", "Cfg(n: r\""),
+            (
+                "Option<Secret<String>>",
+                r#"Some("pw")"#,
+                "pw",
+                "Cfg(n: Some(r\"",
+            ),
+        ] {
+            let [document] = encrypted(type_name, literal, &recipients)
+                .try_into()
+                .unwrap_or_else(|v: Vec<_>| panic!("{literal}: expected one action, got {v:?}"));
+            assert!(document.starts_with(prefix), "{literal} became {document}");
+
+            let analyzer = RustAnalyzer::new();
+            let type_info = TypeInfo {
+                name: "Cfg".to_string(),
+                kind: TypeKind::Struct(vec![FieldInfo {
+                    name: "n".to_string(),
+                    type_name: type_name.to_string(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            };
+            let left: Vec<_> = super::super::diagnostics::validate_ron_with_analyzer(
+                &document, None, &type_info, &analyzer,
+            )
+            .into_iter()
+            .filter(|d| d.severity != Some(DiagnosticSeverity::INFORMATION))
+            .collect();
+            assert!(left.is_empty(), "{document} still reports {left:?}");
+
+            #[derive(serde::Deserialize)]
+            struct Cfg {
+                n: ron::Value,
+            }
+            // Pull the armor back out and decrypt it the way `Secret` does.
+            let cfg: Cfg = ron::from_str(&document).unwrap();
+            let armor = match cfg.n {
+                ron::Value::String(s) => s,
+                ron::Value::Option(Some(inner)) => match *inner {
+                    ron::Value::String(s) => s,
+                    other => panic!("{other:?}"),
+                },
+                ron::Value::Seq(values) => match &values[..] {
+                    [ron::Value::String(s)] => s.clone(),
+                    other => panic!("{other:?}"),
+                },
+                other => match other.into_rust::<(String,)>() {
+                    Ok((s,)) => s,
+                    Err(e) => panic!("{document}: {e}"),
+                },
+            };
+            let decrypted = identities.decrypt(&armor).unwrap();
+            assert_eq!(String::from_utf8(decrypted).unwrap(), plaintext);
+            let secret: Secret<String> = identities
+                .scope(|| ron::from_str(&format!("Secret(r\"{armor}\")")))
+                .unwrap();
+            assert_eq!(secret.expose(), plaintext);
+        }
+    }
+
+    /// Without recipients, or with ones age won't encrypt to, there is no
+    /// action rather than a broken one.
+    #[test]
+    fn test_encrypt_secret_needs_usable_recipients() {
+        let pq = age::pq::Identity::generate().to_public().to_string();
+        #[allow(deprecated)]
+        let classic = age::x25519::Identity::generate().to_public().to_string();
+        for recipients in [vec![], vec!["not-a-key".to_string()], vec![pq, classic]] {
+            let found = encrypted("Secret<String>", r#""hunter2""#, &recipients);
+            assert!(found.is_empty(), "{recipients:?} offered {found:?}");
+        }
+    }
+
+    /// A ciphertext, or a value of the wrong shape, is no plaintext to encrypt.
+    #[test]
+    fn test_encrypt_secret_only_on_plaintext() {
+        let recipients = vec![age::pq::Identity::generate().to_public().to_string()];
+        let armor = crate::secret::encrypt(b"x", &[&recipients[0]]).unwrap();
+        for literal in [format!("r\"{armor}\""), "[1]".to_string(), "()".to_string()] {
+            let found = encrypted("Secret<String>", &literal, &recipients);
+            assert!(found.is_empty(), "{literal} offered {found:?}");
+        }
     }
 }

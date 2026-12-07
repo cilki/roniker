@@ -198,15 +198,24 @@ pub struct Backend {
     pub documents: RwLock<HashMap<String, Document>>,
     pub rust_analyzer: RustAnalyzer,
     pub info_diagnostics: bool,
+    /// The age recipients the *Encrypt secret* action encrypts a plaintext
+    /// `Secret` to. Empty, the action is not offered.
+    pub recipients: Vec<String>,
 }
 
 impl Backend {
-    pub fn new(client: Client, analyzer: RustAnalyzer, info_diagnostics: bool) -> Self {
+    pub fn new(
+        client: Client,
+        analyzer: RustAnalyzer,
+        info_diagnostics: bool,
+        recipients: Vec<String>,
+    ) -> Self {
         Self {
             client,
             documents: RwLock::new(HashMap::new()),
             rust_analyzer: analyzer,
             info_diagnostics,
+            recipients,
         }
     }
 
@@ -483,7 +492,14 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
 
-        let actions = code_actions::generate_code_actions(
+        let mut actions = code_actions::generate_encrypt_actions(
+            &doc.tree,
+            &doc.content,
+            &params.context.diagnostics,
+            &url,
+            &self.recipients,
+        );
+        actions.extend(code_actions::generate_code_actions(
             &doc.tree,
             &doc.content,
             type_info,
@@ -491,7 +507,7 @@ impl LanguageServer for Backend {
             &self.rust_analyzer,
             params.range,
             &params.context.diagnostics,
-        );
+        ));
         Ok((!actions.is_empty()).then_some(actions))
     }
 
@@ -1068,12 +1084,19 @@ impl Backend {
 /// field with the type it is declared as (`port: u16`). They are only emitted
 /// for the root value's own fields, and only where the value doesn't already
 /// name its type; pass `false` to publish warnings and errors alone.
-pub async fn serve(analyzer: RustAnalyzer, info_diagnostics: bool) {
+///
+/// `recipients` are the age recipients (`age1...` keys, post-quantum
+/// `age1pq1...` keys, or SSH public keys) that the *Encrypt secret* quick-fix
+/// encrypts a plaintext [`Secret`](crate::Secret) to, in place. They are the
+/// public halves of the identities the application decrypts with, so nothing
+/// secret is handed to the server. Pass an empty `Vec` to leave the action out.
+pub async fn serve(analyzer: RustAnalyzer, info_diagnostics: bool, recipients: Vec<String>) {
     serve_on(
         stdin_stream(),
         tokio::io::stdout(),
         analyzer,
         info_diagnostics,
+        recipients,
     )
     .await
 }
@@ -1161,13 +1184,18 @@ impl AsyncRead for ThreadedStdin {
 
 /// [`serve`] over an arbitrary pair of streams, so the shutdown handshake can be
 /// driven from a test without taking over the process's stdio.
-async fn serve_on<I, O>(input: I, output: O, analyzer: RustAnalyzer, info_diagnostics: bool)
-where
+async fn serve_on<I, O>(
+    input: I,
+    output: O,
+    analyzer: RustAnalyzer,
+    info_diagnostics: bool,
+    recipients: Vec<String>,
+) where
     I: AsyncRead + Unpin,
     O: AsyncWrite,
 {
     let (service, socket) =
-        LspService::new(|client| Backend::new(client, analyzer, info_diagnostics));
+        LspService::new(|client| Backend::new(client, analyzer, info_diagnostics, recipients));
 
     let (exited_tx, exited_rx) = oneshot::channel();
     let service = ExitNotifier {
@@ -1323,8 +1351,72 @@ mod tests {
     /// Helper to create a test service around a Backend with a pre-configured
     /// analyzer; the Backend is borrowed from it with `inner()`.
     async fn create_test_backend_with_analyzer(analyzer: RustAnalyzer) -> LspService<Backend> {
-        let (service, _) = LspService::new(|client| Backend::new(client, analyzer, true));
+        let (service, _) =
+            LspService::new(|client| Backend::new(client, analyzer, true, Vec::new()));
         service
+    }
+
+    /// The recipients the server was given are what the *Encrypt secret*
+    /// action encrypts to; a server given none offers no such action.
+    #[tokio::test]
+    async fn test_code_action_encrypts_to_the_servers_recipients() {
+        let mut analyzer = RustAnalyzer::with_root_type("Cfg");
+        analyzer.add_type(TypeInfo {
+            name: "Cfg".to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "password".to_string(),
+                type_name: "Secret<String>".to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        let recipient = age::pq::Identity::generate().to_public().to_string();
+        let uri: Uri = "file:///test/cfg.ron".parse().unwrap();
+        let content = "Cfg(password: \"hunter2\")";
+
+        for (recipients, offered) in [(vec![recipient], true), (Vec::new(), false)] {
+            let (service, _) =
+                LspService::new(|client| Backend::new(client, analyzer.clone(), true, recipients));
+            let backend = service.inner();
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content.to_string()));
+            let doc = Document::new(content.to_string());
+            let diagnostics = diagnostics::validate_ron_with_analyzer(
+                content,
+                Some(&doc.tree),
+                backend.resolve_root_type_info(content, &doc.tree).unwrap(),
+                &backend.rust_analyzer,
+            );
+            let actions = backend
+                .code_action(CodeActionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    range: Range::new(Position::new(0, 14), Position::new(0, 14)),
+                    context: CodeActionContext {
+                        diagnostics,
+                        ..Default::default()
+                    },
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                })
+                .await
+                .unwrap()
+                .unwrap_or_default();
+            let titles: Vec<_> = actions
+                .iter()
+                .filter_map(|a| match a {
+                    CodeActionOrCommand::CodeAction(a) => Some(a.title.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                titles.contains(&"Encrypt secret"),
+                offered,
+                "offered {titles:?}"
+            );
+        }
     }
 
     /// The `exit` notification means "stop the process", so a server that goes
@@ -1345,6 +1437,7 @@ mod tests {
             server_write,
             RustAnalyzer::new(),
             false,
+            Vec::new(),
         ));
 
         // Drain the replies, so the server never parks on a full pipe instead.
@@ -1397,7 +1490,13 @@ mod tests {
             }]),
             ..Default::default()
         });
-        let serving = tokio::spawn(serve_on(server_read, server_write, analyzer, false));
+        let serving = tokio::spawn(serve_on(
+            server_read,
+            server_write,
+            analyzer,
+            false,
+            Vec::new(),
+        ));
 
         let uri = "file:///config.ron";
         let open = serde_json::json!({

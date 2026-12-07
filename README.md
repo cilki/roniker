@@ -100,13 +100,17 @@ pub async fn run_lsp() -> Result<()> {
         "/rust_analyzer.json"
     )))?;
 
-    roniker::serve(rust_analyzer, true).await;
+    roniker::serve(rust_analyzer, true, Vec::new()).await;
     Ok(())
 }
 ```
 
 The second argument to `serve` turns on inline type annotations for the root
 value's fields. Pass `false` to publish only real problems.
+
+The third is the list of age recipients (public keys) that the *Encrypt secret*
+quick-fix encrypts a plaintext `Secret` field to. Leave it empty to turn the
+action off.
 
 Now you should be able to run `<app> lsp` and it will start reading stdin and
 writing LSP messages to stdout.

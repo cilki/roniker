@@ -68,6 +68,8 @@ analyze = ["dep:syn", "dep:quote", "dep:proc-macro2"]
 
 # Serve LSP
 lsp = [
+  # The *Encrypt secret* code action encrypts with `secret::encrypt`.
+  "secrets",
   "dep:tower-lsp-server",
   "dep:tower-service",
   "dep:tokio",

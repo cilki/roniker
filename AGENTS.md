@@ -247,6 +247,9 @@ and without a word about what is inside, which `ron` never reads.
   the raw identifier `ron` requires (`r#max-retries`)
 - *Remove field '...'*, offered as a quick-fix on `unknown-field` and
   `duplicate-field`, at whatever depth the diagnostic was reported
+- *Encrypt secret*, offered as the preferred quick-fix on a
+  `plaintext-secret` warning when `serve` was given recipients. See
+  [Secrets](#secrets)
 - *Make struct name explicit: Configuration* and *Make field type explicit:
   server ServerConfig*, which turn `server: (host: "localhost")` into
   `server: ServerConfig(host: "localhost")`. Each title spells out what it
@@ -332,6 +335,21 @@ reader checks before it needs a key:
 
 Completion after the colon offers `""` for the plaintext, and *Add N required
 fields* fills a missing secret in the same way.
+
+The third argument to `serve` is a list of age recipients: `age1...` and
+`age1pq1...` keys and SSH public keys, the public halves of the identities the
+application decrypts with. When the list isn't empty, every `plaintext-secret`
+warning gets an *Encrypt secret* quick-fix that encrypts the value to all of
+them and replaces it in place with the armored ciphertext as a raw string
+(`r"-----BEGIN AGE ..."`). The wrapper is kept as written, so `Secret("x")`
+stays `Secret(r"...")` and a bare `"x"` becomes a bare `r"..."`. The plaintext
+encrypted is what the application parses into `T`: a string's contents, a
+`char` on its own, a number or `bool` as it is written, and an integer in its
+decimal spelling (`0x1F` is encrypted as `31`, which `u16::from_str` reads).
+age refuses to mix post-quantum and classic recipients in one file, and a
+recipient that doesn't parse fails the whole encryption. Either way the action
+is quietly not offered, because the server has nowhere else to say so. There
+is no *Decrypt* counterpart.
 
 A `Secret` of the consumer's own keeps its own meaning, as above.
 
