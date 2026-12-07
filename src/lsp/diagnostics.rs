@@ -1679,11 +1679,10 @@ fn age_armor_error(armored: &str) -> Option<String> {
     // 21 bytes, so exactly 28 characters with no padding of their own.
     const VERSION_LINE: &str = "YWdlLWVuY3J5cHRpb24ub3JnL3Yx";
 
-    let lines: Vec<&str> = armored
-        .trim()
-        .lines()
-        .map(|line| line.trim_end_matches('\r'))
-        .collect();
+    // Whitespace around a line is not part of the armor, and `Secret` strips
+    // it before handing the armor to age, so a ciphertext indented to line up
+    // with the document is held to the same framing as one that isn't.
+    let lines: Vec<&str> = armored.trim().lines().map(str::trim).collect();
     if lines.last() != Some(&AGE_ARMOR_END) || lines.len() < 2 {
         return Some(format!("the ciphertext doesn't end with {AGE_ARMOR_END}"));
     }
@@ -7449,11 +7448,14 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh
         }
     }
 
-    /// Reads `armored` through age's own reader, to the end, without a key:
-    /// the framing is all that can fail before an identity is needed.
+    /// Reads `armored` through age's own reader, to the end, without a key,
+    /// after stripping the whitespace around each line the way `Secret` does
+    /// before decrypting: the framing is all that can fail before an identity
+    /// is needed.
     #[cfg(feature = "secrets")]
     fn age_reads(armored: &str) -> std::io::Result<()> {
         use std::io::Read;
+        let armored = crate::secret::unindent(armored);
         let mut reader = age::armor::ArmoredReader::new(armored.as_bytes());
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
@@ -7466,6 +7468,39 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh
     #[test]
     fn test_age_reads_the_fixture() {
         age_reads(AGE_FIXTURE).unwrap();
+    }
+
+    /// `Secret` strips the whitespace around each line of the armor before
+    /// decrypting, so a ciphertext an editor re-indented under its field, or
+    /// left a trailing space or a CRLF in, still loads and is not reported.
+    #[test]
+    fn test_indented_secret_is_accepted() {
+        let indented = AGE_FIXTURE
+            .lines()
+            .enumerate()
+            .map(|(i, line)| match i {
+                0 => line.to_string(),
+                2 => format!("\t\t{line} "),
+                _ => format!("        {line}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        #[cfg(feature = "secrets")]
+        age_reads(&indented).unwrap();
+        let found = secret_diagnostics("Secret<String>", &format!("Secret(r\"{indented}\")"));
+        assert!(found.is_empty(), "{indented:?} got {found:?}");
+
+        // The framing is still checked under the indentation.
+        let short = indented.replacen("YWdlLWVu", "", 1);
+        let found = secret_diagnostics("Secret<String>", &format!("Secret(r\"{short}\")"));
+        assert!(
+            matches!(
+                found.as_slice(),
+                [(_, DiagnosticSeverity::ERROR, message)]
+                    if message.contains("line 2 of the ciphertext is not 64 characters long")
+            ),
+            "{short:?} got {found:?}"
+        );
     }
 
     /// Anything but a string, a scalar typed as plaintext, or `Secret(..)`

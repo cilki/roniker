@@ -238,7 +238,7 @@ impl Identities {
 /// it sits in as soon as an editor re-indents the block, or the spaces an
 /// editor leaves at the end of a line. None of it is part of the armor, whose
 /// lines hold nothing but base64 and the begin and end markers.
-fn unindent(ciphertext: &str) -> String {
+pub(crate) fn unindent(ciphertext: &str) -> String {
     ciphertext
         .trim()
         .lines()

@@ -317,7 +317,9 @@ reader checks before it needs a key:
 - A string that opens with `-----BEGIN AGE ENCRYPTED FILE-----` is held to the
   armor's framing: the `-----END AGE ENCRYPTED FILE-----` line, standard padded
   base64 in between, every line but the last exactly 64 characters, and a
-  payload that opens with age's version line. Anything off is a
+  payload that opens with age's version line. Whitespace around a line is
+  not counted, since `Secret` strips it before decrypting, so an armor
+  indented to line up with the document is accepted. Anything off is a
   `type-mismatch` (`invalid Secret<String>: line 3 of the ciphertext is not 64
   characters long`). A well-framed ciphertext that no identity at hand
   decrypts is not something the server can tell.
