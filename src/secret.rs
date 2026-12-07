@@ -9,6 +9,9 @@
 //! -----END AGE ENCRYPTED FILE-----"),
 //! ```
 //!
+//! The armor's lines may be indented to line up with the rest of the
+//! document; whitespace around each of them is ignored.
+//!
 //! Deserializing it decrypts the string and parses the plaintext into `T`
 //! with [`FromStr`], so the application gets the plain value without
 //! decrypting anything itself. The ciphertext is a regular age file, so the
@@ -209,10 +212,13 @@ impl Identities {
     }
 
     /// Decrypts an armored age ciphertext with these identities.
+    ///
+    /// Whitespace around each line of the armor is ignored, so a ciphertext
+    /// indented to line up with the document around it still decrypts.
     pub fn decrypt(&self, ciphertext: &str) -> anyhow::Result<Vec<u8>> {
-        let decryptor =
-            age::Decryptor::new_buffered(ArmoredReader::new(ciphertext.trim().as_bytes()))
-                .map_err(|e| anyhow::anyhow!("invalid secret: {e}"))?;
+        let armor = unindent(ciphertext);
+        let decryptor = age::Decryptor::new_buffered(ArmoredReader::new(armor.as_bytes()))
+            .map_err(|e| anyhow::anyhow!("invalid secret: {e}"))?;
         let mut reader = decryptor
             .decrypt(self.0.iter().map(|i| i.as_ref() as &dyn age::Identity))
             .map_err(|e| anyhow::anyhow!("failed to decrypt secret: {e}"))?;
@@ -222,6 +228,23 @@ impl Identities {
             .map_err(|e| anyhow::anyhow!("failed to decrypt secret: {e}"))?;
         Ok(plaintext)
     }
+}
+
+/// The armor as age's reader wants it: one line per line of the armor, with no
+/// whitespace around any of them.
+///
+/// age refuses a line that isn't exactly 64 base64 characters, while a
+/// multi-line string in a RON document picks up the indentation of the value
+/// it sits in as soon as an editor re-indents the block, or the spaces an
+/// editor leaves at the end of a line. None of it is part of the armor, whose
+/// lines hold nothing but base64 and the begin and end markers.
+fn unindent(ciphertext: &str) -> String {
+    ciphertext
+        .trim()
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Decrypts an armored age ciphertext with the identities in scope, or else
@@ -318,6 +341,33 @@ mod tests {
             .scope(|| ron::from_str(&document(&password, &port)))
             .unwrap();
         assert_eq!(config.user, "admin");
+        assert_eq!(config.password.expose(), "hunter2");
+        assert_eq!(*config.port.expose(), 8080);
+    }
+
+    #[test]
+    fn decrypts_a_ciphertext_indented_with_the_document() {
+        let (identities, recipient) = keypair();
+        let ciphertext = encrypt(b"hunter2", &[&recipient]).unwrap();
+        // The armor lined up under the field it belongs to, as an editor
+        // re-indenting the block leaves it, with CRLF line endings and a
+        // stray space at the end of a line thrown in.
+        let indented = ciphertext
+            .lines()
+            .enumerate()
+            .map(|(i, line)| match i {
+                0 => line.to_string(),
+                1 => format!("        {line} "),
+                _ => format!("        {line}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let port = encrypt(b"8080", &[&recipient]).unwrap();
+        let document = format!(
+            "Config(\n    user: \"admin\",\n    password: Secret(r\"{indented}\"),\n    port: Secret(r\"{port}\"),\n)"
+        );
+
+        let config: Config = identities.scope(|| ron::from_str(&document)).unwrap();
         assert_eq!(config.password.expose(), "hunter2");
         assert_eq!(*config.port.expose(), 8080);
     }
