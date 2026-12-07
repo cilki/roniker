@@ -694,6 +694,15 @@ pub struct TypeInfo {
     /// it changes nothing.
     #[serde(default)]
     pub rename: Option<String>,
+    /// An enum carrying `#[serde(tag = "...")]` (with or without `content`) or
+    /// `#[serde(untagged)]`. Its value doesn't open with the variant's name:
+    /// `(kind: "Postgres", host: "h")`, `(t: Num, c: 5)` or the variant's
+    /// content alone, so a value in parentheses that names no variant may be
+    /// exactly what serde reads. How such a value is laid out is not modeled
+    /// yet (see <https://git.cilki.net/cilki/roniker/issues/72>); this only
+    /// keeps it from being reported as the wrong shape.
+    #[serde(default)]
+    pub not_externally_tagged: bool,
 }
 
 impl TypeInfo {

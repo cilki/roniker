@@ -165,7 +165,10 @@ Each error is tagged with a stable code so editors can filter them:
   spells the type, a value in parentheses that names no variant where an enum
   belongs — `()`, a tuple or an unnamed struct (`expected ServerMode, got
   ()`), since `ron` reads an enum's variant name before anything else and a
-  struct is the only one of the two written `(..)` —, a unit variant written with parentheses (`storage: Memory()`,
+  struct is the only one of the two written `(..)` — except for an enum
+  carrying `#[serde(tag = "...")]` or `#[serde(untagged)]`, which isn't
+  written with its variant's name in front (see [Serde
+  attributes](#serde-attributes)) —, a unit variant written with parentheses (`storage: Memory()`,
   with or without data inside — `ron` reads a unit variant as its bare name
   and nothing else), or a variant that declares fields written as a bare
   name (`storage: S3` for an `S3(String)` variant, which `ron` refuses for
@@ -491,8 +494,10 @@ chopped at the hyphen — `unknown-field 'size'` plus
 
 The bullet list above is the whole of what the analyzer reads. Four serde
 attributes change the names or the shape a config file has to use, and none of
-them reach the LSP — on three of them a file the application deserializes
-without complaint is reported as broken. Tracked in
+them reach the LSP beyond the analyzer noting that an enum carries `tag` or
+`untagged`, so that a value in parentheses naming no variant isn't reported as
+the wrong shape — on three of them a file the application deserializes without
+complaint is still reported as broken. Tracked in
 [#72](https://git.cilki.net/cilki/roniker/issues/72):
 
 - `#[serde(rename_all_fields = "...")]` on an enum is ignored, so the fields of
@@ -504,7 +509,8 @@ without complaint is reported as broken. Tracked in
 - `#[serde(untagged)]` enums are written as the variant's content alone, with no
   variant name. The LSP still expects a variant name, so the `port: 8080` serde
   wants gets `unknown-variant`, while the `port: Number(8080)` serde rejects
-  passes.
+  passes. A variant's content in parentheses — `()`, a tuple, an unnamed
+  struct — is not reported, and not checked either.
 - `#[serde(transparent)]` structs are written as their single field's value. The
   LSP still expects a struct, so the `limit: 10` serde wants gets
   `type-mismatch`, while the `limit: (value: 10)` serde rejects passes.

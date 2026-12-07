@@ -195,6 +195,7 @@ fn type_info(
         TypeKind::Struct(_) => serde_attrs.rename,
         TypeKind::Enum(_) => None,
     };
+    let not_externally_tagged = matches!(kind, TypeKind::Enum(_)) && serde_attrs.tagged;
     TypeInfo {
         name: qualified_name(module_prefix, &ident.to_string()),
         kind,
@@ -219,6 +220,7 @@ fn type_info(
         rename_all: serde_attrs.rename_all,
         unit: false,
         rename,
+        not_externally_tagged,
     }
 }
 
@@ -451,7 +453,8 @@ fn normalize_type_tokens(s: &str) -> String {
 /// `extract_serde_attributes` reads `default`, `rename`, `alias`, `rename_all`,
 /// `skip`/`skip_deserializing`, `flatten` and `with`/`deserialize_with`, and
 /// `extract_serde_as` reads serde_with's `serde_as(as = ...)`, which comes to
-/// the same as a `with`. Every other serde attribute is
+/// the same as a `with`. `tag` and `untagged` are only noted, so that a value
+/// naming no variant isn't reported as the wrong shape. Every other serde attribute is
 /// silently ignored, which is harmless for the ones that only affect
 /// serialization but not for these four, each of which changes the names or the
 /// shape a config file must use:
@@ -481,6 +484,8 @@ mod serde_attributes {
         pub skip: bool,
         pub flatten: bool,
         pub deserialize_with: bool,
+        /// `tag = "..."` or `untagged`: an enum that is not externally tagged.
+        pub tagged: bool,
     }
 
     /// Extract serde attributes from a field, variant, or container attribute list.
@@ -515,6 +520,12 @@ mod serde_attributes {
                     // #[serde(with = "module")], #[serde(deserialize_with = "path")]
                     let _: LitStr = meta.value()?.parse()?;
                     out.deserialize_with = true;
+                } else if meta.path.is_ident("tag") {
+                    // #[serde(tag = "kind")], alone or with `content = "..."`
+                    let _: LitStr = meta.value()?.parse()?;
+                    out.tagged = true;
+                } else if meta.path.is_ident("untagged") {
+                    out.tagged = true;
                 } else if meta.input.peek(Token![=]) {
                     // Consume values of other attributes so parsing continues
                     let _: syn::Lit = meta.value()?.parse()?;

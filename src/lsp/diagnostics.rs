@@ -1266,9 +1266,12 @@ fn value_kind_mismatch(
         // unnamed struct syntax `(..)`, a tuple and `()` name none, so nothing
         // inside one is read either. A struct takes all three (see below).
         // Left alone when the grammar couldn't parse the value, which is what
-        // a single value in parentheses does (see #203).
+        // a single value in parentheses does (see #203), and for an enum that
+        // is internally, adjacently or un-tagged, whose value names no variant
+        // in front of it (see #72).
         "struct" | "tuple" | "unit"
             if is_enum
+                && !type_info.not_externally_tagged
                 && !node.has_error()
                 && ts_utils::extract_enum_variant(node, content).is_none() =>
         {
@@ -6870,6 +6873,82 @@ mod tests {
         assert_eq!(
             errors("Config(mode: Ephemeral, server: ())", &config),
             vec!["Required fields: host".to_string()]
+        );
+    }
+
+    /// Only an externally tagged enum, serde's default, is written with its
+    /// variant's name in front. An internally tagged one is written
+    /// `(kind: "Postgres", host: "h")`, an adjacently tagged one
+    /// `(t: Num, c: 5)` and an untagged one as the variant's content alone,
+    /// all of which `ron` reads. They were reported as `expected .., got
+    /// unnamed struct` (or tuple, or `()`) on a document the application loads.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_unnamed_value_for_a_tagged_or_untagged_enum_is_not_a_mismatch() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                pub struct Config {
+                    pub backend: Backend,
+                    pub adj: Adj,
+                    pub any: Any,
+                    pub plain: Plain,
+                }
+
+                #[derive(Deserialize)]
+                #[serde(tag = "kind")]
+                pub enum Backend {
+                    Postgres { host: String },
+                    Memory,
+                }
+
+                #[derive(Deserialize)]
+                #[serde(tag = "t", content = "c")]
+                pub enum Adj {
+                    Num(u32),
+                    Pair { a: u32 },
+                }
+
+                #[derive(Deserialize)]
+                #[serde(untagged)]
+                pub enum Any {
+                    Unit,
+                    Two(u32, u32),
+                    Named { a: u32 },
+                }
+
+                pub enum Plain {
+                    On,
+                    Off,
+                }
+                "#,
+            )
+            .unwrap();
+        let root = analyzer.get_type_info("crate::Config").unwrap().clone();
+        let errors = |content: &str| -> Vec<String> {
+            validate_ron_with_analyzer(content, None, &root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect()
+        };
+
+        for (backend, adj, any) in [
+            (r#"(kind: "Postgres", host: "h")"#, "(t: Num, c: 5)", "(1, 2)"),
+            (r#"(kind: "Memory")"#, "(t: Pair, c: (a: 1))", "(a: 1)"),
+            (r#"(kind: "Memory")"#, "(t: Num, c: 5)", "()"),
+        ] {
+            let content =
+                format!("Config(backend: {backend}, adj: {adj}, any: {any}, plain: On)");
+            assert_eq!(errors(&content), Vec::<String>::new(), "for {content}");
+        }
+
+        // The enum without either attribute is still held to its variant name.
+        assert_eq!(
+            errors(r#"Config(backend: (kind: "Memory"), adj: (t: Num, c: 5), any: (), plain: ())"#),
+            vec!["Type mismatch: expected Plain, got ()".to_string()]
         );
     }
 
