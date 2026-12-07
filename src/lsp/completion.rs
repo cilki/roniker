@@ -1299,6 +1299,13 @@ fn generate_value_completions_by_type(
                 format!("{field_type} as serde writes it"),
                 std.placeholder,
             ),
+            // Nobody types a ciphertext: the value starts out as the plaintext,
+            // which the diagnostics then flag for encryption.
+            StdShape::Secret => snippet_item(
+                std.placeholder,
+                format!("{field_type}, typed in plaintext to be encrypted"),
+                "\"$0\"",
+            ),
         }]
     } else if is_number_type(&clean_type) {
         vec![value_item("0", format!("{field_type} value"), "0")]
@@ -1508,6 +1515,10 @@ mod tests {
         assert_eq!(labels("Ipv6Addr"), vec!["\"::\""]);
         assert_eq!(labels("NonZeroU32"), vec!["1"]);
         assert_eq!(labels("Duration"), vec!["(secs: 0, nanos: 0)"]);
+        // roniker's own `Secret` starts out as the plaintext to encrypt, a
+        // string whatever the plaintext parses into.
+        assert_eq!(labels("Secret<u16>"), vec!["\"\""]);
+        assert_eq!(labels("roniker::Secret"), vec!["\"\""]);
 
         // A wrapper the document writes straight through offers what the type
         // it wraps does — including `str`, which only ever arrives that way and

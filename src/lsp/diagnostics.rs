@@ -24,6 +24,9 @@ pub mod codes {
     pub const UNKNOWN_VARIANT: &str = "unknown-variant";
     pub const UNKNOWN_TYPE: &str = "unknown-type";
     pub const TYPE_MISMATCH: &str = "type-mismatch";
+    /// A warning rather than an error: a `Secret` still holding the plaintext
+    /// it was typed as, waiting to be encrypted.
+    pub const PLAINTEXT_SECRET: &str = "plaintext-secret";
 }
 
 fn code(code: &str) -> Option<NumberOrString> {
@@ -31,7 +34,8 @@ fn code(code: &str) -> Option<NumberOrString> {
 }
 
 /// An error diagnostic: every problem the validator reports is one of these,
-/// told apart by its stable `code`.
+/// told apart by its stable `code`, but for the one warning,
+/// [`codes::PLAINTEXT_SECRET`].
 fn error(range: Range, error_code: &str, message: String) -> Diagnostic {
     Diagnostic {
         range,
@@ -713,6 +717,12 @@ fn validate_nested_value<'a>(
             analyzer,
             false,
         ));
+        settled = true;
+    } else if std_type(&field_type_normalized).map(|std| std.shape) == Some(StdShape::Secret) {
+        // After the analyzer, so a `Secret` of the workspace's own keeps its
+        // own meaning. Judged whole here: the surface check would read the
+        // ciphertext as any other string, and a plaintext as a value of `T`.
+        diagnostics.extend(validate_secret(value_node, content, &field_type_normalized));
         settled = true;
     } else if is_custom_type(&field_type_normalized) {
         // Unknown custom type — report an error at the value node. A
@@ -1558,6 +1568,160 @@ fn address_parser(clean: &str) -> Option<fn(&str) -> bool> {
         "SocketAddrV6" => |s| s.parse::<SocketAddrV6>().is_ok(),
         _ => return None,
     })
+}
+
+/// Check a value written for roniker's `Secret<T>` (`clean`, already
+/// normalized): an age-encrypted, ASCII-armored string, either bare or as
+/// `Secret("...")`.
+///
+/// The server never decrypts, so what it can hold the value to is the shape of
+/// an armored age file, read the way age's own reader reads it. A malformed one
+/// is a `type-mismatch`, since the application refuses it at load time. A
+/// literal that isn't a ciphertext at all is the plaintext the user typed, to
+/// be encrypted before the application can read it, and gets the
+/// [`codes::PLAINTEXT_SECRET`] warning rather than an error.
+fn validate_secret(node: &tree_sitter::Node, content: &str, clean: &str) -> Vec<Diagnostic> {
+    use super::ts_utils;
+
+    let mismatch = |tail: String| vec![type_mismatch(node, content, &tail)];
+    let mut value = *node;
+    if node.kind() == "struct" {
+        let name = ts_utils::struct_name(node, content);
+        if name.is_some_and(|name| name != "Secret") {
+            return mismatch(format!(
+                "expected {clean}, got {}",
+                name.unwrap_or_default()
+            ));
+        }
+        if !ts_utils::struct_fields(node).is_empty() {
+            return mismatch(format!(
+                "{clean} is written as an encrypted string, not with named fields"
+            ));
+        }
+        match ts_utils::struct_values(node, content).as_slice() {
+            [only] => value = *only,
+            values => {
+                return mismatch(format!(
+                    "expected 1 element for Secret, got {}",
+                    values.len()
+                ));
+            }
+        }
+    }
+
+    let Some(text) = ts_utils::node_text(&value, content) else {
+        return Vec::new();
+    };
+    let plaintext = |what: &str| {
+        vec![Diagnostic {
+            range: first_line_range(&value, content),
+            severity: Some(DiagnosticSeverity::WARNING),
+            code: code(codes::PLAINTEXT_SECRET),
+            message: format!(
+                "{clean} holds {what} in plaintext: it must be encrypted before the application can read it"
+            ),
+            ..Default::default()
+        }]
+    };
+    match value.kind() {
+        "string" => {
+            let Ok(string) = ron::from_str::<String>(text) else {
+                return Vec::new();
+            };
+            if !string.trim_start().starts_with(AGE_ARMOR_BEGIN) {
+                return plaintext("a string");
+            }
+            match age_armor_error(&string) {
+                Some(reason) => mismatch(format!("invalid {clean}: {reason}")),
+                None => Vec::new(),
+            }
+        }
+        // The plaintext of a `Secret<u16>` is as likely to be typed as the
+        // number it parses into as in quotes.
+        "integer" | "float" | "boolean" | "char" => plaintext("a value"),
+        "identifier" => mismatch(format!(
+            "expected {clean}, got '{text}' (a secret is an encrypted string)"
+        )),
+        "array" | "map" | "tuple" | "unit" => mismatch(format!(
+            "expected {clean}, got {}",
+            match value.kind() {
+                "array" => "array",
+                "map" => "map",
+                "tuple" => "tuple",
+                _ => "()",
+            }
+        )),
+        // A struct nested inside `Secret(..)`, or whatever the grammar could
+        // not parse.
+        _ => match ts_utils::struct_name(&value, content) {
+            Some(name) => mismatch(format!("expected {clean}, got {name}")),
+            None => Vec::new(),
+        },
+    }
+}
+
+/// The first line of an armored age file.
+const AGE_ARMOR_BEGIN: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
+/// The last line of an armored age file.
+const AGE_ARMOR_END: &str = "-----END AGE ENCRYPTED FILE-----";
+
+/// What is wrong with `armored`, a string that opens with
+/// [`AGE_ARMOR_BEGIN`], as an armored age file, or `None` when nothing is.
+///
+/// This is the framing age's reader holds a file to before it gets to any
+/// key: the begin and end lines, standard base64 in between wrapped at 64
+/// columns, and a payload that opens with the age header's version line. A
+/// ciphertext that passes can still be one no identity at hand decrypts,
+/// which the server, holding no identity, can't tell.
+fn age_armor_error(armored: &str) -> Option<String> {
+    const COLUMNS: usize = 64;
+    // `age-encryption.org/v1`, the first line of every age header, in base64.
+    // 21 bytes, so exactly 28 characters with no padding of their own.
+    const VERSION_LINE: &str = "YWdlLWVuY3J5cHRpb24ub3JnL3Yx";
+
+    let lines: Vec<&str> = armored
+        .trim()
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    if lines.last() != Some(&AGE_ARMOR_END) || lines.len() < 2 {
+        return Some(format!("the ciphertext doesn't end with {AGE_ARMOR_END}"));
+    }
+    let body = &lines[1..lines.len() - 1];
+    let Some((last, full)) = body.split_last() else {
+        return Some("the ciphertext is empty".to_string());
+    };
+    for (index, line) in body.iter().enumerate() {
+        let is_base64 = line
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+        if !is_base64 || line.is_empty() {
+            return Some(format!(
+                "line {} of the ciphertext is not base64",
+                index + 2
+            ));
+        }
+    }
+    if let Some(index) = full.iter().position(|line| line.len() != COLUMNS) {
+        return Some(format!(
+            "line {} of the ciphertext is not {COLUMNS} characters long",
+            index + 2
+        ));
+    }
+    if last.len() > COLUMNS {
+        return Some(format!(
+            "line {} of the ciphertext is longer than {COLUMNS} characters",
+            body.len() + 1
+        ));
+    }
+    let joined = body.concat();
+    if joined.trim_end_matches('=').contains('=') || joined.len() % 4 != 0 {
+        return Some("the ciphertext's base64 is malformed".to_string());
+    }
+    if !joined.starts_with(VERSION_LINE) {
+        return Some("the ciphertext is not an age file".to_string());
+    }
+    None
 }
 
 /// Where to report a syntax error: the span RON failed in, translated into LSP
@@ -7126,5 +7290,231 @@ mod tests {
             vec![("Required fields: host".to_string(), Position::new(0, 30))],
             "the empty element is reported where it is written, the complete one not at all"
         );
+    }
+
+    /// A real age ciphertext, armored, of `hunter2` to a throwaway X25519 key.
+    const AGE_FIXTURE: &str = "-----BEGIN AGE ENCRYPTED FILE-----
+YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSAxY1NIeUJUcmZTV1d2c2hJ
+b2tLdEdzekpRankrWUxVby9leFBEL280aVNNCk1oc1JHa1dkWHhsUlhtKy9XOTEv
+TkVnK3NadVV4KzBqTzJ0UzVYR0xSYWMKLT4gfjpoZlM2Ry8tZ3JlYXNlCldJeVR5
+Wm1zdHljNndlcGtTdXYxbmdVSXNSSEdnY0VqU3duYlFHUHRpVmsKLS0tIGVnYTU0
+MjMzYS9ieXpRdTRQampWUzdZanJYc1BoZWMzcmZmcE1BcDBuQlkKWG+e0+vSNz5j
+fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh
+-----END AGE ENCRYPTED FILE-----";
+
+    /// Every diagnostic for `Cfg(n: <literal>)` where `n` is declared as
+    /// `type_name`, as `(code, severity, message)`.
+    fn secret_diagnostics(
+        type_name: &str,
+        literal: &str,
+    ) -> Vec<(String, DiagnosticSeverity, String)> {
+        let analyzer = RustAnalyzer::new();
+        let type_info = single_field_type(type_name);
+        let content = format!("Cfg(n: {literal})");
+        validate_ron_with_analyzer(&content, None, &type_info, &analyzer)
+            .into_iter()
+            .filter(|d| d.severity != Some(DiagnosticSeverity::INFORMATION))
+            .map(|d| {
+                let code = match d.code {
+                    Some(NumberOrString::String(code)) => code,
+                    _ => String::new(),
+                };
+                (code, d.severity.unwrap(), d.message)
+            })
+            .collect()
+    }
+
+    /// `Secret<T>` is roniker's own and never registered, so a field declared
+    /// as one drew `unknown-type`. A ciphertext is written bare or as
+    /// `Secret(..)`, whatever `T` is, under any path the crate names it by.
+    #[test]
+    fn test_secret_holding_a_ciphertext_is_accepted() {
+        for type_name in [
+            "Secret",
+            "Secret<String>",
+            "Secret<u16>",
+            "roniker::Secret<String>",
+            "roniker::secret::Secret<u16>",
+            "Option<Secret<String>>",
+        ] {
+            for literal in [
+                format!("Secret(r\"{AGE_FIXTURE}\")"),
+                format!("r\"{AGE_FIXTURE}\""),
+                format!("{:?}", AGE_FIXTURE),
+                // Leading and trailing whitespace, which the reader trims.
+                format!("Secret(r\"\n{AGE_FIXTURE}\n\")"),
+            ] {
+                let found = secret_diagnostics(type_name, &literal);
+                assert!(
+                    found.is_empty(),
+                    "{literal} is a valid {type_name}, got {found:?}"
+                );
+            }
+        }
+    }
+
+    /// `encrypt` is what the *Encrypt secret* action will write, so whatever
+    /// it produces, post-quantum recipients included, must come back clean.
+    #[cfg(feature = "secrets")]
+    #[test]
+    fn test_secret_from_encrypt_is_accepted() {
+        let identity = age::pq::Identity::generate();
+        let recipient = identity.to_public().to_string();
+        for plaintext in [&b"hunter2"[..], &[b'x'; 200][..]] {
+            let ciphertext = crate::secret::encrypt(plaintext, &[&recipient]).unwrap();
+            let found = secret_diagnostics("Secret", &format!("Secret(r\"{ciphertext}\")"));
+            assert!(found.is_empty(), "{ciphertext} got {found:?}");
+        }
+    }
+
+    /// A value that isn't a ciphertext is the plaintext the user typed. The
+    /// application can't read it yet, so it is flagged — as a warning, since
+    /// this is the state a secret starts out in before it is encrypted.
+    #[test]
+    fn test_plaintext_secret_is_a_warning() {
+        for (type_name, literal) in [
+            ("Secret", r#""hunter2""#),
+            ("Secret<String>", r#"Secret("hunter2")"#),
+            ("Secret<String>", r#"r"hunter2""#),
+            ("Secret<u16>", "8080"),
+            ("Secret<bool>", "true"),
+            ("Option<Secret<String>>", r#"Some("hunter2")"#),
+            ("Vec<Secret<String>>", r#"["a"]"#),
+        ] {
+            let found = secret_diagnostics(type_name, literal);
+            assert!(
+                matches!(
+                    found.as_slice(),
+                    [(code, DiagnosticSeverity::WARNING, message)]
+                        if code == codes::PLAINTEXT_SECRET && message.contains("plaintext")
+                ),
+                "{literal} for {type_name} should be one plaintext warning, got {found:?}"
+            );
+        }
+    }
+
+    /// A string that opens like an armored age file but isn't one is refused by
+    /// age's reader before any key is tried, so the application can't load it.
+    #[test]
+    fn test_malformed_secret_is_a_type_mismatch() {
+        let lines: Vec<&str> = AGE_FIXTURE.lines().collect();
+        let without = |index: usize| {
+            let mut lines = lines.clone();
+            lines.remove(index);
+            lines.join("\n")
+        };
+        let replaced = |index: usize, line: &str| {
+            let mut lines = lines.clone();
+            lines[index] = line;
+            lines.join("\n")
+        };
+        let not_age = format!(
+            "{}\n{}\n{}",
+            AGE_ARMOR_BEGIN, "aGVsbG8gd29ybGQ=", AGE_ARMOR_END
+        );
+        for (armored, expected) in [
+            (without(lines.len() - 1), "doesn't end with"),
+            (format!("{AGE_ARMOR_BEGIN}\n{AGE_ARMOR_END}"), "is empty"),
+            (
+                replaced(2, "not base64!"),
+                "line 3 of the ciphertext is not base64",
+            ),
+            (
+                replaced(2, &lines[2][..60]),
+                "line 3 of the ciphertext is not 64 characters long",
+            ),
+            (replaced(6, &lines[1..3].concat()), "longer than 64"),
+            (
+                replaced(6, "fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskP"),
+                "base64 is malformed",
+            ),
+            (not_age, "not an age file"),
+        ] {
+            #[cfg(feature = "secrets")]
+            assert!(
+                age_reads(&armored).is_err(),
+                "age reads {armored:?}, which is reported as malformed"
+            );
+            let found = secret_diagnostics("Secret<String>", &format!("Secret(r\"{armored}\")"));
+            assert!(
+                matches!(
+                    found.as_slice(),
+                    [(code, DiagnosticSeverity::ERROR, message)]
+                        if code == codes::TYPE_MISMATCH
+                            && message.contains("invalid Secret<String>")
+                            && message.contains(expected)
+                ),
+                "{armored:?} should be a type-mismatch containing {expected:?}, got {found:?}"
+            );
+        }
+    }
+
+    /// Reads `armored` through age's own reader, to the end, without a key:
+    /// the framing is all that can fail before an identity is needed.
+    #[cfg(feature = "secrets")]
+    fn age_reads(armored: &str) -> std::io::Result<()> {
+        use std::io::Read;
+        let mut reader = age::armor::ArmoredReader::new(armored.as_bytes());
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        age::Decryptor::new_buffered(&bytes[..])
+            .map(|_| ())
+            .map_err(|e| std::io::Error::other(e.to_string()))
+    }
+
+    #[cfg(feature = "secrets")]
+    #[test]
+    fn test_age_reads_the_fixture() {
+        age_reads(AGE_FIXTURE).unwrap();
+    }
+
+    /// Anything but a string, a scalar typed as plaintext, or `Secret(..)`
+    /// around one is no secret at all.
+    #[test]
+    fn test_secret_of_the_wrong_shape_is_a_type_mismatch() {
+        for (literal, expected) in [
+            ("[1, 2]", "expected Secret<String>, got array"),
+            ("{\"a\": 1}", "expected Secret<String>, got map"),
+            ("()", "expected Secret<String>, got ()"),
+            ("hunter2", "got 'hunter2'"),
+            (r#"Password("x")"#, "expected Secret<String>, got Password"),
+            (
+                r#"Secret("a", "b")"#,
+                "expected 1 element for Secret, got 2",
+            ),
+            (r#"Secret(value: "x")"#, "not with named fields"),
+        ] {
+            let found = secret_diagnostics("Secret<String>", literal);
+            assert!(
+                matches!(
+                    found.as_slice(),
+                    [(code, DiagnosticSeverity::ERROR, message)]
+                        if code == codes::TYPE_MISMATCH && message.contains(expected)
+                ),
+                "{literal} should be a type-mismatch containing {expected:?}, got {found:?}"
+            );
+        }
+    }
+
+    /// A `Secret` the workspace defines itself keeps its own meaning.
+    #[test]
+    fn test_own_secret_type_is_not_roniker_s() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "Secret".to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "key".to_string(),
+                type_name: "String".to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        let type_info = single_field_type("Secret");
+        let errors: Vec<_> =
+            validate_ron_with_analyzer(r#"Cfg(n: Secret(key: "x"))"#, None, &type_info, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity != Some(DiagnosticSeverity::INFORMATION))
+                .collect();
+        assert!(errors.is_empty(), "{errors:?}");
     }
 }

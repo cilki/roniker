@@ -93,6 +93,9 @@ pub(crate) enum StdShape {
     /// A struct of fields the analyzer has no definition of. The LSP checks a
     /// value written as one by deserializing it into the real type.
     Record,
+    /// roniker's own `Secret<T>`: an age-encrypted, ASCII-armored string,
+    /// whatever `T` is, written bare or as `Secret("...")`.
+    Secret,
 }
 
 /// A standard-library type that takes no generic arguments and that the
@@ -150,9 +153,23 @@ pub(crate) fn std_type(clean: &str) -> Option<StdType> {
             StdShape::Record,
             "(secs_since_epoch: 0, nanos_since_epoch: 0)",
         ),
+        // Not `std`'s but roniker's, and just as absent from the workspace the
+        // analyzer reads. The document holds a ciphertext whatever `T` the
+        // plaintext parses into, so the argument says nothing about how it is
+        // written. The placeholder is the plaintext to be encrypted.
+        _ if is_secret_type(clean) => (StdShape::Secret, "\"\""),
         _ => return None,
     };
     Some(StdType { shape, placeholder })
+}
+
+/// Whether an already-normalized type name is roniker's `Secret`, with its
+/// default type argument or another.
+fn is_secret_type(clean: &str) -> bool {
+    clean == "Secret"
+        || clean
+            .strip_prefix("Secret<")
+            .is_some_and(|rest| rest.ends_with('>'))
 }
 
 /// The inclusive range of integers the named Rust integer type accepts, or

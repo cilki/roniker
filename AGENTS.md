@@ -23,8 +23,8 @@ a language server over stdin/stdout.
   `RONIKER_IDENTITY` (the identities themselves) or `RONIKER_IDENTITY_FILE`
   (their path), in that order. The plaintext is the bare value, parsed into `T`
   with `FromStr`, so the stock `age` CLI decrypts it to something usable as is.
-  The LSP doesn't know the type yet
-  ([#252](https://git.cilki.net/cilki/roniker/issues/252)).
+  The LSP never decrypts; it checks the value's framing and flags plaintext
+  (see [Secrets](#secrets)).
 - `examples/` holds two runnable servers, `analyze_lsp` (types parsed from
   `examples/data/config_types.rs`) and `simple_lsp` (types registered by hand).
   Each comes with its own document to open: `examples/data/example.ron` for
@@ -105,9 +105,10 @@ only when its value names nothing itself — which excludes a named struct
 (`server: ServerConfig(...)`) and a bare name such as an enum variant
 (`log_level: Info`).
 
-Only the errors carry a code. The informational type annotations are published
-as diagnostics too and carry none, so their `Information` severity is all that
-tells them apart.
+Only the errors, and the one warning (`plaintext-secret`, see
+[Secrets](#secrets)), carry a code. The informational type annotations are
+published as diagnostics too and carry none, so their `Information` severity is
+all that tells them apart.
 
 ### Hover and go-to-definition
 
@@ -197,7 +198,10 @@ Each error is tagged with a stable code so editors can filter them:
   This is about the *declaration*; a value naming a type nobody registered is
   a `type-mismatch`, as above. A standard-library type is never reported here
   — see [Standard-library types](#standard-library-types) below for the ones
-  that are understood without being registered.
+  that are understood without being registered — and neither is roniker's own
+  `Secret<T>`.
+- `plaintext-secret` - a *warning*, not an error: a `Secret<T>` field still
+  holds the plaintext it was typed as. See [Secrets](#secrets).
 
 Where a mismatch inside a `Vec` is reported depends on the element type. A
 `Vec` of structs, enums or tuples is walked element by element, so each bad
@@ -296,6 +300,38 @@ quick-fix as `Duration()`.
 Anything else in `std` is still read as a type the build script should have
 registered, and a field declared as one gets `unknown-type`. `Result<T, E>`,
 `PhantomData<T>` and the atomics are the ones most likely to come up.
+
+### Secrets
+
+roniker's own `Secret<T>` (see `src/secret.rs`) is understood without being
+registered, like the standard-library types above, under any path the crate
+names it by (`Secret`, `roniker::Secret<u16>`). Its value is an armored age
+ciphertext, written `Secret(r"-----BEGIN AGE ENCRYPTED FILE-----...")` or as
+the bare string `ron` reads under `unwrap_newtypes`, whatever `T` is: `T` is
+what the decrypted plaintext is parsed into, and says nothing about how the
+document writes it.
+
+The server never decrypts and holds no identity, so it checks only what age's
+reader checks before it needs a key:
+
+- A string that opens with `-----BEGIN AGE ENCRYPTED FILE-----` is held to the
+  armor's framing: the `-----END AGE ENCRYPTED FILE-----` line, standard padded
+  base64 in between, every line but the last exactly 64 characters, and a
+  payload that opens with age's version line. Anything off is a
+  `type-mismatch` (`invalid Secret<String>: line 3 of the ciphertext is not 64
+  characters long`). A well-framed ciphertext that no identity at hand
+  decrypts is not something the server can tell.
+- Any other string, and a number, `bool` or `char` (`port: 8080` for a
+  `Secret<u16>`), is the plaintext the user typed, which the application
+  refuses. It gets a `plaintext-secret` *warning* on the value, since this is
+  the state a secret starts out in before it is encrypted.
+- Anything else — an array, a map, `()`, a bare name, another struct's name,
+  `Secret` with named fields or more than one value — is a `type-mismatch`.
+
+Completion after the colon offers `""` for the plaintext, and *Add N required
+fields* fills a missing secret in the same way.
+
+A `Secret` of the consumer's own keeps its own meaning, as above.
 
 ### Tuples and arrays
 

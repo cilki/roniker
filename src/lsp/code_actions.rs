@@ -1115,6 +1115,8 @@ mod tests {
         assert_eq!(default_value("std::vec::Vec<String>"), "[]");
         assert_eq!(default_value("std::option::Option<u64>"), "None");
         assert_eq!(default_value("std::string::String"), "\"\"");
+        // A secret is filled in as the plaintext to encrypt, not as `Secret()`.
+        assert_eq!(default_value("roniker::Secret<u16>"), "\"\"");
         // A smart pointer is seen through to the type it wraps, qualified or
         // not.
         assert_eq!(default_value("std::boxed::Box<Server>"), "Server()");
