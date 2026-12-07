@@ -162,7 +162,10 @@ Each error is tagged with a stable code so editors can filter them:
   array or a map where a struct or an enum belongs (`expected ServerConfig,
   got integer`, `expected ServerMode, got string`), whichever way the literal
   is spelled (`0x2A`, `r"raw"`) and whichever way the field's declaration
-  spells the type, a unit variant written with parentheses (`storage: Memory()`,
+  spells the type, a value in parentheses that names no variant where an enum
+  belongs — `()`, a tuple or an unnamed struct (`expected ServerMode, got
+  ()`), since `ron` reads an enum's variant name before anything else and a
+  struct is the only one of the two written `(..)` —, a unit variant written with parentheses (`storage: Memory()`,
   with or without data inside — `ron` reads a unit variant as its bare name
   and nothing else), or a variant that declares fields written as a bare
   name (`storage: S3` for an `S3(String)` variant, which `ron` refuses for

@@ -1158,8 +1158,9 @@ fn validate_enum_node(
 ) -> Vec<Diagnostic> {
     use super::ts_utils;
 
-    // A value that names no variant — an unnamed struct, or a primitive written
-    // where the enum belongs — is left to the caller's surface type check.
+    // A value that names no variant — an unnamed struct, a tuple, `()` or a
+    // primitive written where the enum belongs — has already been reported by
+    // [`value_kind_mismatch`].
     let Some(named) = ts_utils::extract_enum_variant(node, content) else {
         return Vec::new();
     };
@@ -1258,15 +1259,34 @@ fn value_kind_mismatch(
     use super::ts_utils;
 
     let expected = type_info.written_name();
+    let is_enum = matches!(type_info.kind, TypeKind::Enum(_));
     let found = match node.kind() {
+        // An enum value is always written as the name of its variant, which
+        // `ron` reads before anything else ("Expected identifier"): RON's
+        // unnamed struct syntax `(..)`, a tuple and `()` name none, so nothing
+        // inside one is read either. A struct takes all three (see below).
+        // Left alone when the grammar couldn't parse the value, which is what
+        // a single value in parentheses does (see #203).
+        "struct" | "tuple" | "unit"
+            if is_enum
+                && !node.has_error()
+                && ts_utils::extract_enum_variant(node, content).is_none() =>
+        {
+            match node.kind() {
+                "struct" => "unnamed struct",
+                "tuple" => "tuple",
+                _ => "()",
+            }
+        }
         // `Name(..)` or a bare `Name`. RON's unnamed struct syntax, `(..)`,
-        // names nothing and leaves the type to be inferred, so it always fits.
+        // names nothing and leaves the type to be inferred, so it always fits
+        // a struct.
         "struct" | "identifier" => {
             let name = match node.kind() {
                 "struct" => ts_utils::struct_name(node, content)?,
                 _ => ts_utils::node_text(node, content)?,
             };
-            if matches!(type_info.kind, TypeKind::Enum(_)) || name == expected {
+            if is_enum || name == expected {
                 return None;
             }
             // A different name that nothing in the workspace defines is a
@@ -1288,8 +1308,9 @@ fn value_kind_mismatch(
         "string" => "string",
         "char" => "char",
         "boolean" => "bool",
-        // `()` and `(1, 2)`, which name nothing either, and whatever the
-        // grammar could not parse.
+        // `()` and `(1, 2)` written for a struct, which name nothing and are
+        // judged by the struct checks, and whatever the grammar could not
+        // parse.
         _ => return None,
     };
     Some(format!("expected {expected}, got {found}"))
@@ -6844,6 +6865,49 @@ mod tests {
                 "for {content}"
             );
         }
+    }
+
+    /// An enum value is always written with its variant's name, which `ron`
+    /// reads first ("Expected identifier"). `()`, a tuple and an unnamed
+    /// struct name no variant, and all three passed as clean. A struct takes
+    /// the unnamed spellings, so its values are left as they were.
+    #[test]
+    fn test_unnamed_value_for_an_enum_is_a_mismatch() {
+        let (config, analyzer) = named_value_fixture();
+        let errors = |content: &str, root: &TypeInfo| -> Vec<String> {
+            validate_ron_with_analyzer(content, None, root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect()
+        };
+
+        for (value, found) in [
+            ("()", "()"),
+            ("(Ephemeral, Persistent)", "tuple"),
+            (r#"(host: "h")"#, "unnamed struct"),
+        ] {
+            let content = format!(r#"Config(mode: {value}, server: Server(host: "h"))"#);
+            assert_eq!(
+                errors(&content, &config),
+                vec![format!("Type mismatch: expected Mode, got {found}")],
+                "for {content}"
+            );
+        }
+
+        let mode = analyzer.get_type_info("Mode").unwrap();
+        assert_eq!(
+            errors("()", mode),
+            vec!["Type mismatch: expected Mode, got ()".to_string()]
+        );
+
+        // A struct is still written `(..)`, and `()` for it is only missing
+        // its fields.
+        assert!(errors(r#"Config(mode: Ephemeral, server: (host: "h"))"#, &config).is_empty());
+        assert_eq!(
+            errors("Config(mode: Ephemeral, server: ())", &config),
+            vec!["Required fields: host".to_string()]
+        );
     }
 
     /// What a value written for a struct or an enum *is* comes from the parse
