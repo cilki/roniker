@@ -9,6 +9,10 @@
 //! -----END AGE ENCRYPTED FILE-----"),
 //! ```
 //!
+//! or as the bare string, `password: r"-----BEGIN AGE ...`, with or without
+//! `ron`'s `unwrap_newtypes` extension. The name in front of the parentheses
+//! isn't checked.
+//!
 //! The armor's lines may be indented to line up with the rest of the
 //! document; whitespace around each of them is ignored.
 //!
@@ -88,7 +92,13 @@ where
     T::Err: fmt::Display,
 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_newtype_struct("Secret", SecretVisitor(PhantomData))
+        // Not `deserialize_newtype_struct`: `ron` would then take only one of
+        // `Secret(r"...")` and the bare `r"..."`, depending on whether the
+        // document enables `unwrap_newtypes`, while the language server accepts
+        // (and *Encrypt secret* writes) either in any document. Read as any
+        // value, the wrapped spelling comes back as a one-element sequence and
+        // the bare one as a string.
+        deserializer.deserialize_any(SecretVisitor(PhantomData))
     }
 }
 
@@ -107,6 +117,16 @@ where
 
     fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
         let ciphertext = String::deserialize(d)?;
+        self.visit_str(&ciphertext)
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let ciphertext: String = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+        if seq.next_element::<de::IgnoredAny>()?.is_some() {
+            return Err(de::Error::invalid_length(2, &self));
+        }
         self.visit_str(&ciphertext)
     }
 
@@ -384,15 +404,57 @@ mod tests {
         assert_eq!(*config.port.expose(), 8080);
     }
 
+    /// The server accepts the ciphertext with `Secret(..)` around it and
+    /// without, and *Encrypt secret* keeps whichever the document used, so
+    /// the application has to read both — whether or not the document enables
+    /// `unwrap_newtypes`, which decides which of the two a newtype takes.
     #[test]
-    fn reads_the_ciphertext_without_the_name_under_unwrap_newtypes() {
+    fn reads_the_ciphertext_with_and_without_the_name() {
         let (identities, recipient) = keypair();
-        let ciphertext = encrypt(b"hunter2", &[&recipient]).unwrap();
+        let c = encrypt(b"hunter2", &[&recipient]).unwrap();
 
-        let secret: Secret = identities
-            .scope(|| ron::from_str(&format!("#![enable(unwrap_newtypes)]\nr\"{ciphertext}\"")))
+        for header in ["", "#![enable(unwrap_newtypes)]\n"] {
+            for value in [
+                format!("Secret(r\"{c}\")"),
+                format!("(r\"{c}\")"),
+                format!("r\"{c}\""),
+            ] {
+                let secret: Secret = identities
+                    .scope(|| ron::from_str(&format!("{header}{value}")))
+                    .unwrap_or_else(|e| panic!("{header}{value}: {e}"));
+                assert_eq!(secret.expose(), "hunter2");
+            }
+        }
+
+        #[derive(Deserialize)]
+        struct Wrapped {
+            token: Option<Secret>,
+            keys: Vec<Secret>,
+        }
+        let config: Wrapped = identities
+            .scope(|| {
+                ron::from_str(&format!(
+                    "(token: Some(r\"{c}\"), keys: [r\"{c}\", Secret(r\"{c}\")])"
+                ))
+            })
             .unwrap();
-        assert_eq!(secret.expose(), "hunter2");
+        assert_eq!(config.token.unwrap().expose(), "hunter2");
+        assert_eq!(config.keys.len(), 2);
+    }
+
+    #[test]
+    fn a_secret_holds_exactly_one_ciphertext() {
+        let (identities, recipient) = keypair();
+        let c = encrypt(b"hunter2", &[&recipient]).unwrap();
+        for value in [
+            "Secret()".to_string(),
+            format!("Secret(r\"{c}\", \"x\")"),
+            "Secret(text: \"x\")".to_string(),
+            "42".to_string(),
+        ] {
+            let read = identities.scope(|| ron::from_str::<Secret>(&value));
+            assert!(read.is_err(), "{value} was read as a secret");
+        }
     }
 
     #[test]

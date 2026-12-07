@@ -129,6 +129,8 @@ pub fn generate_encrypt_actions(
                     .map(|n| n.to_string())
                     .or_else(|_| ron::from_str::<u128>(text).map(|n| n.to_string()))
                     .ok()?,
+                // `ron` reads `1_000.5` but `f64::from_str` doesn't.
+                "float" => text.replace('_', ""),
                 _ => text.to_string(),
             };
             let armor = crate::secret::encrypt(plaintext.as_bytes(), &recipients).ok()?;
@@ -3301,6 +3303,8 @@ mod tests {
             ("Secret<String>", r#"r"raw""#, "raw", "Cfg(n: r\""),
             ("Secret<u16>", "0x1F", "31", "Cfg(n: r\""),
             ("Secret<u16>", "Secret(8080)", "8080", "Cfg(n: Secret(r\""),
+            ("Secret<f64>", "1_000.5", "1000.5", "Cfg(n: r\""),
+            ("Secret<f64>", "2.5e3", "2.5e3", "Cfg(n: r\""),
             ("Secret<bool>", "true", "true", "Cfg(n: r\""),
             ("Secret<char>", "'x'", "x", "Cfg(n: r\""),
             (
@@ -3333,33 +3337,25 @@ mod tests {
             .collect();
             assert!(left.is_empty(), "{document} still reports {left:?}");
 
+            // The application reads the document as it was left, whichever
+            // spelling the value kept, and gets back what was typed.
             #[derive(serde::Deserialize)]
-            struct Cfg {
-                n: ron::Value,
+            struct Cfg<T> {
+                n: T,
             }
-            // Pull the armor back out and decrypt it the way `Secret` does.
-            let cfg: Cfg = ron::from_str(&document).unwrap();
-            let armor = match cfg.n {
-                ron::Value::String(s) => s,
-                ron::Value::Option(Some(inner)) => match *inner {
-                    ron::Value::String(s) => s,
-                    other => panic!("{other:?}"),
-                },
-                ron::Value::Seq(values) => match &values[..] {
-                    [ron::Value::String(s)] => s.clone(),
-                    other => panic!("{other:?}"),
-                },
-                other => match other.into_rust::<(String,)>() {
-                    Ok((s,)) => s,
-                    Err(e) => panic!("{document}: {e}"),
-                },
+            let decrypted = if type_name.starts_with("Option") {
+                identities
+                    .scope(|| ron::from_str::<Cfg<Option<Secret>>>(&document))
+                    .map(|cfg| cfg.n.unwrap().into_inner())
+            } else {
+                identities
+                    .scope(|| ron::from_str::<Cfg<Secret>>(&document))
+                    .map(|cfg| cfg.n.into_inner())
             };
-            let decrypted = identities.decrypt(&armor).unwrap();
-            assert_eq!(String::from_utf8(decrypted).unwrap(), plaintext);
-            let secret: Secret<String> = identities
-                .scope(|| ron::from_str(&format!("Secret(r\"{armor}\")")))
-                .unwrap();
-            assert_eq!(secret.expose(), plaintext);
+            assert_eq!(
+                decrypted.unwrap_or_else(|e| panic!("{document}: {e}")),
+                plaintext
+            );
         }
     }
 

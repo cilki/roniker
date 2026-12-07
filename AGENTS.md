@@ -313,9 +313,11 @@ roniker's own `Secret<T>` (see `src/secret.rs`) is understood without being
 registered, like the standard-library types above, under any path the crate
 names it by (`Secret`, `roniker::Secret<u16>`). Its value is an armored age
 ciphertext, written `Secret(r"-----BEGIN AGE ENCRYPTED FILE-----...")` or as
-the bare string `ron` reads under `unwrap_newtypes`, whatever `T` is: `T` is
-what the decrypted plaintext is parsed into, and says nothing about how the
-document writes it.
+the bare string `r"-----BEGIN AGE ..."`, whatever `T` is: `T` is what the
+decrypted plaintext is parsed into, and says nothing about how the document
+writes it. `Secret` reads both spellings in any document, unlike a newtype of
+the consumer's own, which `ron` takes in only one of them depending on whether
+the document enables `unwrap_newtypes`.
 
 The server never decrypts and holds no identity, so it checks only what age's
 reader checks before it needs a key:
@@ -347,8 +349,10 @@ them and replaces it in place with the armored ciphertext as a raw string
 (`r"-----BEGIN AGE ..."`). The wrapper is kept as written, so `Secret("x")`
 stays `Secret(r"...")` and a bare `"x"` becomes a bare `r"..."`. The plaintext
 encrypted is what the application parses into `T`: a string's contents, a
-`char` on its own, a number or `bool` as it is written, and an integer in its
-decimal spelling (`0x1F` is encrypted as `31`, which `u16::from_str` reads).
+`char` on its own, a `bool` as it is written, an integer in its decimal
+spelling (`0x1F` is encrypted as `31`, which `u16::from_str` reads), and a
+float as written less the digit separators `f64::from_str` refuses (`1_000.5`
+is encrypted as `1000.5`).
 age refuses to mix post-quantum and classic recipients in one file, and a
 recipient that doesn't parse fails the whole encryption. Either way the action
 is quietly not offered, because the server has nowhere else to say so. There
