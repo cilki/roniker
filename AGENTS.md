@@ -16,6 +16,15 @@ a language server over stdin/stdout.
   `diagnostics.rs`, `code_actions.rs`, `format.rs`, `navigation.rs` and
   `symbols.rs`, with tree-sitter helpers in `tree_sitter_parser.rs`,
   `ts_utils.rs` and `type_utils.rs`.
+- `src/secret.rs` (`secrets` feature) is the one piece the application itself
+  links against at runtime: `Secret<T>`, a field type whose RON value is an
+  age-encrypted, ASCII-armored string (`Secret(r"-----BEGIN AGE ...")`),
+  decrypted on deserialization with the identities of an `Identities::scope`,
+  `RONIKER_IDENTITY` (the identities themselves) or `RONIKER_IDENTITY_FILE`
+  (their path), in that order. The plaintext is the bare value, parsed into `T`
+  with `FromStr`, so the stock `age` CLI decrypts it to something usable as is.
+  The LSP doesn't know the type yet
+  ([#252](https://git.cilki.net/cilki/roniker/issues/252)).
 - `examples/` holds two runnable servers, `analyze_lsp` (types parsed from
   `examples/data/config_types.rs`) and `simple_lsp` (types registered by hand).
   Each comes with its own document to open: `examples/data/example.ron` for

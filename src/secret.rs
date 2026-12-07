@@ -1,0 +1,422 @@
+//! Encrypted values in a RON document.
+//!
+//! A field declared as [`Secret<T>`] is written in the document as an
+//! [age](https://age-encryption.org)-encrypted, ASCII-armored string:
+//!
+//! ```ron
+//! password: Secret(r"-----BEGIN AGE ENCRYPTED FILE-----
+//! YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBC...
+//! -----END AGE ENCRYPTED FILE-----"),
+//! ```
+//!
+//! Deserializing it decrypts the string and parses the plaintext into `T`
+//! with [`FromStr`], so the application gets the plain value without
+//! decrypting anything itself. The ciphertext is a regular age file, so the
+//! stock `age`/`rage` CLI (or agenix) decrypts it too:
+//! `age --decrypt -i key.txt` prints the plaintext, with no quotes around it.
+//!
+//! The identities that decrypt it come, in order of preference, from:
+//!
+//! 1. an [`Identities::scope`] the deserialization runs in,
+//! 2. the `RONIKER_IDENTITY` environment variable, holding the identities
+//!    themselves (the contents of an age identity file, or an unencrypted SSH
+//!    private key),
+//! 3. the `RONIKER_IDENTITY_FILE` environment variable, holding the path of
+//!    such a file.
+//!
+//! When none of them is set, deserializing a `Secret` fails.
+//!
+//! [`encrypt`] produces the ciphertext for a plaintext and a list of
+//! recipients.
+
+use std::cell::RefCell;
+use std::fmt;
+use std::io::{self, BufRead, Read, Write};
+use std::marker::PhantomData;
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use age::armor::{ArmoredReader, ArmoredWriter, Format};
+use serde::de::{self, Deserialize, Deserializer, Visitor};
+
+/// The environment variable holding the identities that decrypt a [`Secret`].
+pub const IDENTITY_VAR: &str = "RONIKER_IDENTITY";
+
+/// The environment variable holding the path of a file of identities that
+/// decrypt a [`Secret`].
+pub const IDENTITY_FILE_VAR: &str = "RONIKER_IDENTITY_FILE";
+
+/// A value that the document holds encrypted, decrypted on deserialization.
+///
+/// See the [module documentation](self) for the format and where the
+/// decryption key comes from. Its `Debug` output never shows the value, and it
+/// deliberately doesn't implement `Serialize`, so it can't be written back out
+/// in plaintext by accident.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Secret<T = String>(T);
+
+impl<T> Secret<T> {
+    /// Wraps an already decrypted value.
+    pub fn new(value: T) -> Self {
+        Secret(value)
+    }
+
+    /// The decrypted value.
+    pub fn expose(&self) -> &T {
+        &self.0
+    }
+
+    /// Unwraps the decrypted value.
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> fmt::Debug for Secret<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+impl<'de, T> Deserialize<'de> for Secret<T>
+where
+    T: FromStr,
+    T::Err: fmt::Display,
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_newtype_struct("Secret", SecretVisitor(PhantomData))
+    }
+}
+
+struct SecretVisitor<T>(PhantomData<T>);
+
+impl<'de, T> Visitor<'de> for SecretVisitor<T>
+where
+    T: FromStr,
+    T::Err: fmt::Display,
+{
+    type Value = Secret<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an age-encrypted, armored string")
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        let ciphertext = String::deserialize(d)?;
+        self.visit_str(&ciphertext)
+    }
+
+    fn visit_str<E: de::Error>(self, ciphertext: &str) -> Result<Self::Value, E> {
+        let plaintext = decrypt(ciphertext).map_err(E::custom)?;
+        let plaintext = std::str::from_utf8(&plaintext)
+            .map_err(|_| E::custom("decrypted secret is not valid UTF-8"))?;
+        plaintext
+            .parse()
+            .map(Secret)
+            .map_err(|e| E::custom(format_args!("invalid decrypted secret: {e}")))
+    }
+}
+
+type BoxedIdentity = Box<dyn age::Identity + Send + Sync>;
+
+/// A set of identities (private keys) that can decrypt a [`Secret`].
+#[derive(Clone)]
+pub struct Identities(Arc<Vec<BoxedIdentity>>);
+
+thread_local! {
+    static SCOPED: RefCell<Option<Identities>> = const { RefCell::new(None) };
+}
+
+impl Identities {
+    /// Parses identities from the contents of an age identity file (one
+    /// `AGE-SECRET-KEY-...` per line, `#` comments allowed) or from an
+    /// unencrypted SSH private key.
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        Self::from_reader(text.as_bytes(), None)
+    }
+
+    /// Reads identities from a file, in either of the formats [`Self::parse`]
+    /// accepts.
+    pub fn from_file(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let path = path.as_ref();
+        let data = std::fs::read(path)
+            .map_err(|e| anyhow::anyhow!("reading identity file {}: {e}", path.display()))?;
+        Self::from_reader(&data[..], Some(path.display().to_string()))
+    }
+
+    /// The identities named by the `RONIKER_IDENTITY` or
+    /// `RONIKER_IDENTITY_FILE` environment variable, or `None` when neither is
+    /// set.
+    pub fn from_env() -> anyhow::Result<Option<Self>> {
+        if let Some(text) = std::env::var_os(IDENTITY_VAR) {
+            let text = text
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{IDENTITY_VAR} is not valid UTF-8"))?;
+            return Self::parse(&text).map(Some);
+        }
+        if let Some(path) = std::env::var_os(IDENTITY_FILE_VAR) {
+            return Self::from_file(path).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn from_reader(data: &[u8], filename: Option<String>) -> anyhow::Result<Self> {
+        let name = || filename.clone().unwrap_or_else(|| "identity".to_string());
+        let is_ssh = data
+            .lines()
+            .map_while(Result::ok)
+            .find(|line| !line.trim().is_empty())
+            .is_some_and(|line| line.trim_start().starts_with("-----BEGIN"));
+
+        let identities: Vec<BoxedIdentity> = if is_ssh {
+            match age::ssh::Identity::from_buffer(data, filename.clone())? {
+                age::ssh::Identity::Unencrypted(key) => {
+                    vec![Box::new(age::ssh::Identity::Unencrypted(key))]
+                }
+                age::ssh::Identity::Encrypted(_) => anyhow::bail!(
+                    "{} is a passphrase-protected SSH key, which can't be used to decrypt secrets",
+                    name()
+                ),
+                age::ssh::Identity::Unsupported(_) => {
+                    anyhow::bail!("{} is an SSH key of a type age doesn't support", name())
+                }
+            }
+        } else {
+            age::IdentityFile::from_buffer(data)?
+                .into_identities()
+                .map_err(|e| anyhow::anyhow!("{}: {e}", name()))?
+        };
+
+        if identities.is_empty() {
+            anyhow::bail!("{} holds no identities", name());
+        }
+        Ok(Identities(Arc::new(identities)))
+    }
+
+    /// Runs `f` with these identities decrypting every [`Secret`] it
+    /// deserializes on the current thread, in preference to the environment.
+    pub fn scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<Identities>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SCOPED.with(|s| *s.borrow_mut() = self.0.take());
+            }
+        }
+
+        let _restore = Restore(SCOPED.with(|s| s.borrow_mut().replace(self.clone())));
+        f()
+    }
+
+    /// Decrypts an armored age ciphertext with these identities.
+    pub fn decrypt(&self, ciphertext: &str) -> anyhow::Result<Vec<u8>> {
+        let decryptor =
+            age::Decryptor::new_buffered(ArmoredReader::new(ciphertext.trim().as_bytes()))
+                .map_err(|e| anyhow::anyhow!("invalid secret: {e}"))?;
+        let mut reader = decryptor
+            .decrypt(self.0.iter().map(|i| i.as_ref() as &dyn age::Identity))
+            .map_err(|e| anyhow::anyhow!("failed to decrypt secret: {e}"))?;
+        let mut plaintext = vec![];
+        reader
+            .read_to_end(&mut plaintext)
+            .map_err(|e| anyhow::anyhow!("failed to decrypt secret: {e}"))?;
+        Ok(plaintext)
+    }
+}
+
+/// Decrypts an armored age ciphertext with the identities in scope, or else
+/// those from the environment.
+fn decrypt(ciphertext: &str) -> anyhow::Result<Vec<u8>> {
+    let identities = match SCOPED.with(|s| s.borrow().clone()) {
+        Some(identities) => identities,
+        None => Identities::from_env()?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "no identity to decrypt the secret with: set {IDENTITY_VAR} or {IDENTITY_FILE_VAR}"
+            )
+        })?,
+    };
+    identities.decrypt(ciphertext)
+}
+
+/// Encrypts `plaintext` to every one of `recipients`, returning the armored
+/// ciphertext a [`Secret`] is written as.
+///
+/// A recipient is an age public key (`age1...`, `age1pq1...`) or an SSH public
+/// key (`ssh-ed25519 ...`, `ssh-rsa ...`). age refuses to mix post-quantum and
+/// classic recipients in one file.
+pub fn encrypt(plaintext: &[u8], recipients: &[&str]) -> anyhow::Result<String> {
+    let recipients = recipients
+        .iter()
+        .map(|r| parse_recipient(r))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if recipients.is_empty() {
+        anyhow::bail!("a secret needs at least one recipient");
+    }
+
+    let encryptor = age::Encryptor::with_recipients(
+        recipients.iter().map(|r| r.as_ref() as &dyn age::Recipient),
+    )?;
+    let mut armored = vec![];
+    let mut writer = encryptor.wrap_output(ArmoredWriter::wrap_output(
+        &mut armored,
+        Format::AsciiArmor,
+    )?)?;
+    writer.write_all(plaintext)?;
+    writer.finish().and_then(|armor| armor.finish())?;
+    String::from_utf8(armored).map_err(|_| io::Error::other("armor is not UTF-8").into())
+}
+
+#[allow(deprecated)] // Classic and SSH recipients are deprecated for new keys, not removed.
+fn parse_recipient(recipient: &str) -> anyhow::Result<Box<dyn age::Recipient + Send>> {
+    let recipient = recipient.trim();
+    if let Ok(r) = recipient.parse::<age::pq::Recipient>() {
+        return Ok(Box::new(r));
+    }
+    if let Ok(r) = recipient.parse::<age::x25519::Recipient>() {
+        return Ok(Box::new(r));
+    }
+    if let Ok(r) = recipient.parse::<age::ssh::Recipient>() {
+        return Ok(Box::new(r));
+    }
+    anyhow::bail!("invalid recipient: {recipient}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use age::secrecy::ExposeSecret;
+    use serde::Deserialize;
+
+    fn keypair() -> (Identities, String) {
+        let identity = age::pq::Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let identities = Identities::parse(identity.to_string().expose_secret()).unwrap();
+        (identities, recipient)
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Config {
+        user: String,
+        password: Secret,
+        port: Secret<u16>,
+    }
+
+    fn document(password: &str, port: &str) -> String {
+        format!(
+            "Config(user: \"admin\", password: Secret(r\"{password}\"), port: Secret(r\"{port}\"))"
+        )
+    }
+
+    #[test]
+    fn round_trips_through_a_ron_document() {
+        let (identities, recipient) = keypair();
+        let password = encrypt(b"hunter2", &[&recipient]).unwrap();
+        let port = encrypt(b"8080", &[&recipient]).unwrap();
+        assert!(password.starts_with("-----BEGIN AGE ENCRYPTED FILE-----"));
+
+        let config: Config = identities
+            .scope(|| ron::from_str(&document(&password, &port)))
+            .unwrap();
+        assert_eq!(config.user, "admin");
+        assert_eq!(config.password.expose(), "hunter2");
+        assert_eq!(*config.port.expose(), 8080);
+    }
+
+    #[test]
+    fn reads_the_ciphertext_without_the_name_under_unwrap_newtypes() {
+        let (identities, recipient) = keypair();
+        let ciphertext = encrypt(b"hunter2", &[&recipient]).unwrap();
+
+        let secret: Secret = identities
+            .scope(|| ron::from_str(&format!("#![enable(unwrap_newtypes)]\nr\"{ciphertext}\"")))
+            .unwrap();
+        assert_eq!(secret.expose(), "hunter2");
+    }
+
+    #[test]
+    fn any_of_several_recipients_decrypts() {
+        let (first, first_recipient) = keypair();
+        let (second, second_recipient) = keypair();
+        let ciphertext = encrypt(b"shared", &[&first_recipient, &second_recipient]).unwrap();
+
+        for identities in [first, second] {
+            assert_eq!(identities.decrypt(&ciphertext).unwrap(), b"shared");
+        }
+    }
+
+    #[test]
+    fn the_wrong_identity_is_an_error() {
+        let (_, recipient) = keypair();
+        let (wrong, _) = keypair();
+        let ciphertext = encrypt(b"hunter2", &[&recipient]).unwrap();
+
+        let err = wrong
+            .scope(|| ron::from_str::<Config>(&document(&ciphertext, &ciphertext)))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to decrypt secret"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn plaintext_is_not_accepted_as_a_secret() {
+        let (identities, _) = keypair();
+        let err = identities
+            .scope(|| ron::from_str::<Secret>("Secret(\"hunter2\")"))
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid secret"), "{err}");
+    }
+
+    #[test]
+    fn a_plaintext_that_does_not_parse_is_an_error() {
+        let (identities, recipient) = keypair();
+        let ciphertext = encrypt(b"not a port", &[&recipient]).unwrap();
+        let err = identities
+            .scope(|| ron::from_str::<Secret<u16>>(&format!("Secret(r\"{ciphertext}\")")))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid decrypted secret"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_scope_is_restored_afterwards() {
+        let (outer, recipient) = keypair();
+        let (inner, _) = keypair();
+        let ciphertext = encrypt(b"hunter2", &[&recipient]).unwrap();
+        let read = || ron::from_str::<Secret>(&format!("Secret(r\"{ciphertext}\")"));
+
+        outer.scope(|| {
+            assert!(inner.scope(read).is_err());
+            assert_eq!(read().unwrap().expose(), "hunter2");
+        });
+    }
+
+    #[test]
+    fn decrypts_with_an_ssh_key() {
+        // An unencrypted ed25519 key from age's own test suite.
+        const SSH_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACB7Ci6nqZYaVvrjm8+XbzII89TsXzP111AflR7WeorBjQAAAJCfEwtqnxML
+agAAAAtzc2gtZWQyNTUxOQAAACB7Ci6nqZYaVvrjm8+XbzII89TsXzP111AflR7WeorBjQ
+AAAEADBJvjZT8X6JRJI8xVq/1aU8nMVgOtVnmdwqWwrSlXG3sKLqeplhpW+uObz5dvMgjz
+1OxfM/XXUB+VHtZ6isGNAAAADHN0cjRkQGNhcmJvbgE=
+-----END OPENSSH PRIVATE KEY-----";
+        const SSH_PUB: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHsKLqeplhpW+uObz5dvMgjz1OxfM/XXUB+VHtZ6isGN";
+
+        let identities = Identities::parse(SSH_KEY).unwrap();
+        let ciphertext = encrypt(b"hunter2", &[SSH_PUB]).unwrap();
+        assert_eq!(identities.decrypt(&ciphertext).unwrap(), b"hunter2");
+    }
+
+    #[test]
+    fn debug_output_hides_the_value() {
+        assert_eq!(
+            format!("{:?}", Secret::new("hunter2")),
+            "Secret(<redacted>)"
+        );
+    }
+}
