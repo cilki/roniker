@@ -4349,8 +4349,8 @@ mod tests {
         }
     }
 
-    /// A field declared through a type alias is validated as the type the
-    /// alias stands for. It used to be an `unknown-type` on a correct document,
+    /// A field declared through a type alias — a generic one included — is
+    /// validated as the type the alias stands for. It used to be an `unknown-type` on a correct document,
     /// and nothing written for it — a string for an aliased `u16`, a number for
     /// a `String` inside an aliased struct — was ever reported.
     #[cfg(feature = "analyze")]
@@ -4365,6 +4365,7 @@ mod tests {
                     pub port: Port,
                     pub server: Srv,
                     pub names: Names,
+                    pub by_name: ByName<Srv>,
                 }
 
                 pub struct Server {
@@ -4374,6 +4375,7 @@ mod tests {
                 pub type Port = u16;
                 pub type Srv = Server;
                 pub type Names = Vec<String>;
+                pub type ByName<V> = std::collections::HashMap<String, V>;
                 "#,
             )
             .unwrap();
@@ -4392,13 +4394,18 @@ mod tests {
 
         let empty: Vec<String> = Vec::new();
         assert_eq!(
-            errors(r#"Config(port: 1, server: Server(host: "h"), names: ["a"])"#),
+            errors(
+                r#"Config(port: 1, server: Server(host: "h"), names: ["a"], by_name: {"a": (host: "h")})"#
+            ),
             empty
         );
         assert_eq!(
-            errors(r#"Config(port: "x", server: Server(host: 1), names: [2])"#),
+            errors(
+                r#"Config(port: "x", server: Server(host: 1), names: [2], by_name: {"a": (host: 3)})"#
+            ),
             [
                 "Type mismatch: expected u16, got string",
+                "Type mismatch: expected String, got number",
                 "Type mismatch: expected String, got number",
                 "Type mismatch: expected String, got number",
             ]

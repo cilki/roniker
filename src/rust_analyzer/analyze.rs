@@ -148,7 +148,10 @@ impl RustAnalyzer {
                     ))
                 }
                 Item::Type(item) if cfg.keeps(&item.attrs) => self.add_type_alias(
-                    &qualified_name(module_prefix, &item.ident.to_string()),
+                    &generic_alias_name(
+                        &qualified_name(module_prefix, &item.ident.to_string()),
+                        &item.generics,
+                    ),
                     &Scope::new(module_prefix, None, &names).type_name(&item.ty),
                 ),
                 // Recurse into inline modules, extending the module path.
@@ -383,6 +386,28 @@ fn qualified_name(module_prefix: &str, name: &str) -> String {
         name.to_string()
     } else {
         format!("{}::{}", module_prefix, name)
+    }
+}
+
+/// The name a type alias is registered under: its path, followed for a generic
+/// alias by its type and const parameters in angle brackets
+/// (`crate::ByName<V>`), which is how [`RustAnalyzer::add_type_alias`] learns
+/// what to substitute the arguments of a use (`ByName<u8>`) for. Lifetime
+/// parameters are left out, since the arguments they would pair with are
+/// stripped from a declared type before it is read.
+fn generic_alias_name(name: &str, generics: &syn::Generics) -> String {
+    let params: Vec<String> = generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            syn::GenericParam::Type(param) => Some(param.ident.to_string()),
+            syn::GenericParam::Const(param) => Some(param.ident.to_string()),
+            syn::GenericParam::Lifetime(_) => None,
+        })
+        .collect();
+    match params.is_empty() {
+        true => name.to_string(),
+        false => format!("{name}<{}>", params.join(", ")),
     }
 }
 
@@ -1520,7 +1545,8 @@ mod tests {
     /// spelling, so `port: Port` for `type Port = u16` was an `unknown-type`
     /// with nothing written for it checked. Aliases declared after the struct,
     /// chained through each other, wrapped, inside a module or reached through
-    /// a tail of their path all count; a generic alias is left as written.
+    /// a tail of their path all count, and so does a generic alias, with its
+    /// arguments put in place of its parameters.
     #[test]
     fn test_type_alias_expanded_in_field_types() {
         let mut analyzer = RustAnalyzer::new();
@@ -1538,6 +1564,10 @@ mod tests {
                     pub tls: net::Cert,
                     pub pair: Pair<u8>,
                     pub qualified: crate::config::Port,
+                    pub by_name: ByName<Port>,
+                    pub nested: Option<Pair<ByName<Srv>>>,
+                    pub borrowed: Text<'static, Port>,
+                    pub unmatched: Pair<u8, u8>,
                 }
 
                 pub enum Mode {
@@ -1549,6 +1579,8 @@ mod tests {
                 pub type Name = String;
                 pub type Srv = Server;
                 pub type Pair<T> = (T, T);
+                pub type ByName<V> = std::collections::HashMap<Name, V>;
+                pub type Text<'a, T> = (std::borrow::Cow<'a, str>, T);
 
                 pub struct Server {
                     pub host: Name,
@@ -1581,21 +1613,26 @@ mod tests {
                 "Vec<String>",
                 "crate::config::Server",
                 "std::path::PathBuf",
-                "crate::config::Pair<u8>",
+                "(u8, u8)",
                 "u16",
+                "std::collections::HashMap<String, u16>",
+                "Option<(std::collections::HashMap<String, crate::config::Server>, std::collections::HashMap<String, crate::config::Server>)>",
+                "(std::borrow::Cow<'a, str>, u16)",
+                "crate::config::Pair<u8, u8>",
             ]
         );
         assert_eq!(field_types("crate::config::Mode"), ["u16", "String"]);
         assert_eq!(field_types("crate::config::Server"), ["String"]);
 
         // Nothing declared through an alias is left for the build-script check
-        // to report, apart from the generic alias it can't see through.
+        // to report, apart from the use with more arguments than the alias has
+        // parameters.
         let unknown: Vec<_> = analyzer
             .validate_field_types()
             .into_iter()
             .map(|(_, field, _)| field)
             .collect();
-        assert_eq!(unknown, ["pair"]);
+        assert_eq!(unknown, ["unmatched"]);
     }
 
     /// A field type written relative to where it is declared — `self::`,

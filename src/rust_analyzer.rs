@@ -909,11 +909,15 @@ impl RustAnalyzer {
     /// `Option<Port>`, `Vec<Port>`). That holds for the types registered before
     /// the alias as well as after it, so the order a build script adds its
     /// files in doesn't matter. A field names an alias the way it names a type,
-    /// so the alias resolves under any `::`-delimited tail of its path. Generic
-    /// aliases (`type Pair<T> = (T, T)`) are not expanded.
+    /// so the alias resolves under any `::`-delimited tail of its path.
+    ///
+    /// A generic alias is registered with its type and const parameters after
+    /// its name, as `add_type_alias("crate::Pair<T>", "(T, T)")` for
+    /// `type Pair<T> = (T, T)`, and a field declared `Pair<u8>` then reads as
+    /// `(u8, u8)`. Lifetime parameters are left out of the list.
     ///
     /// # Arguments
-    /// * `alias` - The alias name (e.g., "crate::MyAlias")
+    /// * `alias` - The alias name (e.g., "crate::MyAlias", "crate::Pair<T>")
     /// * `target` - The target type (e.g., "crate::SomeType")
     pub fn add_type_alias(&mut self, alias: &str, target: &str) {
         self.type_aliases
@@ -1199,8 +1203,12 @@ fn expand_field_aliases(type_info: &mut TypeInfo, aliases: &HashMap<String, Stri
 /// declared through an alias was unrecognisable to every one of those checks
 /// and got `unknown-type`, while what was written for it went unchecked.
 ///
-/// A path followed by `<` is left alone: that is a generic alias, whose
-/// parameters would have to be substituted into the target.
+/// A path followed by `<` names a generic alias, registered with its
+/// parameters (`crate::ByName<V>`): its arguments are substituted for the
+/// parameters in the target, so `ByName<u8>` for
+/// `type ByName<V> = HashMap<String, V>` reads as `HashMap<String, u8>`. One
+/// that matches no generic alias of as many parameters is left as written, and
+/// only its arguments are expanded.
 fn expand_type_aliases(
     type_name: &str,
     aliases: &HashMap<String, String>,
@@ -1209,7 +1217,6 @@ fn expand_type_aliases(
     if depth == 0 {
         return None;
     }
-    let is_path_char = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
 
     let mut out = String::with_capacity(type_name.len());
     let mut changed = false;
@@ -1223,13 +1230,22 @@ fn expand_type_aliases(
         let (path, after) = after_start.split_at(end);
         rest = after;
 
-        let generic = after.trim_start().starts_with('<');
-        match lookup_alias(path, aliases).filter(|_| !generic) {
+        let target = match generic_arguments(after) {
+            Some((arguments, past)) => {
+                let target = instantiate_generic_alias(path, &arguments, aliases);
+                if target.is_some() {
+                    rest = past;
+                }
+                target.map(Cow::Owned)
+            }
+            None => lookup_alias(path, aliases).map(Cow::Borrowed),
+        };
+        match target {
             Some(target) => {
                 changed = true;
-                match expand_type_aliases(target, aliases, depth - 1) {
+                match expand_type_aliases(&target, aliases, depth - 1) {
                     Some(expanded) => out.push_str(&expanded),
-                    None => out.push_str(target),
+                    None => out.push_str(&target),
                 }
             }
             None => out.push_str(path),
@@ -1237,6 +1253,95 @@ fn expand_type_aliases(
     }
     out.push_str(rest);
     changed.then_some(out)
+}
+
+/// Whether `c` can be part of a path in a type name.
+fn is_path_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == ':'
+}
+
+/// The generic arguments `after` opens with, lifetimes dropped, and what
+/// follows their closing `>`; `None` when it doesn't open with `<`.
+fn generic_arguments(after: &str) -> Option<(Vec<String>, &str)> {
+    let list = after.trim_start().strip_prefix('<')?;
+    let mut depth = 0usize;
+    let mut arguments = Vec::new();
+    let mut start = 0;
+    for (offset, c) in list.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            '>' if depth > 0 => depth -= 1,
+            ',' if depth == 0 => {
+                arguments.push(&list[start..offset]);
+                start = offset + 1;
+            }
+            '>' => {
+                arguments.push(&list[start..offset]);
+                let arguments = arguments
+                    .into_iter()
+                    .map(|argument| strip_lifetimes(argument.trim()).trim().to_string())
+                    .filter(|argument| !argument.is_empty())
+                    .collect();
+                return Some((arguments, &list[offset + 1..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The target of the generic alias `path` names, with `arguments` put in
+/// place of its parameters; `None` when no alias registered under `path` (or a
+/// tail of its path, as in [`lookup_alias`]) takes that many parameters.
+///
+/// An alias that takes only lifetimes is registered without parameters, so a
+/// use of one whose arguments were all lifetimes falls back to the plain
+/// lookup.
+fn instantiate_generic_alias(
+    path: &str,
+    arguments: &[String],
+    aliases: &HashMap<String, String>,
+) -> Option<String> {
+    if arguments.is_empty() {
+        return lookup_alias(path, aliases).map(str::to_string);
+    }
+    let path = path.trim_start_matches("::");
+    if path.is_empty() {
+        return None;
+    }
+    let (params, target) = aliases
+        .iter()
+        .filter_map(|(alias, target)| {
+            let (name, params) = alias.strip_suffix('>')?.split_once('<')?;
+            let matches = name == path
+                || name
+                    .strip_suffix(path)
+                    .is_some_and(|prefix| prefix.ends_with("::"));
+            let params: Vec<&str> = params.split(',').map(str::trim).collect();
+            (matches && params.len() == arguments.len()).then_some((name, params, target))
+        })
+        // Two aliases sharing the tail resolve to the same one every time.
+        .min_by_key(|(name, _, _)| *name)
+        .map(|(_, params, target)| (params, target))?;
+
+    let mut out = String::with_capacity(target.len());
+    let mut rest = target.as_str();
+    while let Some(start) = rest.find(is_path_char) {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start..];
+        let end = after_start
+            .find(|c: char| !is_path_char(c))
+            .unwrap_or(after_start.len());
+        let token = &after_start[..end];
+        match params.iter().position(|param| *param == token) {
+            Some(index) => out.push_str(&arguments[index]),
+            None => out.push_str(token),
+        }
+        rest = &after_start[end..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// The target of the alias `path` names: the alias registered under exactly
@@ -1767,6 +1872,52 @@ mod tests {
                 .get_type_info("crate::Alias")
                 .map(|t| t.name.as_str()),
             Some("crate::config::Target")
+        );
+    }
+
+    /// A generic alias registered with its parameters has a use's arguments
+    /// put in their place — by whole path segments only, so a `V` inside
+    /// `Vec` stays put — while a use with the wrong number of arguments, or
+    /// one naming no alias, is left alone.
+    #[test]
+    fn test_generic_alias_instantiated_with_its_arguments() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type_alias("crate::ByName<V>", "HashMap<String, Vec<V>>");
+        analyzer.add_type_alias("crate::Pair<A, B>", "(A, B)");
+        analyzer.add_type(TypeInfo {
+            name: "crate::Config".to_string(),
+            kind: TypeKind::Struct(
+                [
+                    "ByName<u8>",
+                    "Option<crate::ByName<Pair<u8, Vec<(u8, u16)>>>>",
+                    "Pair<u8>",
+                    "Other<u8>",
+                ]
+                .into_iter()
+                .map(|type_name| FieldInfo {
+                    type_name: type_name.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ),
+            ..Default::default()
+        });
+
+        let TypeKind::Struct(fields) = &analyzer.get_type_info("crate::Config").unwrap().kind
+        else {
+            panic!("struct");
+        };
+        assert_eq!(
+            fields
+                .iter()
+                .map(|f| f.type_name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "HashMap<String, Vec<u8>>",
+                "Option<HashMap<String, Vec<(u8, Vec<(u8, u16)>)>>>",
+                "Pair<u8>",
+                "Other<u8>",
+            ]
         );
     }
 }
