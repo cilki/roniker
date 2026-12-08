@@ -1,5 +1,5 @@
 //! Navigation through nested RON type contexts.
-use super::tree_sitter_parser::TypeContext;
+use super::tree_sitter_parser::{Step, TypeContext};
 use super::type_utils::{
     array_element_type, map_entry_types, normalize_type, single_value_wrapped_type,
     tuple_element_types,
@@ -49,7 +49,9 @@ pub fn step_type_context<'a>(
         // Written for no field, it is in a position of `info` itself: a tuple
         // struct's, or that of the tuple variant the value around it names.
         (None, None) => {
-            let (first, rest) = context.positions.split_first()?;
+            let (Step::Position(first), rest) = context.positions.split_first()? else {
+                return None;
+            };
             let variant = context
                 .payload_of
                 .as_deref()
@@ -66,10 +68,11 @@ pub fn step_type_context<'a>(
 }
 
 /// The type a struct value belongs to that is written in `positions` of a
-/// value declared as `type_name`, one position deeper per index: `Inner` for
+/// value declared as `type_name`, one step deeper per entry: `Inner` for
 /// position `[0]` of a `(Inner, u8)`, or of an `Option<Vec<(Inner, u8)>>`, or
-/// of a tuple struct `Pair(Inner, u8)`. With no positions it is the value's
-/// own type, as for [`field_value_type`].
+/// of a tuple struct `Pair(Inner, u8)`, and `Key` for the map key of a
+/// `HashMap<Key, u8>`. With no positions it is the value's own type, as for
+/// [`field_value_type`].
 ///
 /// An unnamed struct value written in a position used to resolve to nothing
 /// when no field was around it — the `(secs: 1, |)` of `Rate(5, (secs: 1, |))`
@@ -78,13 +81,35 @@ pub fn step_type_context<'a>(
 fn positional_value_type<'a>(
     analyzer: &'a RustAnalyzer,
     type_name: &str,
-    positions: &[usize],
+    positions: &[Step],
 ) -> Option<&'a TypeInfo> {
     let mut current = normalize_type(type_name).into_owned();
-    for &position in positions {
-        current = position_type(analyzer, &current, position)?;
+    for &step in positions {
+        current = match step {
+            Step::Position(position) => position_type(analyzer, &current, position)?,
+            Step::MapKey => map_half_type(&current, true)?,
+            Step::MapValue => map_half_type(&current, false)?,
+        };
     }
     value_type_by(&current, |name| struct_value_type(analyzer, name))
+}
+
+/// The declared type of the key (or, with `key` false, the value) of an entry in a
+/// map of `clean`, an already normalized type name, seen through the wrappers
+/// a map sits in — an `Option`, a `Box`, a `Vec`'s elements — but not through
+/// another map's values, which a step of their own accounts for.
+fn map_half_type(clean: &str, key: bool) -> Option<String> {
+    let mut current = clean.to_string();
+    for _ in 0..MAX_WRAPPER_DEPTH {
+        if let Some((key_type, value_type)) = map_entry_types(&current) {
+            let half = if key { key_type } else { value_type };
+            return Some(normalize_type(half).into_owned());
+        }
+        current = single_value_wrapped_type(&current)
+            .or_else(|| wrapped_type(&current, &ARRAY_WRAPPERS))?
+            .to_string();
+    }
+    None
 }
 
 /// The declared type of `position` in a value of `clean`, an already
@@ -311,6 +336,9 @@ mod tests {
             pair: Pair,
             tup: (Prod, u8),
             pairs: Option<Vec<Pair>>,
+            by_region: HashMap<Region, Prod>,
+            nested: HashMap<String, Option<BTreeMap<Region, Vec<Prod>>>>,
+            keyed: Vec<HashMap<(u8, Region), u8>>,
         }
         pub enum Rule { Rate(u32, Prod), Two(Prod, Region), Nested(u8, (u8, Prod)) }
         pub struct Pair(pub u8, pub Prod);
@@ -408,6 +436,37 @@ mod tests {
             ("Config(pairs: Some([(1, (region: |))]))", "crate::Prod"),
             // A field's own unnamed value is unchanged.
             ("Config(prod: (region: |))", "crate::Prod"),
+        ] {
+            assert_eq!(owner_at(document).as_deref(), Some(expected), "{document}");
+        }
+    }
+
+    /// An unnamed value written as a map key is a value of the map's key type.
+    /// A map entry added no step, so a key was taken for one of the map's
+    /// values: the `(name: ..)` key of `by_region` resolved to `Prod`, whose
+    /// fields completion then offered and rename changed.
+    #[test]
+    fn test_unnamed_value_in_a_map_key_resolves_to_the_key_type() {
+        for (document, expected) in [
+            (
+                "Config(by_region: {(name: |): (region: \"a\")})",
+                "crate::Region",
+            ),
+            (
+                "Config(by_region: {(name: \"a\"): (region: |)})",
+                "crate::Prod",
+            ),
+            // A map in another map's values, behind an `Option`.
+            (
+                "Config(nested: {\"a\": Some({(name: |): []})})",
+                "crate::Region",
+            ),
+            (
+                "Config(nested: {\"a\": Some({(name: \"b\"): [(region: |)]})})",
+                "crate::Prod",
+            ),
+            // A position of a key, in a `Vec` of maps.
+            ("Config(keyed: [{(1, (name: |)): 2}])", "crate::Region"),
         ] {
             assert_eq!(owner_at(document).as_deref(), Some(expected), "{document}");
         }

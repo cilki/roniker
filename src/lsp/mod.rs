@@ -1037,7 +1037,7 @@ impl Backend {
                             next_value += 1;
                             next_value - 1
                         });
-                    (child, place.for_child(&node, content, position))
+                    (child, place.for_child(&node, &child, content, position))
                 })
                 .collect();
             for (child, child_place) in children.into_iter().rev() {
@@ -4440,6 +4440,72 @@ Document::new(content.to_string()),
         );
         assert_eq!(edits[0].range.start.line, 3);
         assert_eq!(edits[0].new_text, "username");
+    }
+
+    /// A struct written as a map key is a value of the map's key type. The key
+    /// was taken for one of the map's values, so renaming a field of a named
+    /// key left the same field of an unnamed key alone, and renaming a field
+    /// of an unnamed key renamed the map values' field of that name instead.
+    #[tokio::test]
+    async fn test_rename_in_a_struct_written_as_a_map_key() {
+        let mut analyzer = RustAnalyzer::with_root_type("crate::Config");
+        for (name, field, type_name) in [
+            ("crate::Config", "by_key", "HashMap<Key, Val>"),
+            ("crate::Key", "a", "u8"),
+            ("crate::Val", "a", "u8"),
+        ] {
+            analyzer.add_type(TypeInfo {
+                name: name.to_string(),
+                kind: TypeKind::Struct(vec![FieldInfo {
+                    name: field.to_string(),
+                    type_name: type_name.to_string(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+        }
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+
+        // Keys on line 1, values on line 2.
+        let content =
+            "Config(by_key: {\n    Key(a: 1): (a: 1), (a: 2): Val(a: 2),\n    (a: 3): (a: 3),\n})";
+        let uri = "file:///test.ron".parse::<Uri>().unwrap();
+        backend
+            .documents
+            .write()
+            .await
+            .insert(uri.to_string(), Document::new(content.to_string()));
+        let renamed = |line: u32, character: u32| {
+            let uri = uri.clone();
+            async move {
+                let edit = backend
+                    .rename(RenameParams {
+                        text_document_position: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier { uri: uri.clone() },
+                            position: Position::new(line, character),
+                        },
+                        new_name: "b".to_string(),
+                        work_done_progress_params: Default::default(),
+                    })
+                    .await
+                    .unwrap()
+                    .expect("rename should produce an edit");
+                let mut at: Vec<_> = edit.changes.unwrap()[&uri]
+                    .iter()
+                    .map(|edit| (edit.range.start.line, edit.range.start.character))
+                    .collect();
+                at.sort();
+                at
+            }
+        };
+
+        let keys = vec![(1, 8), (1, 24), (2, 5)];
+        let values = vec![(1, 16), (1, 35), (2, 13)];
+        // From a named key, from an unnamed one, and from an unnamed value.
+        assert_eq!(renamed(1, 8).await, keys);
+        assert_eq!(renamed(1, 24).await, keys);
+        assert_eq!(renamed(2, 13).await, values);
     }
 
     /// A self-nesting type, for the rename tests that care about how the cost

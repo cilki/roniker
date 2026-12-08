@@ -1,7 +1,7 @@
 use super::ts_utils::{
-    ancestor_chain, ancestors, child_by_kind, field_name, innermost_of_kind, is_some_wrapper,
-    node_at_position, node_text, owning_field_for_children, position_to_byte_offset,
-    struct_field_names, struct_name, struct_values, tuple_elements,
+    ancestor_chain, ancestors, child_by_kind, field_name, innermost_of_kind, is_comment,
+    is_some_wrapper, node_at_position, node_text, owning_field_for_children,
+    position_to_byte_offset, struct_field_names, struct_name, struct_values, tuple_elements,
 };
 use std::collections::HashSet;
 use tower_lsp_server::ls_types::Position;
@@ -20,14 +20,15 @@ pub struct TypeContext {
     /// field — which is the case for the document's root value, and for a
     /// value written in a position of a tuple struct or a tuple variant.
     pub field_name: Option<String>,
-    /// The positions the value is written in on the way down from the value
-    /// of `field_name` — or, with no field, from the struct value around it:
-    /// `[1]` for the `(a: 1)` of `Rate(5, (a: 1))`, `[0]` for the one of
-    /// `pair: ((a: 1), 2)`, and empty for a value that is the field's value
-    /// itself. A tuple, a tuple struct and a tuple variant each add one; an
-    /// array, a map or a `Some(..)` adds none, since the type it is declared
-    /// with says what its elements are.
-    pub positions: Vec<usize>,
+    /// The steps from the value of `field_name` — or, with no field, from the
+    /// struct value around it — down to this value: `[Position(1)]` for the
+    /// `(a: 1)` of `Rate(5, (a: 1))`, `[Position(0)]` for the one of
+    /// `pair: ((a: 1), 2)`, `[MapKey]` for the one of `limits: {(a: 1): 2}`,
+    /// and empty for a value that is the field's value itself. A tuple, a tuple
+    /// struct, a tuple variant and a map entry each add one; an array or a
+    /// `Some(..)` adds none, since the type it is declared with says what its
+    /// elements are.
+    pub positions: Vec<Step>,
     /// With no `field_name` and some `positions`, the name written in front of
     /// the struct value around this one, which is what says which variant's
     /// positions they are when that value is an enum's: the `Rate` of
@@ -35,14 +36,27 @@ pub struct TypeContext {
     pub payload_of: Option<String>,
 }
 
+/// One step of [`TypeContext::positions`]: from a value to one written inside
+/// it whose type its own declared type doesn't simply wrap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// A position of a tuple, a fixed-size array, a tuple struct or a tuple
+    /// variant.
+    Position(usize),
+    /// The key of a map entry.
+    MapKey,
+    /// The value of a map entry.
+    MapValue,
+}
+
 /// Where a value sits, as a walk down the parse tree carries it from a node to
-/// that node's children: the field it is written for, and the positions
-/// between it and that field (or the struct value around it). See
+/// that node's children: the field it is written for, and the steps between
+/// it and that field (or the struct value around it). See
 /// [`TypeContext::positions`].
 #[derive(Debug, Clone, Default)]
 pub struct ValuePlace<'a> {
     pub field: Option<&'a str>,
-    pub positions: Vec<usize>,
+    pub positions: Vec<Step>,
     pub payload_of: Option<&'a str>,
 }
 
@@ -50,7 +64,18 @@ impl<'a> ValuePlace<'a> {
     /// The place of `child`, one of `node`'s children, given that `self` is
     /// `node`'s own. `position` is where `child` is among
     /// [`positional_values`] of `node`, when it is one of them.
-    pub fn for_child(&self, node: &Node, content: &'a str, position: Option<usize>) -> Self {
+    ///
+    /// A map entry's key and value used to add no step at all, so the key was
+    /// taken for a value of the map's value type: nothing inside the `(a: 1)`
+    /// of `{(a: 1): 2}` resolved, and in a map whose values are structs the
+    /// key was given their fields — to complete, to hover and to rename.
+    pub fn for_child(
+        &self,
+        node: &Node,
+        child: &Node,
+        content: &'a str,
+        position: Option<usize>,
+    ) -> Self {
         let field = owning_field_for_children(node, content, self.field);
         let mut place = if node.kind() == "field" {
             ValuePlace {
@@ -69,7 +94,19 @@ impl<'a> ValuePlace<'a> {
                 ..self.clone()
             }
         };
-        place.positions.extend(position);
+        place.positions.extend(position.map(Step::Position));
+        // The key is the entry's first value, whether or not the rest of the
+        // entry has been typed yet.
+        if node.kind() == "map_entry" && child.is_named() && !is_comment(child) {
+            let mut walk = node.walk();
+            let key = node
+                .named_children(&mut walk)
+                .find(|value| !is_comment(value) && !value.is_missing());
+            place.positions.push(match key {
+                Some(key) if key.id() == child.id() => Step::MapKey,
+                _ => Step::MapValue,
+            });
+        }
         place
     }
 }
@@ -116,12 +153,12 @@ pub fn find_type_context_at_position(
         if node.kind() == "struct" && !is_some_wrapper(node, content) {
             contexts.push(struct_type_context(node, content, &place));
         }
-        let position = chain.get(i + 1).and_then(|child| {
-            positional_values(node, content)
+        if let Some(child) = chain.get(i + 1) {
+            let position = positional_values(node, content)
                 .iter()
-                .position(|value| value.id() == child.id())
-        });
-        place = place.for_child(node, content, position);
+                .position(|value| value.id() == child.id());
+            place = place.for_child(node, child, content, position);
+        }
     }
     contexts
 }
