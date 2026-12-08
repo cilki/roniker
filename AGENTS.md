@@ -267,10 +267,11 @@ and without a word about what is inside, which `ron` never reads.
   `(secs: 0, nanos: 0)` for a `Duration`
 - *Add N required fields to `path`* for any value nested below it that the
   cursor (or selection) is in — a struct, an enum variant, an element of a
-  `Vec`, a value of a `HashMap`/`BTreeMap`, the contents of a `Some(...)`, or
-  a position of a tuple, a fixed-size array, a tuple struct or a tuple
-  variant — naming it the way the file spells it (`server.tls`, `mode::Prod`,
-  `certs[1]`, `backends["main"]`), and a position by its index the way Rust
+  `Vec`, a key or a value of a `HashMap`/`BTreeMap`, the contents of a
+  `Some(...)`, or a position of a tuple, a fixed-size array, a tuple struct or
+  a tuple variant — naming it the way the file spells it (`server.tls`,
+  `mode::Prod`, `certs[1]`, `backends["main"]`, and a key as
+  `by_key[key Key()]`), and a position by its index the way Rust
   names a tuple's fields (`pair.1`, `op::Move.1`). The fields go into that value's
   own parentheses. Only the required-field form is offered here; there is no
   *Add all* counterpart below the root

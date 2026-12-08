@@ -317,6 +317,29 @@ fn generate_missing_field_actions(
 /// comes anywhere near this.
 const MAX_NESTING: usize = 32;
 
+/// The declared key and value types of the map a value of `declared_type` is
+/// written as, seen through the wrappers the walk carries a map's type
+/// through: the `Option` of a `Some({..})`, a `Box`, or the `Vec` whose
+/// elements are maps. Not through a map's values — the walk hands each value
+/// the type of its own, so a map nested in another's values is described by
+/// its own types, not the outer map's.
+fn map_types(declared_type: &str) -> Option<(String, String)> {
+    use super::type_utils::{
+        ARRAY_WRAPPERS, map_entry_types, normalize_type, single_value_wrapped_type, wrapped_type,
+    };
+
+    let mut current = normalize_type(declared_type).into_owned();
+    for _ in 0..MAX_NESTING {
+        if let Some((key, value)) = map_entry_types(&current) {
+            return Some((key.to_string(), value.to_string()));
+        }
+        current = single_value_wrapped_type(&current)
+            .or_else(|| wrapped_type(&current, &ARRAY_WRAPPERS))?
+            .to_string();
+    }
+    None
+}
+
 /// The nested walk's immutable context: everything it needs that doesn't change
 /// as it descends.
 struct NestedWalk<'a> {
@@ -429,20 +452,38 @@ impl<'a> NestedWalk<'a> {
         }
 
         // Each value of a `HashMap<K, V>` or `BTreeMap<K, V>` is a value of `V`
-        // in its own right, the way each element of a `Vec<T>` is one of `T`:
-        // `value_type` sees through the map's declared type to `V`. The keys
-        // are left alone. The validator reports a required field missing from
-        // a map value, and without this the quick-fix for it never showed up.
+        // in its own right, the way each element of a `Vec<T>` is one of `T`,
+        // and each key one of `K`. The validator reports a required field
+        // missing from either, and without this the quick-fix for it never
+        // showed up.
         if value.kind() == "map" {
+            let entry_types = map_types(declared_type);
             for (key, entry) in ts_utils::map_entries(value) {
+                let key_text = ts_utils::node_text(&key, self.content).unwrap_or("?");
+                if let Some((key_type, _)) = &entry_types
+                    && self.touches(&key)
+                {
+                    self.walk_value(
+                        &key,
+                        key_type,
+                        &format!("{path}[key {key_text}]"),
+                        depth - 1,
+                        actions,
+                    );
+                }
                 if !self.touches(&entry) {
                     continue;
                 }
-                let key = ts_utils::node_text(&key, self.content).unwrap_or("?");
+                // Without the map's own types (a map behind a type alias, say),
+                // `value_type` still sees through the declared type to `V`.
+                let entry_type = match &entry_types {
+                    Some((_, entry_type)) => entry_type.as_str(),
+                    None => declared_type,
+                };
                 self.walk_value(
                     &entry,
-                    declared_type,
-                    &format!("{path}[{key}]"),
+                    entry_type,
+                    &format!("{path}[{key_text}]"),
                     depth - 1,
                     actions,
                 );
@@ -2555,6 +2596,51 @@ mod tests {
                 "Add 1 required field to certs[\"b\"]".to_string(),
                 "Cfg(\n    certs: {\n        \"a\": Some(Tls(cert: \"x\")),\n        \"b\": Some(Tls(cert: \"\")),\n    },\n)".to_string(),
             )]
+        );
+    }
+
+    /// Each key of a `HashMap<K, V>` is a value of `K`, and gets the quick-fix
+    /// for the `missing-required-field` the validator reports on it. The walk
+    /// left the keys alone, so a struct written as a key was the one nested
+    /// value with the diagnostic and no fix. A map in another map's values is
+    /// keyed by its own `K`, not the outer map's.
+    #[test]
+    fn test_nested_struct_walk_visits_map_keys() {
+        let (_, analyzer) = nested_struct_fixture();
+        let root = TypeInfo {
+            name: "Cfg".to_string(),
+            kind: TypeKind::Struct(vec![
+                FieldInfo {
+                    name: "pins".to_string(),
+                    type_name: "Option<BTreeMap<Tls, Tls>>".to_string(),
+                    ..Default::default()
+                },
+                FieldInfo {
+                    name: "nested".to_string(),
+                    type_name: "HashMap<String, Vec<HashMap<Tls, u8>>>".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let content = "Cfg(\n    pins: Some({(): Tls(cert: \"x\"), Tls(cert: \"y\"): ()}),\n    nested: {\"a\": [{Tls(): 1}]},\n)";
+
+        assert_eq!(
+            missing_field_actions(content, &root, &analyzer),
+            vec![
+                (
+                    "Add 1 required field to pins[key ()]".to_string(),
+                    "Cfg(\n    pins: Some({(cert: \"\"): Tls(cert: \"x\"), Tls(cert: \"y\"): ()}),\n    nested: {\"a\": [{Tls(): 1}]},\n)".to_string(),
+                ),
+                (
+                    "Add 1 required field to pins[Tls(cert: \"y\")]".to_string(),
+                    "Cfg(\n    pins: Some({(): Tls(cert: \"x\"), Tls(cert: \"y\"): (cert: \"\")}),\n    nested: {\"a\": [{Tls(): 1}]},\n)".to_string(),
+                ),
+                (
+                    "Add 1 required field to nested[\"a\"][0][key Tls()]".to_string(),
+                    "Cfg(\n    pins: Some({(): Tls(cert: \"x\"), Tls(cert: \"y\"): ()}),\n    nested: {\"a\": [{Tls(cert: \"\"): 1}]},\n)".to_string(),
+                ),
+            ]
         );
     }
 
