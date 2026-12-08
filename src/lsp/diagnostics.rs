@@ -1351,7 +1351,36 @@ fn check_declared_type(value: &Value, expected_type: &str, value_text: &str) -> 
     {
         return Some(tail);
     }
+    // `ron` parses a decimal integer too long for even a `u128` or an `i128`
+    // into a float, so the shape check below would answer "got float" for a
+    // value with no decimal point in it. Deserializing it into an integer field
+    // fails with "Integer is out of bounds", which is what to say instead, and
+    // any other field but a float one is told it got a number, as for an
+    // integer that fits.
+    if matches!(
+        value,
+        Value::Number(ron::Number::F32(_) | ron::Number::F64(_))
+    ) && is_decimal_integer(value_text.trim())
+    {
+        let clean = normalize_type(expected_type);
+        if integer_bounds(&clean).is_some() {
+            let literal = value_text.trim().trim_start_matches('+');
+            return Some(format!("{literal} is out of range for {clean}"));
+        }
+        if !matches!(clean.as_ref(), "f32" | "f64") {
+            return Some(format!("expected {clean}, got number"));
+        }
+    }
     check_type_mismatch(value, expected_type)
+}
+
+/// Whether `text` is a decimal integer literal — digits, with an optional sign
+/// and `_` separators — rather than a float or a hexadecimal, octal or binary
+/// integer.
+fn is_decimal_integer(text: &str) -> bool {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    digits.starts_with(|c: char| c.is_ascii_digit())
+        && digits.chars().all(|c| c.is_ascii_digit() || c == '_')
 }
 
 /// What is wrong with the bare name `name` written for the non-custom type
@@ -3603,6 +3632,15 @@ mod tests {
             ("u128", "-1"),
             ("NonZeroU128", "0"),
             ("i128", "170141183460469231731687303715884105728"),
+            // Past even the 128-bit range, where `ron` reads the literal as a
+            // float: still an integer out of range, not a float.
+            ("u128", "340282366920938463463374607431768211456"),
+            ("i128", "-170141183460469231731687303715884105729"),
+            ("u64", "99999999999999999999999999999999999999999"),
+            (
+                "u8",
+                "1_000_000_000_000_000_000_000_000_000_000_000_000_000",
+            ),
         ] {
             let errors = numeric_errors(type_name, literal);
             assert!(
@@ -3612,6 +3650,15 @@ mod tests {
                 "{literal} should be out of range for {type_name}, got {errors:?}"
             );
         }
+
+        // Nor is it a float where no number belongs.
+        let errors = numeric_errors("String", "340282366920938463463374607431768211456");
+        assert!(
+            errors
+                .iter()
+                .any(|m| m.contains("expected String, got number")),
+            "a long integer for a String is a number, got {errors:?}"
+        );
     }
 
     /// The boundary values themselves, and anything inside them, deserialize
@@ -3658,6 +3705,7 @@ mod tests {
             ("f64", "1"),
             ("f64", "-3"),
             ("f64", "1.5"),
+            ("f64", "340282366920938463463374607431768211456"),
         ] {
             let errors = numeric_errors(type_name, literal);
             assert!(
