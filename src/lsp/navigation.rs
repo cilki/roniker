@@ -1,8 +1,8 @@
 //! Navigation through nested RON type contexts.
 use super::tree_sitter_parser::TypeContext;
 use super::type_utils::{
-    ARRAY_WRAPPERS, map_entry_types, normalize_type, single_value_wrapped_type,
-    tuple_element_types, wrapped_type,
+    array_element_type, map_entry_types, normalize_type, single_value_wrapped_type,
+    tuple_element_types,
 };
 use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
 
@@ -104,7 +104,7 @@ pub fn position_type(analyzer: &RustAnalyzer, clean: &str, position: usize) -> O
             return Some(normalize_type(&field.type_name).into_owned());
         }
         current = single_value_wrapped_type(&current)
-            .or_else(|| wrapped_type(&current, &ARRAY_WRAPPERS))
+            .or_else(|| array_element_type(&current))
             .or_else(|| map_entry_types(&current).map(|(_, value)| value))?
             .to_string();
     }
@@ -285,7 +285,7 @@ fn value_type_by<'a>(
             return Some(info);
         }
         let inner = single_value_wrapped_type(&current)
-            .or_else(|| wrapped_type(&current, &ARRAY_WRAPPERS))
+            .or_else(|| array_element_type(&current))
             .or_else(|| map_entry_types(&current).map(|(_, value)| value))?;
         current = inner.to_string();
     }

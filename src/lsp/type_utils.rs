@@ -69,6 +69,31 @@ pub const ARRAY_WRAPPERS: [&str; 6] = [
     "BTreeSet<",
 ];
 
+/// The element type of a value RON writes as an array, `[a, b]`, when `clean`
+/// — an already-normalized type name — is one: one of the [`ARRAY_WRAPPERS`],
+/// or a slice `[T]`. serde reads a slice only through a pointer that owns it
+/// (`Box<[T]>`, and `Rc<[T]>`/`Arc<[T]>` under its `rc` feature), and reads it
+/// exactly the way it reads a `Vec<T>`: `bs: [1, 2]`, never the `(1, 2)` of a
+/// fixed-size array `[T; N]`, which is no array in this sense.
+pub fn array_element_type(clean: &str) -> Option<&str> {
+    wrapped_type(clean, &ARRAY_WRAPPERS).or_else(|| {
+        let inner = clean.strip_prefix('[')?.strip_suffix(']')?;
+        // A `;` outside any nested brackets is the length of a `[T; N]`; one
+        // inside them belongs to the element, as in a slice of arrays
+        // `[[u8;2]]`.
+        let mut depth = 0usize;
+        for character in inner.chars() {
+            match character {
+                '<' | '(' | '[' => depth += 1,
+                '>' | ')' | ']' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => return None,
+                _ => {}
+            }
+        }
+        (!inner.is_empty()).then_some(inner)
+    })
+}
+
 /// Whether an already-normalized type name starts with one of `wrappers` —
 /// i.e. is that standard-library generic, rather than a user-defined type
 /// whose name merely begins the same way (`Options`, `Vector3`).
@@ -133,11 +158,11 @@ const MAX_TUPLE_ARITY: usize = 256;
 /// RON writes a Rust tuple and a fixed-size array alike as a parenthesized
 /// tuple: a `(String, u16)` field is written `("a", 2)` and a `[u32; 3]` field
 /// `(1, 2, 3)`. Brackets belong to the sequence types — `Vec`, slices, sets —
-/// whose length the value decides rather than the type, and `ron` refuses them
-/// for either of these.
+/// whose length the value decides rather than the type (see
+/// [`array_element_type`]), and `ron` refuses them for either of these.
 ///
-/// `None` for anything else, which includes the composites with no fixed list
-/// of positions to return: a slice `[T]`, an array whose length is a const
+/// `None` for anything else, which includes a slice `[T]` and the composites
+/// with no fixed list of positions to return: an array whose length is a const
 /// generic rather than a literal, and one longer than [`MAX_TUPLE_ARITY`].
 pub fn tuple_element_types(clean: &str) -> Option<Vec<&str>> {
     if let Some(inner) = clean.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
@@ -562,6 +587,25 @@ mod tests {
         // Nor one too long to be worth enumerating.
         assert_eq!(tuple_element_types("[u8;257]"), None);
         assert_eq!(tuple_element_types("[u8;256]").map(|e| e.len()), Some(256));
+    }
+
+    /// The sequence types and a slice are written as an array; a fixed-size
+    /// array, whatever its length, is not.
+    #[test]
+    fn test_array_element_type() {
+        assert_eq!(array_element_type("Vec<u8>"), Some("u8"));
+        assert_eq!(array_element_type("BTreeSet<String>"), Some("String"));
+        assert_eq!(array_element_type("[u8]"), Some("u8"));
+        // The `;` of an element that is itself a fixed-size array is the
+        // element's.
+        assert_eq!(array_element_type("[[u8;2]]"), Some("[u8;2]"));
+        assert_eq!(array_element_type("[(u8,[u8;2])]"), Some("(u8,[u8;2])"));
+
+        assert_eq!(array_element_type("[u8;3]"), None);
+        assert_eq!(array_element_type("[u8;LEN]"), None);
+        assert_eq!(array_element_type("[[u8;2];3]"), None);
+        assert_eq!(array_element_type("(u8,u8)"), None);
+        assert_eq!(array_element_type("Box<[u8]>"), None);
     }
 
     #[test]

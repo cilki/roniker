@@ -398,9 +398,12 @@ value. Completion offers the tuple spelling with one tab stop per position, and
 the *Add N required fields* quick-fix fills the positions in from their types
 (`pair: ("", 0)`, `triple: (0, 0, 0)`).
 
-A composite with no arity for the type name to fix — a slice `[T]`, or an array
-whose length is a const generic — is still written as a tuple, but nothing
-checks how many elements it has.
+An array whose length is a const generic has no arity for the type name to
+fix: it is still written as a tuple, but nothing checks how many elements it
+has. A slice `[T]` is no array in this sense. serde reads one only through a
+pointer that owns it (`Box<[T]>`), and reads it exactly like a `Vec<T>`, so
+`[1, 2]` is the spelling and every element is checked, while `(1, 2)` is
+reported as written as a tuple.
 
 ### Formatting
 

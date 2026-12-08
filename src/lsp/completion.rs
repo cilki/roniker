@@ -1,6 +1,6 @@
 use super::tree_sitter_parser;
 use super::type_utils::{
-    ARRAY_WRAPPERS, MAP_WRAPPERS, TRANSPARENT_WRAPPERS, extract_inner_type, is_number_type,
+    MAP_WRAPPERS, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type, is_number_type,
     is_wrapped_by, map_entry_types, missing_fields, normalize_type, short_name,
     tuple_element_types, wrapped_type,
 };
@@ -88,7 +88,7 @@ impl ValueStep {
             return self.apply(inner, analyzer);
         }
         match self {
-            ValueStep::Element => wrapped_type(&clean, &ARRAY_WRAPPERS),
+            ValueStep::Element => array_element_type(&clean),
             ValueStep::Some => extract_inner_type(&clean, "Option<"),
             ValueStep::MapKey => map_entry_types(&clean).map(|(key, _)| key),
             ValueStep::MapValue => map_entry_types(&clean).map(|(_, value)| value),
@@ -1297,6 +1297,14 @@ fn generate_value_completions_by_type(
         ]
     } else if clean_type == "char" {
         vec![snippet_item("''", "Character value", "'$0'")]
+    } else if array_element_type(&clean_type).is_some() {
+        // A set and a slice are written as a sequence too, so they take the
+        // same values. Asked before the tuple branch, which would otherwise
+        // take a slice `[T]` for a fixed-size array by its brackets.
+        vec![
+            value_item("[]", "Empty vector/array", "[]"),
+            snippet_item("[...]", "Vector/array with elements", "[$0]"),
+        ]
     } else if clean_type.starts_with(['(', '[']) {
         // A tuple and a fixed-size array are both written as a parenthesized
         // list of exactly as many values as the type declares — brackets
@@ -1320,16 +1328,10 @@ fn generate_value_completions_by_type(
                         .join(", ")
                 ),
             ),
-            // An arity the type name doesn't spell out — a slice, or an array
-            // whose length is a const generic. Still a tuple in RON.
+            // An arity the type name doesn't spell out — an array whose
+            // length is a const generic. Still a tuple in RON.
             None => snippet_item("(...)", format!("{field_type} as a tuple"), "($0)"),
         }]
-    } else if is_wrapped_by(&clean_type, &ARRAY_WRAPPERS) {
-        // A set is written as a sequence too, so it takes the same values.
-        vec![
-            value_item("[]", "Empty vector/array", "[]"),
-            snippet_item("[...]", "Vector/array with elements", "[$0]"),
-        ]
     } else if is_wrapped_by(&clean_type, &MAP_WRAPPERS) {
         vec![
             value_item("{}", "Empty map", "{}"),
@@ -1933,6 +1935,15 @@ mod tests {
         // A sequence type keeps the bracket spelling.
         assert_eq!(
             completions("Vec<u8>")
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>(),
+            vec!["[]", "[...]"]
+        );
+        // And so does a slice, which `ron` reads like a `Vec` rather than as
+        // the tuple a fixed-size array is.
+        assert_eq!(
+            completions("Box<[u8]>")
                 .into_iter()
                 .map(|(label, _)| label)
                 .collect::<Vec<_>>(),

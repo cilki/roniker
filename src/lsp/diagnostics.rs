@@ -1,5 +1,5 @@
 use super::type_utils::{
-    ARRAY_WRAPPERS, MAP_WRAPPERS, TRANSPARENT_WRAPPERS, closest_name, extract_inner_type,
+    MAP_WRAPPERS, TRANSPARENT_WRAPPERS, array_element_type, closest_name, extract_inner_type,
     is_custom_type, is_identifier, is_wrapped_by, map_entry_types, missing_required_fields,
     normalize_type, single_value_wrapped_type, tuple_element_types, wrapped_type,
 };
@@ -492,7 +492,7 @@ fn tree_satisfies(node: &tree_sitter::Node, content: &str, declared: &str) -> bo
     if let Some(inner) = wrapped_type(declared, &TRANSPARENT_WRAPPERS) {
         return !is_custom_type(inner) && tree_satisfies(node, content, inner);
     }
-    if let Some(element) = wrapped_type(declared, &ARRAY_WRAPPERS) {
+    if let Some(element) = array_element_type(declared) {
         return !is_custom_type(element)
             && node.kind() == "array"
             && super::ts_utils::array_elements(node)
@@ -605,7 +605,7 @@ fn validate_nested_value<'a>(
     let unregistered =
         |inner: &str| is_custom_type(inner) && analyzer.get_type_info(inner).is_none();
 
-    if let Some(inner_type) = wrapped_type(&field_type_normalized, &ARRAY_WRAPPERS) {
+    if let Some(inner_type) = array_element_type(&field_type_normalized) {
         // A `Vec<T>` (or a `HashSet<T>`, which RON writes the same way)
         // written as an array: every element is validated against
         // `T` exactly the way a field's value is validated against the field's
@@ -1533,11 +1533,11 @@ fn check_type_mismatch(value: &Value, expected_type: &str) -> Option<String> {
                 .map(|_| format!("\"{text}\" is not a valid {display_type}"));
         }
         Value::Seq(_) => {
-            if is_wrapped_by(&clean_type, &ARRAY_WRAPPERS) {
-                // [`validate_nested_value`] walks a `Vec` or a set written as
-                // an array element by element and never falls back on this,
-                // so the `Seq` here is the tuple spelling — `(1, 2)` — which
-                // `ron` refuses for either ("Expected opening `[`").
+            if array_element_type(&clean_type).is_some() {
+                // [`validate_nested_value`] walks a `Vec`, a set or a slice
+                // written as an array element by element and never falls back
+                // on this, so the `Seq` here is the tuple spelling — `(1, 2)`
+                // — which `ron` refuses for each ("Expected opening `[`").
                 return Some(format!(
                     "{display_type} is written as an array, not a tuple"
                 ));
@@ -1545,7 +1545,7 @@ fn check_type_mismatch(value: &Value, expected_type: &str) -> Option<String> {
                 // Result variants like Ok(...) and Err(...) are serialized as tuples/arrays
                 return None;
             } else if clean_type.starts_with(['[', '(', '&']) {
-                // An array, a slice or a tuple. Where the type fixes the arity
+                // A fixed-size array or a tuple. Where the type fixes the arity
                 // — `[T; N]` and `(A, B)` — that is checked from the parse
                 // tree in [`validate_tuple_value`], which can tell RON's
                 // tuple spelling from its array spelling where a `Value`
@@ -2983,6 +2983,69 @@ mod tests {
                 "{literal} in {type_name}"
             );
         }
+    }
+
+    /// A slice — which serde reads only through an owning pointer, `Box<[T]>`
+    /// — is a sequence like a `Vec`, not a fixed-size array: `ron` wants
+    /// `[1, 2]` and refuses `(1, 2)`. Its brackets used to have it taken for
+    /// an array of unknown length, so the tuple spelling `ron` refuses passed
+    /// and the elements of the one it reads were never looked at.
+    #[test]
+    fn test_boxed_slice_is_checked_like_a_vec() {
+        for (type_name, literal, expected) in [
+            ("Box<[u32]>", "(1, 2)", "written as an array, not a tuple"),
+            ("Box<[u32]>", r#"[1, "a"]"#, "expected u32, got string"),
+            ("Box<[u8]>", "[-1]", "-1 is out of range for u8"),
+            (
+                "Option<Box<[u16]>>",
+                "Some([1, 70000])",
+                "70000 is out of range for u16",
+            ),
+            // A slice of fixed-size arrays: the `;` is the element's.
+            ("Box<[[u8; 2]]>", "[(1, 2, 3)]", "expected 2 elements"),
+        ] {
+            let errors = numeric_errors(type_name, literal);
+            assert!(
+                errors.iter().any(|m| m.contains(expected)),
+                "{literal} in {type_name} should report {expected:?}, got {errors:?}"
+            );
+        }
+
+        for (type_name, literal) in [
+            ("Box<[u32]>", "[]"),
+            ("Box<[u32]>", "[1, 2]"),
+            ("Box<[String]>", r#"["a", r"b"]"#),
+            ("Box<[[u8; 2]]>", "[(1, 2)]"),
+        ] {
+            assert_eq!(
+                numeric_errors(type_name, literal),
+                Vec::<String>::new(),
+                "{literal} in {type_name}"
+            );
+        }
+
+        // A slice of an enum is walked element by element, like a `Vec` of one.
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "Mode".to_string(),
+            kind: TypeKind::Enum(vec![EnumVariant {
+                name: "Fast".to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        let root = single_field_type("Box<[Mode]>");
+        let errors: Vec<_> =
+            validate_ron_with_analyzer("Cfg(n: [Fast, Slow])", None, &root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect();
+        assert_eq!(errors.len(), 1, "Got: {errors:?}");
+        assert!(
+            errors[0].contains("Unknown variant 'Slow'"),
+            "Got: {errors:?}"
+        );
     }
 
     /// A set of a struct or enum is walked element by element, the way a `Vec`

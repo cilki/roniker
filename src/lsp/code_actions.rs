@@ -966,8 +966,7 @@ fn generate_default_value(type_name: &str, analyzer: &RustAnalyzer) -> String {
 
 fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth: usize) -> String {
     use super::type_utils::{
-        ARRAY_WRAPPERS, MAP_WRAPPERS, TRANSPARENT_WRAPPERS, is_number_type, is_wrapped_by,
-        wrapped_type,
+        MAP_WRAPPERS, TRANSPARENT_WRAPPERS, is_number_type, is_wrapped_by, wrapped_type,
     };
 
     let clean = super::type_utils::normalize_type(type_name);
@@ -980,7 +979,7 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
         // A set serializes as a sequence, the same as a `Vec`. A fixed-size
         // array does not, despite the brackets in its name: see the tuple
         // branch below.
-        _ if is_wrapped_by(&clean, &ARRAY_WRAPPERS) => Some("[]"),
+        _ if super::type_utils::array_element_type(&clean).is_some() => Some("[]"),
         _ if is_wrapped_by(&clean, &MAP_WRAPPERS) => Some("{}"),
         "bool" => Some("false"),
         // A `char` is a quoted character, and the one thing it is not is
