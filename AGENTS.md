@@ -260,6 +260,17 @@ reported on the value as `HashMap<String,String> is written as a map, in
 braces, not as a struct` — with or without a name in front of the parentheses,
 and without a word about what is inside, which `ron` never reads.
 
+A newtype variant holding a struct with named fields (`Run(Inner)`, or
+`Run(Box<Inner>)`) is spelled according to the document's header, the way
+`ron` reads it. Without `#![enable(unwrap_variant_newtypes)]` the struct is
+written as a value of its own, `Run(Inner(a: 1))` or `Run((a: 1))`, and
+`Run(a: 1)` is a `type-mismatch`. With it, the variant's parentheses are the
+struct's: `Run(a: 1)` is checked against `Inner`'s fields (unknown, duplicate
+and missing ones included, so `Run()` is fine only when every field has a
+default), and `Run(Inner(a: 1))` is the `type-mismatch`. An `Option<Inner>` is
+looked through only when `implicit_some` is enabled too; otherwise `ron` wants
+the `Option`'s own `None` or `Some(..)` in the parentheses either way.
+
 ### Code actions
 
 - *Add N required fields* and *Add all N missing fields* on the root value,

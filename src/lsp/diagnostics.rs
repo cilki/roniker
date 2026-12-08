@@ -885,12 +885,14 @@ fn is_positional(fields: &[(String, FieldInfo)]) -> bool {
 /// `label` names the type or variant in the message.
 ///
 /// Values written as named fields are refused, the way `ron` refuses them,
-/// with one exception: `#![enable(unwrap_variant_newtypes)]` lets a newtype
-/// *variant* holding a struct (`V(Inner)`) be written `V(a: 1)` for
-/// `V(Inner(a: 1))`, so `is_variant` asks for that spelling to be accepted —
-/// and checked against the fields of the struct it stands for. A payload the
-/// grammar could not parse (see #203) is left alone, since the values it
-/// would count are not the ones written.
+/// with one exception: `#![enable(unwrap_variant_newtypes)]` makes a newtype
+/// *variant* holding a struct (`V(Inner)`) written `V(a: 1)` for what is
+/// otherwise `V(Inner(a: 1))` — and then that is its only spelling. So
+/// `is_variant` asks whether the document enables the extension, and if it
+/// does, such a payload is held to the fields of the struct it stands for by
+/// [`validate_unwrapped_payload`]. A payload the grammar could not parse (see
+/// #203) is left alone, since the values it would count are not the ones
+/// written.
 fn validate_positional_values(
     node: &tree_sitter::Node,
     content: &str,
@@ -902,41 +904,61 @@ fn validate_positional_values(
 ) -> Vec<Diagnostic> {
     use super::ts_utils;
 
+    let named = node.kind() == "struct" && !ts_utils::struct_fields(node).is_empty();
+    if is_variant && let [(_, field)] = fields {
+        // Whether a payload read by the consumer's own function takes named
+        // fields is that function's business.
+        if field.deserialize_with {
+            if named {
+                return Vec::new();
+            }
+        } else if ts_utils::extension_enabled(node, content, "unwrap_variant_newtypes") {
+            let implicit_some = ts_utils::extension_enabled(node, content, "implicit_some");
+            match unwrapped_newtype_struct(&field.type_name, implicit_some, analyzer) {
+                Unwrapped::Struct(inner, through_option) => {
+                    return validate_unwrapped_payload(
+                        node,
+                        content,
+                        label,
+                        inner,
+                        through_option,
+                        analyzer,
+                    );
+                }
+                // Not something this analyzer can look inside, so there is
+                // nothing to hold the fields to.
+                Unwrapped::Unknown if named => return Vec::new(),
+                _ => {}
+            }
+        }
+    }
+
     let values = match node.kind() {
         "struct" => {
-            if !ts_utils::struct_fields(node).is_empty() {
-                if is_variant && let [(_, field)] = fields {
-                    // Whether a payload read by the consumer's own function
-                    // takes named fields is that function's business.
-                    if field.deserialize_with {
-                        return Vec::new();
-                    }
-                    match unwrapped_newtype_struct(&field.type_name, analyzer) {
-                        Unwrapped::Struct(inner) => {
-                            let expected = ExpectedStruct {
-                                fields: analyzer.effective_fields(inner),
-                                allow_unknown_fields: inner.has_unresolved_flatten(analyzer),
-                                has_default: inner.has_default,
-                                variant: None,
-                                at_root: false,
-                            };
-                            return validate_struct_node(node, content, &expected, analyzer);
-                        }
-                        // Not something this analyzer can look inside, so
-                        // there is nothing to hold the fields to.
-                        Unwrapped::Unknown => return Vec::new(),
-                        Unwrapped::NotAStruct => {}
-                    }
-                }
+            if named {
                 let how = if fields.len() == 1 {
                     "its value alone"
                 } else {
                     "its values in order"
                 };
+                // The spelling is one the extension would make right, so
+                // the message says so rather than leave it a mystery why
+                // `ron` sometimes takes it.
+                let hint = match fields {
+                    [(_, field)] if is_variant => {
+                        match unwrapped_newtype_struct(&field.type_name, false, analyzer) {
+                            Unwrapped::Struct(..) => {
+                                " unless the document enables unwrap_variant_newtypes"
+                            }
+                            _ => "",
+                        }
+                    }
+                    _ => "",
+                };
                 return vec![type_mismatch(
                     node,
                     content,
-                    &format!("{label} is written with {how}, not with named fields"),
+                    &format!("{label} is written with {how}, not with named fields{hint}"),
                 )];
             }
             ts_utils::struct_values(node, content)
@@ -975,22 +997,37 @@ fn validate_positional_values(
 /// What a newtype variant's single position holds, as far as writing its
 /// payload with named fields is concerned.
 enum Unwrapped<'a> {
-    /// A struct with named fields, whose fields the payload may spell out.
-    Struct(&'a TypeInfo),
+    /// A struct with named fields, whose fields the payload is written with,
+    /// and whether an `Option` was looked through to reach it.
+    Struct(&'a TypeInfo, bool),
     /// A type the analyzer has no definition of.
     Unknown,
     /// Anything else: a primitive, a collection, an enum, a tuple struct.
     NotAStruct,
 }
 
-/// The struct `type_name` holds once any `Option` and transparent wrappers
-/// (`Box`, `Rc`, ...) are looked through — `ron` sees through both when it
-/// unwraps a variant's newtype — for [`validate_positional_values`].
-fn unwrapped_newtype_struct<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> Unwrapped<'a> {
+/// The struct `type_name` holds once the transparent wrappers (`Box`, `Rc`,
+/// ...) are looked through, as `ron` does when it unwraps a variant's newtype,
+/// for [`validate_positional_values`]. An `Option` is looked through only under
+/// `implicit_some`: without it `ron` wants the `Option` itself, `None` or
+/// `Some(..)`, and refuses `V(a: 1)` for a `V(Option<Inner>)`.
+fn unwrapped_newtype_struct<'a>(
+    type_name: &str,
+    implicit_some: bool,
+    analyzer: &'a RustAnalyzer,
+) -> Unwrapped<'a> {
     let mut clean = normalize_type(type_name).into_owned();
-    while let Some(inner) = single_value_wrapped_type(&clean) {
+    let mut through_option = false;
+    loop {
         // A type argument keeps the module path the source wrote it with.
-        clean = normalize_type(inner).into_owned();
+        if let Some(inner) = wrapped_type(&clean, &TRANSPARENT_WRAPPERS) {
+            clean = normalize_type(inner).into_owned();
+        } else if implicit_some && let Some(inner) = extract_inner_type(&clean, "Option<") {
+            through_option = true;
+            clean = normalize_type(inner).into_owned();
+        } else {
+            break;
+        }
     }
     if !is_custom_type(&clean) {
         return Unwrapped::NotAStruct;
@@ -1001,11 +1038,68 @@ fn unwrapped_newtype_struct<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> 
             TypeKind::Struct(_)
                 if !inner.unit && !is_positional(&analyzer.effective_fields(inner)) =>
             {
-                Unwrapped::Struct(inner)
+                Unwrapped::Struct(inner, through_option)
             }
             _ => Unwrapped::NotAStruct,
         },
     }
+}
+
+/// Check the payload of a newtype variant holding the struct `inner` in a
+/// document that enables `unwrap_variant_newtypes`. `ron` then reads the
+/// variant's parentheses as `inner`'s own, so the payload is `inner`'s fields
+/// (`V(a: 1)`), or nothing at all when every one of them has a default
+/// (`V()`). The struct as a value of its own, `V(Inner(a: 1))` or
+/// `V((a: 1))`, is refused at its first character, so it is reported as the
+/// one mismatch and its contents are not looked at. Where an `Option` was
+/// looked through (`through_option`, under `implicit_some`) a single value is
+/// left alone: it is the `None` or `Some(..)` that `ron` still reads there.
+fn validate_unwrapped_payload(
+    node: &tree_sitter::Node,
+    content: &str,
+    label: &str,
+    inner: &TypeInfo,
+    through_option: bool,
+    analyzer: &RustAnalyzer,
+) -> Vec<Diagnostic> {
+    use super::ts_utils;
+
+    let mut cursor = node.walk();
+    if node.children(&mut cursor).any(|child| child.is_error()) {
+        return Vec::new();
+    }
+    let written_as_value = match node.kind() {
+        "struct" => {
+            ts_utils::struct_fields(node).is_empty()
+                && !ts_utils::struct_values(node, content).is_empty()
+        }
+        "tuple" => true,
+        "unit" => false,
+        // A literal, an array or a map: the surface check reports it by shape.
+        _ => return Vec::new(),
+    };
+    if written_as_value {
+        if through_option {
+            return Vec::new();
+        }
+        return vec![type_mismatch(
+            node,
+            content,
+            &format!(
+                "{label} is written with the fields of {} alone under unwrap_variant_newtypes, not as {}(..)",
+                inner.written_name(),
+                inner.written_name()
+            ),
+        )];
+    }
+    let expected = ExpectedStruct {
+        fields: analyzer.effective_fields(inner),
+        allow_unknown_fields: inner.has_unresolved_flatten(analyzer),
+        has_default: inner.has_default,
+        variant: None,
+        at_root: false,
+    };
+    validate_struct_node(node, content, &expected, analyzer)
 }
 
 /// The "unknown variant" diagnostic for a name the enum `type_info` does not
@@ -7086,47 +7180,124 @@ mod tests {
                 .collect()
         };
 
+        const UNWRAP: &str = "#![enable(unwrap_variant_newtypes)]\n";
+        const BOTH: &str = "#![enable(implicit_some, unwrap_variant_newtypes)]\n";
         for content in [
-            "R(step: Run(a: 1))",
-            "R(step: Boxed(a: 1))",
-            "R(step: Maybe(a: 1))",
-            "R(step: Qualified(a: 1))",
+            format!("{UNWRAP}R(step: Run(a: 1))"),
+            format!("{UNWRAP}R(step: Boxed(a: 1))"),
+            // An Option is looked through under `implicit_some` only, and
+            // its own `None` and `Some(..)` are still read there.
+            format!("{BOTH}R(step: Maybe(a: 1))"),
+            format!("{BOTH}R(step: Maybe(None))"),
+            format!("{UNWRAP}R(step: Maybe(None))"),
+            format!("{UNWRAP}R(step: Sleep(5))"),
+            format!("{BOTH}R(step: Qualified(a: 1))"),
             // Nothing to hold the fields to, so nothing is reported.
-            "R(step: Opaque(x: 1))",
+            format!("{UNWRAP}R(step: Opaque(x: 1))"),
+            // Without the extension the struct is written as a value of its
+            // own, and only that way.
+            "R(step: Run(Inner(a: 1)))".to_string(),
+            "R(step: Run((a: 1)))".to_string(),
+            "R(step: Maybe(Some(Inner(a: 1))))".to_string(),
         ] {
-            assert_eq!(errors(content), Vec::new(), "{content}");
+            assert_eq!(errors(&content), Vec::new(), "{content}");
         }
 
+        let mismatch = |line: u32, column: u32, tail: &str| {
+            vec![(
+                Position::new(line, column),
+                format!("Type mismatch: {tail}"),
+            )]
+        };
         assert_eq!(
             errors("R(step: Sleep(secs: 5))"),
-            vec![(
-                Position::new(0, 8),
-                "Type mismatch: variant 'Sleep' is written with its value alone, not with named fields"
-                    .to_string()
-            )]
+            mismatch(
+                0,
+                8,
+                "variant 'Sleep' is written with its value alone, not with named fields"
+            )
         );
-        // The unwrapped fields are the struct's, and held to it.
+        // Without the extension, which is what `ron` assumes unless told
+        // otherwise, a struct's fields in the variant's parentheses are
+        // refused at the first field name.
+        for (content, line, variant) in [
+            ("R(step: Run(a: 1))", 0, "Run"),
+            ("R(step: Boxed(a: 1))", 0, "Boxed"),
+            ("#![enable(implicit_some)]\nR(step: Run(a: 1))", 1, "Run"),
+        ] {
+            assert_eq!(
+                errors(content),
+                mismatch(
+                    line,
+                    8,
+                    &format!(
+                        "variant '{variant}' is written with its value alone, not with named fields unless the document enables unwrap_variant_newtypes"
+                    )
+                ),
+                "{content}"
+            );
+        }
+        // An Option is not looked through without `implicit_some`: `ron`
+        // wants `None` or `Some(..)` there, extension or not.
+        for content in [
+            "R(step: Maybe(a: 1))".to_string(),
+            format!("{UNWRAP}R(step: Maybe(a: 1))"),
+        ] {
+            let line = content.matches('\n').count() as u32;
+            assert_eq!(
+                errors(&content),
+                mismatch(
+                    line,
+                    8,
+                    "variant 'Maybe' is written with its value alone, not with named fields"
+                ),
+                "{content}"
+            );
+        }
+
+        // Under the extension the unwrapped fields are the struct's, and held
+        // to it, an empty payload included.
         assert_eq!(
-            errors("R(step: Run(b: 1))"),
+            errors(&format!("{UNWRAP}R(step: Run(b: 1))")),
             vec![
-                (Position::new(0, 12), "Unknown field 'b'".to_string()),
-                (Position::new(0, 8), "Required fields: a".to_string()),
+                (Position::new(1, 12), "Unknown field 'b'".to_string()),
+                (Position::new(1, 8), "Required fields: a".to_string()),
             ]
         );
         assert_eq!(
-            errors("R(step: Boxed(a: 300))"),
-            vec![(
-                Position::new(0, 17),
-                "Type mismatch: 300 is out of range for u8".to_string()
-            )]
+            errors(&format!("{UNWRAP}R(step: Run())")),
+            vec![(Position::new(1, 8), "Required fields: a".to_string())]
         );
         assert_eq!(
-            errors("R(step: Qualified(b: 1))"),
+            errors(&format!("{BOTH}R(step: Qualified(b: 1))")),
             vec![
-                (Position::new(0, 18), "Unknown field 'b'".to_string()),
-                (Position::new(0, 8), "Required fields: a".to_string()),
+                (Position::new(1, 18), "Unknown field 'b'".to_string()),
+                (Position::new(1, 8), "Required fields: a".to_string()),
             ]
         );
+        assert_eq!(
+            errors(&format!("{UNWRAP}R(step: Boxed(a: 300))")),
+            mismatch(1, 17, "300 is out of range for u8")
+        );
+        // And the struct written as a value of its own is what `ron` refuses.
+        for (content, variant) in [
+            (format!("{UNWRAP}R(step: Run(Inner(a: 1)))"), "Run"),
+            (format!("{UNWRAP}R(step: Run((a: 1)))"), "Run"),
+            (format!("{UNWRAP}R(step: Boxed(Inner(a: 1)))"), "Boxed"),
+            (format!("{BOTH}R(step: Run(Inner(a: 1)))"), "Run"),
+        ] {
+            assert_eq!(
+                errors(&content),
+                mismatch(
+                    1,
+                    8,
+                    &format!(
+                        "variant '{variant}' is written with the fields of Inner alone under unwrap_variant_newtypes, not as Inner(..)"
+                    )
+                ),
+                "{content}"
+            );
+        }
     }
 
     #[test]
