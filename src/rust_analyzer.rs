@@ -51,6 +51,15 @@ pub(crate) fn strip_lifetimes(type_name: &str) -> Cow<'_, str> {
             .unwrap_or(after.len());
         rest = after[name_end..].trim_start();
         rest = rest.strip_prefix(',').unwrap_or(rest);
+        // An argument list that held nothing but lifetimes goes with them:
+        // the `Extra<'a>` a borrowing struct is declared as names the `Extra`
+        // the analyzer registered, and `Extra<>` names nothing.
+        if let Some(closed) = rest.strip_prefix('>')
+            && let Some(open) = out.trim_end().strip_suffix('<')
+        {
+            out.truncate(open.trim_end().len());
+            rest = closed;
+        }
     }
     out.push_str(rest);
     Cow::Owned(out)
@@ -1282,7 +1291,13 @@ mod tests {
             ("Cow<'a, str>", "Cow<str>"),
             ("std :: borrow :: Cow < 'a , str >", "Cow<str>"),
             ("Cow<'a, Vec<String>>", "Cow<Vec<String>>"),
-            ("Vec < Request < 'a > >", "Vec<Request<>>"),
+            // A list of lifetimes alone leaves no list behind.
+            ("Vec < Request < 'a > >", "Vec<Request>"),
+            ("Extra<'a>", "Extra"),
+            ("Extra < 'a , 'b >", "Extra"),
+            ("Extra<'a,>", "Extra"),
+            ("Option < Extra < 'a > >", "Option<Extra>"),
+            ("Extra<'a, T>", "Extra<T>"),
             // A reference to a user-defined type keeps the path that resolves
             // it; only the lifetime goes.
             ("& 'a crate::config::Server", "&crate::config::Server"),

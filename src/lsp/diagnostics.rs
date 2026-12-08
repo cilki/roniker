@@ -3402,6 +3402,53 @@ mod tests {
         );
     }
 
+    /// A struct that borrows from the document (`struct Extra<'a> { name: &'a
+    /// str }`) is declared with nothing but a lifetime between its brackets.
+    /// Dropping the lifetime used to leave `Extra<>` behind, which resolved to
+    /// nothing: every such field was an `unknown-type` and its value never
+    /// checked.
+    #[test]
+    fn test_a_struct_declared_with_only_a_lifetime_is_resolved() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "crate::config::Extra".to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "name".to_string(),
+                type_name: "& 'a str".to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+
+        for type_name in ["Extra < 'a >", "Option<Extra<'a>>", "Vec<Extra<'a>>"] {
+            let type_info = single_field_type(type_name);
+            let errors = |literal: &str| -> Vec<String> {
+                let content = format!("Cfg(n: {literal})");
+                validate_ron_with_analyzer(&content, None, &type_info, &analyzer)
+                    .into_iter()
+                    .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                    .map(|d| d.message)
+                    .collect()
+            };
+            let (good, bad) = match type_name {
+                "Vec<Extra<'a>>" => (r#"[(name: "x")]"#, "[(name: 1)]"),
+                "Option<Extra<'a>>" => (r#"Some(Extra(name: "x"))"#, "Some(Extra(name: 1))"),
+                _ => (r#"Extra(name: "x")"#, "(name: 1)"),
+            };
+
+            assert!(
+                errors(good).is_empty(),
+                "{type_name}: got {:?}",
+                errors(good)
+            );
+            assert_eq!(
+                errors(bad),
+                vec!["Type mismatch: expected &str, got number"],
+                "{type_name}"
+            );
+        }
+    }
+
     /// A struct nested inside a tuple is reached through the positional walk
     /// and validated like any other value, rather than being skipped along
     /// with the tuple around it.

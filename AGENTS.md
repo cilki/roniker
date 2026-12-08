@@ -316,7 +316,9 @@ Each is accepted wherever a type can appear — on its own, behind an `Option`,
 as a `Vec`'s element, in a position of a tuple — and the module path in front
 of one is dropped, so `std::path::PathBuf` is the `PathBuf` it names. Lifetime
 arguments are dropped too, since a document never writes one: a
-`Cow<'static, str>` field takes the same values a `String` field does.
+`Cow<'static, str>` field takes the same values a `String` field does. That
+goes for the consumer's own types as well: a field declared as a borrowing
+`Extra<'a>` is the `Extra` the build script registered.
 
 A type of the consumer's **own** that shares a name with one of these keeps its
 own meaning: the analyzer is asked first, so a `Duration` the crate defines is
