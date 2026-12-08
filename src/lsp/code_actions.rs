@@ -2914,6 +2914,50 @@ mod tests {
         );
     }
 
+    /// A field written as a raw identifier is read as the name `ron` reads,
+    /// and an edit to it takes in the `r#`: the respelled `r#retry-limit`
+    /// validates, and removing an unknown `r#bogus` leaves no `r#` behind,
+    /// which `ron` would refuse.
+    #[test]
+    fn test_raw_identifier_field_edited_whole() {
+        use super::super::diagnostics::validate_ron_with_analyzer;
+
+        let (analyzer, root) = misspelled_fixture();
+        let url = "file:///test.ron".parse::<Uri>().unwrap();
+        let errors = |content: &str| {
+            validate_ron_with_analyzer(content, None, &root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .collect::<Vec<_>>()
+        };
+
+        let respelled =
+            "Cfg(mode: Production, server: Server(max_connections: 5, r#retry-limit: 3))";
+        assert_eq!(errors(respelled), []);
+
+        let content = "Cfg(mode: Production, server: Server(max_connections: 5, r#bogus: 3))";
+        let diagnostics = errors(content);
+        let [unknown] = diagnostics.as_slice() else {
+            panic!("expected one error, got {diagnostics:?}");
+        };
+        assert_eq!(unknown.message, "Unknown field 'bogus'");
+        let tree = super::super::ts_utils::parse(content);
+        let edits: Vec<TextEdit> =
+            generate_remove_field_actions(&tree, content, &diagnostics, &url)
+                .into_iter()
+                .flat_map(|action| match action {
+                    CodeActionOrCommand::CodeAction(a) => {
+                        a.edit.unwrap().changes.unwrap().remove(&url).unwrap()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect();
+        assert_eq!(
+            apply(content, &edits),
+            "Cfg(mode: Production, server: Server(max_connections: 5, ))"
+        );
+    }
+
     /// A name close to nothing serde accepts has no spelling to change to, and
     /// a suggestion on any other code is not a respelling.
     #[test]

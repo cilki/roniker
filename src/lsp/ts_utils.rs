@@ -81,7 +81,26 @@ pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
                 let hashes = bytes[i..].iter().take_while(|&&b| b == b'#').count();
                 let open_quote = i + hashes;
                 if bytes.get(open_quote) != Some(&b'"') {
-                    // A raw identifier such as `r#type`, or a plain `r`.
+                    // A raw identifier such as `r#type` or `r#max-size`, which
+                    // the grammar reads as an `ERROR` holding `r#` and then
+                    // whatever part of the name it can lex. Its `#` and the
+                    // `.`, `+` and `-` only a raw identifier may hold become
+                    // `_`, which leaves one identifier spanning all of it.
+                    if r == start && hashes == 1 {
+                        let name_len = bytes[i + 1..]
+                            .iter()
+                            .take_while(|&&b| is_raw_identifier_byte(b))
+                            .count();
+                        if name_len > 0 {
+                            let out = masked.get_or_insert_with(|| bytes.to_vec());
+                            for b in &mut out[i..i + 1 + name_len] {
+                                if !(b.is_ascii_alphanumeric() || *b == b'_') {
+                                    *b = b'_';
+                                }
+                            }
+                            i += 1 + name_len;
+                        }
+                    }
                     continue;
                 }
                 let body = open_quote + 1;
@@ -166,6 +185,12 @@ pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
         Some(out) => Cow::Owned(String::from_utf8(out).expect("masking keeps UTF-8 valid")),
         None => Cow::Borrowed(content),
     }
+}
+
+/// An ASCII byte `ron` takes in a raw identifier's name: what a plain
+/// identifier takes, and `.`, `+` and `-`.
+fn is_raw_identifier_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-')
 }
 
 /// The type suffixes `ron` reads on a number literal.
@@ -478,7 +503,20 @@ pub fn node_to_lsp_range(node: &Node, content: &str) -> Range {
 /// of the node. Every value and every name the server reads goes through here,
 /// and the root value's span is the whole document, so the difference is a pass
 /// over the file per level of nesting.
+///
+/// An identifier is read as the name it is to `ron`, which is a raw
+/// identifier's without its `r#`: `r#type` names the field `type`. Use
+/// [`source_text`] for the text as written.
 pub fn node_text<'a>(node: &Node, content: &'a str) -> Option<&'a str> {
+    let text = source_text(node, content)?;
+    if node.kind() == "identifier" {
+        return Some(text.strip_prefix("r#").unwrap_or(text));
+    }
+    Some(text)
+}
+
+/// The text of a node exactly as the document writes it.
+pub fn source_text<'a>(node: &Node, content: &'a str) -> Option<&'a str> {
     content.get(node.start_byte()..node.end_byte())
 }
 
@@ -1225,6 +1263,13 @@ mod tests {
                 r#"(a: /*    r"y"    r"z" */ 1)"#,
             ),
             ("/** doc **/ /***/ (a: 1)", "/*  doc  */ /* */ (a: 1)"),
+            // A raw identifier becomes a plain one, along with the `.`, `+`
+            // and `-` only a raw identifier takes. A `#` that starts nothing
+            // is left for the grammar to refuse.
+            (
+                "r#Cfg(r#type: r#struct, r#max-size: 1, r#a.b+c: 2, r#: 3)",
+                "r_Cfg(r_type: r_struct, r_max_size: 1, r_a_b_c: 2, r#: 3)",
+            ),
         ];
         for (content, expected) in cases {
             let masked = mask_for_grammar(content);
@@ -1246,7 +1291,7 @@ mod tests {
             // never closes at all.
             "/**/ /* a * b */ /* x ***/ (a: 1)",
             "(a: 1) /* /* unterminated */",
-            r#"(a: '"', b: r#type)"#,
+            r#"(a: '"', b: "r#type")"#,
             r#"(bar: 1, var: "x")"#,
             r#"(a: r"unterminated, b: 1)"#,
             // Numbers with no suffix, a hex number ending in digits that spell

@@ -499,14 +499,17 @@ the application will deserialize:
   `as = "Option<...>"` is given a default and may be left out, unless the
   attribute also says `no_default`.
 
-Names containing a hyphen are **not** supported: that means
+A raw identifier in the document (`r#type: 1`, `mode: r#struct`) is read as
+the name `ron` reads, without its `r#`, so it is checked, completed around,
+formatted (`r#` kept) and quick-fixed like any other name.
+
+Names containing a hyphen are only **partly** supported: that means
 `rename_all = "kebab-case"`, `rename_all = "SCREAMING-KEBAB-CASE"`, and any
 explicit `rename` to a hyphenated name, on fields and on enum variants alike.
-RON can only write such a name as a raw identifier (`r#max-size: 3`), which this
-server's grammar doesn't recognise, so a correct file comes back with the name
-chopped at the hyphen — `unknown-field 'size'` plus
-`missing-required-field 'max-size'` — and completions insert the bare
-`max-size: `, which doesn't parse at all. Tracked in
+RON can only write such a name as a raw identifier (`r#max-size: 3`). The
+diagnostics read one correctly, but completions insert the bare `max-size: `,
+which doesn't parse at all, and hover and go-to-definition on a hyphenated
+name return nothing. Tracked in
 [#68](https://git.cilki.net/cilki/roniker/issues/68).
 
 The bullet list above is the whole of what the analyzer reads. Four serde

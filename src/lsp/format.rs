@@ -179,6 +179,14 @@ struct Formatter<'a> {
     prev_end: Option<usize>,
 }
 
+/// The name a struct or field starts with, as the document writes it: a raw
+/// identifier keeps its `r#`, which [`ts_utils::field_name`] and
+/// [`ts_utils::struct_name`] leave out.
+fn name_as_written<'a>(node: &Node, content: &'a str) -> Option<&'a str> {
+    let name = node.child(0).filter(|c| c.kind() == "identifier")?;
+    ts_utils::source_text(&name, content)
+}
+
 /// True if `gap` holds a line with nothing but whitespace on it.
 ///
 /// The first and last lines of `gap` are the tails of the lines the pieces on
@@ -232,7 +240,7 @@ impl Formatter<'_> {
             // Leaf nodes, and anything the grammar hands us that we don't lay
             // out ourselves, are reproduced verbatim
             _ => {
-                if let Some(text) = ts_utils::node_text(node, self.content) {
+                if let Some(text) = ts_utils::source_text(node, self.content) {
                     self.output.push_str(text);
                 }
             }
@@ -312,7 +320,7 @@ impl Formatter<'_> {
     /// Lay out a struct value: `Name(...)`, or `(...)` when the document leaves
     /// the name to be inferred.
     fn struct_value(&mut self, node: &Node, level: usize) {
-        if let Some(name) = ts_utils::struct_name(node, self.content) {
+        if let Some(name) = name_as_written(node, self.content) {
             self.output.push_str(name);
         }
 
@@ -358,7 +366,7 @@ impl Formatter<'_> {
 
     /// Lay out a `name: value` field of a struct.
     fn field(&mut self, node: &Node, level: usize) {
-        if let Some(name) = ts_utils::field_name(node, self.content) {
+        if let Some(name) = name_as_written(node, self.content) {
             self.output.push_str(name);
             self.output.push_str(": ");
         }
@@ -833,6 +841,18 @@ Post(
     fn test_signed_literals_are_formatted() {
         let input = "Cfg(port: +80, lo: -inf, hi: +inf, nan: Some(-NaN), xs: [+1.5, -2])";
         let expected = "Cfg(\n    port: +80,\n    lo: -inf,\n    hi: +inf,\n    nan: Some(-NaN),\n    xs: [\n        +1.5,\n        -2,\n    ],\n)";
+        assert_eq!(format_ron(input), expected);
+        assert_eq!(format_ron(expected), expected, "formatting is idempotent");
+    }
+
+    /// A raw identifier — `r#type`, `r#max-size` — is laid out like any other
+    /// name, its `r#` kept. The grammar read the `r#` as an `ERROR`, so a
+    /// document holding one was left alone, and range formatting couldn't
+    /// widen a selection anywhere in it.
+    #[test]
+    fn test_raw_identifiers_are_formatted() {
+        let input = "r#Cfg(r#type: 1, mode: Some(r#Named(r#ref: r#struct)), r#max-size: 3)";
+        let expected = "r#Cfg(\n    r#type: 1,\n    mode: Some(r#Named(\n        r#ref: r#struct,\n    )),\n    r#max-size: 3,\n)";
         assert_eq!(format_ron(input), expected);
         assert_eq!(format_ron(expected), expected, "formatting is idempotent");
     }
