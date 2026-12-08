@@ -871,14 +871,16 @@ impl Backend {
                 return Some(Symbol::Type(owner));
             }
 
-            // A variant of the type the field under the cursor is declared as —
+            // A variant of the type the value under the cursor is declared as —
             // the `Short` of `post_type: Short`, which `owner` is not the enum
-            // for because the value names no variant to navigate into. The field
-            // may declare it behind wrappers: `mode: Some(Fast)`, `modes: [Fast]`.
-            if let Some(field_name) = cursor_field
-                && let Some(field) = self.rust_analyzer.field_written_as(owner, &field_name)
-                && let Some(field_type) =
-                    navigation::value_type(&self.rust_analyzer, &field.type_name)
+            // for because the value names no variant to navigate into. The
+            // value may sit inside containers the field's type declares —
+            // `mode: Some(Fast)`, `modes: [Fast]`, `pair: (1, Fast)`,
+            // `by_mode: {Fast: 1}` — or in a position of a tuple struct or a
+            // tuple variant, `Pair(1, Fast)`.
+            if let Some(value_type) =
+                completion::value_type_at(tree, content, position, owner, &self.rust_analyzer)
+                && let Some(field_type) = navigation::value_type(&self.rust_analyzer, &value_type)
                 && let Some(variant) = field_type.find_variant(word)
             {
                 return Some(Symbol::Variant {
@@ -4937,6 +4939,125 @@ Document::new(content.to_string()),
             "hover should document PostType::Short. Got: {}",
             markup.value
         );
+    }
+
+    /// A bare variant name is resolved through the containers around it the
+    /// way completion follows them: a position of a tuple, a map's key, a
+    /// position of a tuple struct or a tuple variant. Only an `Option`, a `Vec`
+    /// or a map's value used to be seen through, so hover and go-to-definition
+    /// on the `Fast` of `route: (1, Fast)` or `by_mode: {Fast: 1}` came back
+    /// with nothing — and completion in a tuple struct written without its
+    /// name, `pair: (1, |)`, offered the struct's own name instead of a `Mode`.
+    #[tokio::test]
+    async fn test_bare_variant_resolves_in_tuples_and_map_keys() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::with_root_type("Config");
+        analyzer.add_type(TypeInfo {
+            name: "Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("route", "(u16, Mode)"),
+                field("routes", "Vec<(u16, Mode)>"),
+                field("by_mode", "HashMap<Mode, u16>"),
+                field("pair", "Pair"),
+                field("wrapped", "Wrapped"),
+                field("mode", "Mode"),
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Pair".to_string(),
+            kind: TypeKind::Struct(vec![field("0", "u16"), field("1", "Mode")]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Wrapped".to_string(),
+            kind: TypeKind::Enum(vec![EnumVariant {
+                name: "Of".to_string(),
+                fields: vec![field("0", "u16"), field("1", "Mode")],
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Mode".to_string(),
+            kind: TypeKind::Enum(vec![EnumVariant {
+                name: "Fast".to_string(),
+                docs: Some("Go fast".to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+        let uri: Uri = "file:///test/config.ron".parse().unwrap();
+
+        for marked in [
+            "Config(mode: Fa|st)",
+            "Config(route: (1, Fa|st))",
+            "Config(routes: [(1, Fa|st)])",
+            "Config(by_mode: {Fa|st: 1})",
+            "Config(pair: Pair(1, Fa|st))",
+            "Config(pair: (1, Fa|st))",
+            "Config(wrapped: Of(1, Fa|st))",
+        ] {
+            let offset = marked.find('|').unwrap();
+            let content = marked.replacen('|', "", 1);
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content));
+            let hover = backend
+                .hover(HoverParams {
+                    text_document_position_params: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        position: Position::new(0, offset as u32),
+                    },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                })
+                .await
+                .unwrap();
+            let Some(Hover {
+                contents: HoverContents::Markup(markup),
+                ..
+            }) = hover
+            else {
+                panic!("hover on the Fast of {marked} returned nothing");
+            };
+            assert!(
+                markup.value.contains("Go fast"),
+                "hover on the Fast of {marked} should document Mode::Fast. Got: {}",
+                markup.value
+            );
+        }
+
+        let content = "Config(pair: (1, ))";
+        backend
+            .documents
+            .write()
+            .await
+            .insert(uri.to_string(), Document::new(content.to_string()));
+        let Some(CompletionResponse::Array(items)) = backend
+            .completion(CompletionParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: Position::new(0, 17),
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                context: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("completion in an unnamed tuple struct returned nothing");
+        };
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["Fast"], "{content}");
     }
 
     /// A value written inside a wrapper — an element of a `Vec`, the contents
