@@ -1165,9 +1165,12 @@ fn validate_enum_node(
         return Vec::new();
     };
 
-    let Some(variant) = type_info.find_variant(&named.name) else {
+    // A name the enum doesn't declare is still read, as its `#[serde(other)]`
+    // variant, when it has one: `level: Medium` loads as `Unknown`.
+    let Some(variant) = type_info.variant_read_as(&named.name) else {
         return vec![unknown_variant(type_info, &named.name, named.range)];
     };
+    let read_as_other = type_info.find_variant(&named.name).is_none();
 
     // A bare name is how RON writes a unit variant, and only a unit variant:
     // `ron` wants the opening parenthesis of any variant that declares a field,
@@ -1196,7 +1199,16 @@ fn validate_enum_node(
     // between the parentheses — a comment included. (A unit *struct* is
     // different, `()` being one of its spellings, but it never gets here.)
     if variant.fields.is_empty() {
-        let message = if payload.is_empty() && named_fields.is_empty() {
+        let message = if read_as_other {
+            // serde only allows `other` on a unit variant, so this is the one
+            // way a name read as it can go wrong.
+            format!(
+                "'{}' is read as the unit variant '{}' and must be written without parentheses: {}",
+                named.name,
+                variant.serialized_name(type_info.rename_all.as_deref()),
+                named.name
+            )
+        } else if payload.is_empty() && named_fields.is_empty() {
             format!(
                 "Variant '{}' is a unit variant and must be written without parentheses: {}",
                 named.name, named.name
@@ -5958,6 +5970,92 @@ mod tests {
                 found[0].data,
                 Some(LSPAny::String(wanted.to_string())),
                 "'{content}' should suggest '{wanted}': {found:?}"
+            );
+        }
+    }
+
+    /// An enum with a `#[serde(other)]` variant takes any name it doesn't
+    /// declare as that variant, so `ron` loads `level: Medium` as `Unknown`
+    /// — as a field's value, a `Vec`'s element and a map's key alike. A name
+    /// read that way is a unit variant all the same, and `Medium(1)` is
+    /// still refused at the parenthesis. An enum without one is unchanged.
+    #[test]
+    fn test_serde_other_variant_takes_undeclared_names() {
+        let level = |other: bool| TypeInfo {
+            name: "Level".to_string(),
+            kind: TypeKind::Enum(vec![
+                EnumVariant {
+                    name: "Low".to_string(),
+                    ..Default::default()
+                },
+                EnumVariant {
+                    name: "Unknown".to_string(),
+                    other,
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let config = TypeInfo {
+            name: "Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                FieldInfo {
+                    name: "level".to_string(),
+                    type_name: "Level".to_string(),
+                    ..Default::default()
+                },
+                FieldInfo {
+                    name: "levels".to_string(),
+                    type_name: "Vec<Level>".to_string(),
+                    ..Default::default()
+                },
+                FieldInfo {
+                    name: "weights".to_string(),
+                    type_name: "HashMap<Level, u8>".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let errors = |other: bool, content: &str| -> Vec<Diagnostic> {
+            let mut analyzer = RustAnalyzer::new();
+            analyzer.add_type(level(other));
+            analyzer.add_type(config.clone());
+            validate_ron_with_analyzer(content, None, &config, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .collect()
+        };
+
+        let undeclared = "Config(level: Medium, levels: [Low, High], weights: {Whatever: 1})";
+        assert!(
+            errors(true, undeclared).is_empty(),
+            "{:?}",
+            errors(true, undeclared)
+        );
+        let without_other = errors(false, undeclared);
+        assert_eq!(without_other.len(), 3, "{without_other:?}");
+        assert!(
+            without_other
+                .iter()
+                .all(|d| d.code == Some(NumberOrString::String(codes::UNKNOWN_VARIANT.to_string()))),
+            "{without_other:?}"
+        );
+
+        for value in ["Medium()", "Medium(1)", "Medium(x: 1)"] {
+            let content = format!("Config(level: {value}, levels: [], weights: {{}})");
+            let found = errors(true, &content);
+            assert_eq!(found.len(), 1, "'{value}': {found:?}");
+            assert_eq!(
+                found[0].code,
+                Some(NumberOrString::String(codes::TYPE_MISMATCH.to_string())),
+                "'{value}': {found:?}"
+            );
+            assert!(
+                found[0]
+                    .message
+                    .contains("read as the unit variant 'Unknown'"),
+                "'{value}': {found:?}"
             );
         }
     }

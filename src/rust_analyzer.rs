@@ -609,6 +609,12 @@ pub struct EnumVariant {
     /// `#[serde(rename = "...")]` on the variant
     #[serde(default)]
     pub rename: Option<String>,
+    /// `#[serde(other)]` on the variant: serde reads every variant name the
+    /// enum doesn't declare as this one, so `level: Medium` loads as
+    /// `Unknown` for an enum ending in `#[serde(other)] Unknown`. serde only
+    /// allows it on a unit variant.
+    #[serde(default)]
+    pub other: bool,
 }
 
 impl EnumVariant {
@@ -767,6 +773,18 @@ impl TypeInfo {
         variants
             .iter()
             .find(|v| v.accepts_name(variant_name, rename_all))
+    }
+
+    /// The variant serde deserializes a document naming `variant_name` into:
+    /// the one [`Self::find_variant`] finds, or failing that the enum's
+    /// `#[serde(other)]` variant, which takes every name nothing else does.
+    /// `None` for a struct, and for a name no variant takes.
+    pub fn variant_read_as(&self, variant_name: &str) -> Option<&EnumVariant> {
+        self.find_variant(variant_name)
+            .or_else(|| match &self.kind {
+                TypeKind::Enum(variants) => variants.iter().find(|v| v.other),
+                TypeKind::Struct(_) => None,
+            })
     }
 
     /// The fields serde accepts for this struct: `skip` fields are excluded,

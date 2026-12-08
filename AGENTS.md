@@ -161,7 +161,8 @@ Each error is tagged with a stable code so editors can filter them:
 - `unknown-variant` - the value names something the enum the field expects has
   no variant for. Variant names are compared exactly, the way serde compares
   them, so `production` for a `Production` variant is reported, with the
-  right spelling as its "did you mean"
+  right spelling as its "did you mean". An enum with a `#[serde(other)]`
+  variant has no unknown variants (see [Serde attributes](#serde-attributes))
 - `type-mismatch` - the value doesn't fit the type the field is declared as.
   That is a primitive of the wrong shape, e.g. a string where a `u16` is
   expected, or an integer the field's type can't hold (`port: -1` for a
@@ -473,6 +474,12 @@ the application will deserialize:
   completions and reported as unknown if written. That holds for a struct's
   fields and for a variant's fields; on the *variant itself* the two are
   ignored, so a skipped variant is still completed and still accepted.
+- `#[serde(other)]` on a unit variant makes it take every name the enum
+  doesn't declare, so for an enum ending in `#[serde(other)] Unknown`,
+  `level: Medium` is read as `Unknown` and not reported — as a field's value,
+  an element or a map key alike. The name is a unit variant all the same:
+  `Medium(1)` is a `type-mismatch`, as `ron` refuses it at the parenthesis.
+  Completion still offers only the declared variants.
 - `#[serde(flatten)]` expands the inner struct's fields into the outer one. When
   the flattened type can't be resolved - a `HashMap`, say - unknown-field
   reporting is switched off for that struct, because serde would accept any

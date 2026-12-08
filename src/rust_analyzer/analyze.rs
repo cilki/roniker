@@ -362,6 +362,7 @@ fn type_info(
 
 fn extract_variant(variant: &syn::Variant, scope: Scope<'_>, cfg: &BuildCfg) -> EnumVariant {
     let start = variant.ident.span().start();
+    let serde_attrs = serde_attributes::extract_serde_attributes(&variant.attrs);
     EnumVariant {
         // A raw identifier (`r#Type`) is the name without its `r#` to serde,
         // and so to RON: the prefix only gets a keyword past the Rust parser.
@@ -370,7 +371,8 @@ fn extract_variant(variant: &syn::Variant, scope: Scope<'_>, cfg: &BuildCfg) -> 
         docs: extract_docs(&variant.attrs),
         line: Some(start.line),
         column: Some(start.column),
-        rename: serde_attributes::extract_serde_attributes(&variant.attrs).rename,
+        rename: serde_attrs.rename,
+        other: serde_attrs.other,
     }
 }
 
@@ -641,7 +643,8 @@ fn normalize_type_tokens(s: &str) -> String {
 /// Serde attributes that are understood, and those that are not.
 ///
 /// `extract_serde_attributes` reads `default`, `rename`, `alias`, `rename_all`,
-/// `skip`/`skip_deserializing`, `flatten` and `with`/`deserialize_with`, and
+/// `skip`/`skip_deserializing`, `flatten`, `with`/`deserialize_with` and
+/// `other`, and
 /// `extract_serde_as` reads serde_with's `serde_as(as = ...)`, which comes to
 /// the same as a `with`. `tag` and `untagged` are only noted, so that a value
 /// naming no variant isn't reported as the wrong shape (for `untagged`, no
@@ -680,6 +683,8 @@ mod serde_attributes {
         pub tagged: bool,
         /// `untagged`: an enum written as its variant's content alone.
         pub untagged: bool,
+        /// `other`: the variant every undeclared variant name is read as.
+        pub other: bool,
     }
 
     /// Extract serde attributes from a field, variant, or container attribute list.
@@ -720,6 +725,8 @@ mod serde_attributes {
                     out.tagged = true;
                 } else if meta.path.is_ident("untagged") {
                     out.untagged = true;
+                } else if meta.path.is_ident("other") {
+                    out.other = true;
                 } else if meta.input.peek(Token![=]) {
                     // Consume values of other attributes so parsing continues
                     let _: syn::Lit = meta.value()?.parse()?;
@@ -993,6 +1000,25 @@ mod tests {
         assert!(!unit("Braced"));
         assert!(!unit("Parened"));
         assert!(!unit("Full"));
+    }
+
+    /// `#[serde(other)]` marks the variant an undeclared name is read as, so
+    /// `variant_read_as` falls back to it where `find_variant` finds nothing.
+    #[test]
+    fn test_serde_other_variant_is_read() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "",
+                "pub enum Level { Low, #[serde(other)] Unknown } pub enum Strict { Low }",
+            )
+            .unwrap();
+        let level = analyzer.get_type_info("Level").unwrap();
+        assert!(level.find_variant("Medium").is_none());
+        assert_eq!(level.variant_read_as("Medium").unwrap().name, "Unknown");
+        assert_eq!(level.variant_read_as("Low").unwrap().name, "Low");
+        let strict = analyzer.get_type_info("Strict").unwrap();
+        assert!(strict.variant_read_as("Medium").is_none());
     }
 
     /// The source of `cfg_analyzer`: every kind of item behind a `cfg`.
