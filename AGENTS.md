@@ -90,8 +90,8 @@ A struct, enum, type alias, inline module, field or variant behind a
 is embedded into. `add_file` evaluates it against what Cargo tells the build
 script running it: the package's features (`CARGO_FEATURE_<NAME>`, for
 `feature = "..."`) and every other `cfg` (`CARGO_CFG_<NAME>`, for `unix`,
-`target_os = "linux"`, `debug_assertions` and the like), combined with `all`,
-`any` and `not`. So a `#[cfg(feature = "tls")] tls: TlsConfig` field is
+`target_os = "linux"`, `debug_assertions` and the like) and the `true` and
+`false` literals, combined with `all`, `any` and `not`. So a `#[cfg(feature = "tls")] tls: TlsConfig` field is
 required in a build with the `tls` feature and an `unknown-field` in one
 without it, and of two `Paths` structs gated on `unix` and `windows`, the one
 for the target is the one registered. `test` never holds in a build script, so

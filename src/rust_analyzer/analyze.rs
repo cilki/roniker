@@ -207,16 +207,38 @@ impl BuildCfg {
             .iter()
             .filter(|attr| attr.path().is_ident("cfg"))
             .all(|attr| {
-                attr.parse_args::<syn::Meta>()
+                attr.parse_args::<CfgPredicate>()
                     .map_or(true, |predicate| cfg_holds(&predicate, vars))
             })
     }
 }
 
+/// A `cfg` predicate: the `true` and `false` literals (stable since Rust
+/// 1.88, and the usual way to switch an item off by hand), or a `Meta`, which
+/// covers every other spelling but can't hold a literal.
+enum CfgPredicate {
+    Literal(bool),
+    Meta(Box<syn::Meta>),
+}
+
+impl syn::parse::Parse for CfgPredicate {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        if input.peek(syn::LitBool) {
+            Ok(Self::Literal(input.parse::<syn::LitBool>()?.value))
+        } else {
+            input.parse().map(|meta| Self::Meta(Box::new(meta)))
+        }
+    }
+}
+
 /// Evaluates a `cfg` predicate against a build script's environment.
-fn cfg_holds(predicate: &syn::Meta, vars: &HashMap<String, String>) -> bool {
+fn cfg_holds(predicate: &CfgPredicate, vars: &HashMap<String, String>) -> bool {
     let var =
         |prefix: &str, name: &str| format!("{prefix}{}", name.to_uppercase().replace('-', "_"));
+    let predicate = match predicate {
+        CfgPredicate::Literal(value) => return *value,
+        CfgPredicate::Meta(meta) => &**meta,
+    };
     match predicate {
         syn::Meta::Path(path) => match path.get_ident() {
             Some(name) => vars.contains_key(&var("CARGO_CFG_", &name.to_string())),
@@ -243,7 +265,7 @@ fn cfg_holds(predicate: &syn::Meta, vars: &HashMap<String, String>) -> bool {
         }
         syn::Meta::List(list) => {
             let Ok(nested) = list.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                syn::punctuated::Punctuated::<CfgPredicate, syn::Token![,]>::parse_terminated,
             ) else {
                 return true;
             };
@@ -888,11 +910,17 @@ mod tests {
             pub registry: String,
             #[cfg(test)]
             pub mock: bool,
+            #[cfg(false)]
+            pub retired: u32,
+            #[cfg(any(true, unix))]
+            pub everywhere: bool,
         }
         pub enum Mode {
             Plain,
             #[cfg(feature = "fast-path")]
             Fast,
+            #[cfg(all(feature = "fast-path", false))]
+            Turbo,
         }
         pub struct Pair(#[cfg(windows)] pub u8, pub String);
         #[cfg(windows)]
@@ -926,7 +954,7 @@ mod tests {
             ("CARGO_CFG_UNIX", ""),
             ("CARGO_FEATURE_FAST_PATH", "1"),
         ]);
-        assert_eq!(names(&linux, "Config"), ["always", "socket"]);
+        assert_eq!(names(&linux, "Config"), ["always", "socket", "everywhere"]);
         assert_eq!(names(&linux, "Mode"), ["Plain", "Fast"]);
         // The compiled-out position doesn't count, so `String` is `.0`.
         assert_eq!(names(&linux, "Pair"), ["0"]);
@@ -938,7 +966,10 @@ mod tests {
             ("CARGO_CFG_WINDOWS", ""),
             ("CARGO_FEATURE_TLS", "1"),
         ]);
-        assert_eq!(names(&windows, "Config"), ["always", "tls", "registry"]);
+        assert_eq!(
+            names(&windows, "Config"),
+            ["always", "tls", "registry", "everywhere"]
+        );
         assert_eq!(names(&windows, "Mode"), ["Plain"]);
         assert_eq!(names(&windows, "Pair"), ["0", "1"]);
         assert_eq!(names(&windows, "Paths"), ["windows_dir"]);
@@ -949,9 +980,17 @@ mod tests {
         let analyzer = cfg_analyzer(&[("CARGO_FEATURE_TLS", "1")]);
         assert_eq!(
             names(&analyzer, "Config"),
-            ["always", "tls", "socket", "registry", "mock"]
+            [
+                "always",
+                "tls",
+                "socket",
+                "registry",
+                "mock",
+                "retired",
+                "everywhere"
+            ]
         );
-        assert_eq!(names(&analyzer, "Mode"), ["Plain", "Fast"]);
+        assert_eq!(names(&analyzer, "Mode"), ["Plain", "Fast", "Turbo"]);
         assert!(analyzer.get_type_info("Fixture").is_some());
     }
 
