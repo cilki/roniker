@@ -435,7 +435,10 @@ trailing comma after each, `: ` after every field name, and `()`, `[]` and `{}`
 kept closed up when they're empty. A tuple struct holding a single value stays
 on one line (`max_connections: Some(16)`). Comments keep their place — above the
 field they describe, or on the same line as it, or at the top or the end of the
-file — and so do the blank lines that group fields into sections: a blank line
+file. One written inside a field or a map entry stays there (`port: /* why */
+8080`), with whatever follows a `//` comment moved to the next line, one level
+deeper; one in an empty container is laid out on a line of its own between the
+delimiters. So do the blank lines that group fields into sections: a blank line
 between two items (or between the header comment and the root value) stays, a
 run of them becomes one, and one just inside an opening or closing delimiter is
 dropped. RON's extension header (`#![enable(implicit_some)]` and friends) is

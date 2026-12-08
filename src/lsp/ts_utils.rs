@@ -858,15 +858,21 @@ pub fn field_value<'a>(node: &Node<'a>) -> Option<Node<'a>> {
         return None;
     }
 
-    // Field structure: identifier ":" value — so the value is the child just
-    // past the colon, which the grammar always puts there (tree-sitter fills a
-    // value not typed yet in as `MISSING`). Reached through the indexed
-    // accessor rather than a `TreeCursor`, which costs several times as much
-    // per child visited (see [`named_children_by_kind`]); a field has three
-    // children, so the accessor's linear scan never has anything to scan.
+    // Field structure: identifier ":" value — so the value is the first child
+    // past the colon that isn't a comment, which the grammar always puts there
+    // (tree-sitter fills a value not typed yet in as `MISSING`). A comment is a
+    // child like any other, and taking the child right after the colon read
+    // `port: /* why */ 1` as a field whose value is the comment: the `1` was
+    // never checked, and formatting wrote the comment in its place. Reached
+    // through the indexed accessor rather than a `TreeCursor`, which costs
+    // several times as much per child visited (see [`named_children_by_kind`]);
+    // a field has few children, so the accessor's linear scan has little to
+    // scan.
     let colon =
         (0..node.child_count()).find(|&i| node.child(i).is_some_and(|c| c.kind() == ":"))?;
-    node.child(colon + 1)
+    (colon + 1..node.child_count())
+        .filter_map(|i| node.child(i))
+        .find(|child| !is_comment(child))
 }
 
 /// Find all fields in a struct node (non-recursive, only direct children)

@@ -235,8 +235,7 @@ impl Formatter<'_> {
                 let entries = ts_utils::children_by_kind(node, "map_entry");
                 self.container(node, level, ('{', '}'), &entries)
             }
-            "field" => self.field(node, level),
-            "map_entry" => self.map_entry(node, level),
+            "field" | "map_entry" => self.pair(node, level),
             // Leaf nodes, and anything the grammar hands us that we don't lay
             // out ourselves, are reproduced verbatim
             _ => {
@@ -252,7 +251,10 @@ impl Formatter<'_> {
     ///
     /// This is the one layout rule shared by arrays, maps, tuples and
     /// field-style structs — they differ only in their delimiters and in what
-    /// their items are. An empty container keeps its delimiters adjacent.
+    /// their items are. An empty container keeps its delimiters adjacent,
+    /// unless it holds a comment: that is laid out on a line of its own, as it
+    /// would be after the last item, rather than deleted with the space
+    /// between the delimiters.
     fn container(
         &mut self,
         node: &Node,
@@ -261,7 +263,7 @@ impl Formatter<'_> {
         items: &[Node<'_>],
     ) {
         self.output.push(open);
-        if !items.is_empty() {
+        if !items.is_empty() || !comments(node).is_empty() {
             self.output.push_str(self.newline);
             self.lines(node, items, level + 1, ",");
             self.indent(level);
@@ -364,27 +366,38 @@ impl Formatter<'_> {
         self.container(node, level, ('(', ')'), &values);
     }
 
-    /// Lay out a `name: value` field of a struct.
-    fn field(&mut self, node: &Node, level: usize) {
-        if let Some(name) = name_as_written(node, self.content) {
-            self.output.push_str(name);
-            self.output.push_str(": ");
+    /// Lay out a `name: value` field of a struct or a `key: value` entry of a
+    /// map, whose children are the name or key, the colon and the value, with
+    /// any comments written among them kept where they are: `name /* n */:
+    /// /* v */ value`. A line comment ends its line, so what follows it goes
+    /// on the next one, and is laid out one level deeper.
+    ///
+    /// Writing out only the name, the colon and the value deleted those
+    /// comments.
+    fn pair(&mut self, node: &Node, mut level: usize) {
+        let deeper = level + 1;
+        let mut cursor = node.walk();
+        let mut previous: Option<Node> = None;
+        for child in node.children(&mut cursor) {
+            if let Some(previous) = previous
+                && !is_line_comment(&previous, self.content)
+                && child.kind() != ":"
+            {
+                self.output.push(' ');
+            }
+
+            if ts_utils::is_comment(&child) {
+                self.output.push_str(comment_text(&child, self.content));
+                if is_line_comment(&child, self.content) {
+                    level = deeper;
+                    self.output.push_str(self.newline);
+                    self.indent(level);
+                }
+            } else {
+                self.node(&child, level);
+            }
+            previous = Some(child);
         }
-
-        if let Some(value) = ts_utils::field_value(node) {
-            self.node(&value, level);
-        }
-    }
-
-    /// Lay out a `key: value` entry of a map.
-    fn map_entry(&mut self, node: &Node, level: usize) {
-        let Some((key, value)) = ts_utils::map_entry_halves(node) else {
-            return;
-        };
-
-        self.node(&key, level);
-        self.output.push_str(": ");
-        self.node(&value, level);
     }
 
     /// Write `comment` on a line of its own at `level` levels of indentation,
@@ -405,6 +418,11 @@ fn comment_text<'a>(comment: &Node, content: &'a str) -> &'a str {
     ts_utils::node_text(comment, content)
         .unwrap_or_default()
         .trim_end_matches('\r')
+}
+
+/// True if `comment` is a `// ...` comment, which runs to the end of its line.
+fn is_line_comment(comment: &Node, content: &str) -> bool {
+    ts_utils::is_comment(comment) && comment_text(comment, content).starts_with("//")
 }
 
 #[cfg(test)]
@@ -738,6 +756,77 @@ User(
             format_ron("Config(a: [], b: {}, c: Unit())"),
             "Config(\n    a: [],\n    b: {},\n    c: Unit(),\n)"
         );
+    }
+
+    /// The `ron::Value` `text` deserializes to, for checking that formatting
+    /// left a document meaning what it did.
+    fn ron_value(text: &str) -> ron::Value {
+        ron::from_str(text).unwrap_or_else(|e| panic!("{text:?} doesn't parse: {e}"))
+    }
+
+    /// A comment between a field's colon and its value was taken for the value:
+    /// `a: /* why */ 1` was laid out as `a: /* why */,`, deleting the `1` and
+    /// leaving a document `ron` refuses. With a line comment the comma that
+    /// replaced the value was swallowed by it. A comment anywhere inside a
+    /// field or a map entry was deleted outright. They stay where they are now,
+    /// and what follows a line comment goes on the next line.
+    #[test]
+    fn test_comment_inside_a_field_or_map_entry_is_kept() {
+        for (input, expected) in [
+            (
+                "(a: /* why */ 1, b: 2)",
+                "(\n    a: /* why */ 1,\n    b: 2,\n)",
+            ),
+            ("(a /* n */ : 1)", "(\n    a /* n */: 1,\n)"),
+            (
+                "(a: // why\n1, b: 2)",
+                "(\n    a: // why\n        1,\n    b: 2,\n)",
+            ),
+            (
+                "{\"k\" /* k */ : /* v */ 1}",
+                "{\n    \"k\" /* k */: /* v */ 1,\n}",
+            ),
+            (
+                "(m: {\"k\": // v\n[1]})",
+                "(\n    m: {\n        \"k\": // v\n            [\n                1,\n            ],\n    },\n)",
+            ),
+        ] {
+            let formatted = format_ron(input);
+            assert_eq!(formatted, expected, "formatting {input:?}");
+            assert_eq!(ron_value(&formatted), ron_value(input), "{formatted:?}");
+            assert_eq!(
+                format_ron(&formatted),
+                formatted,
+                "reformatting {formatted:?}"
+            );
+        }
+    }
+
+    /// An empty container only kept its delimiters, and with them went any
+    /// comment written between them: `[ /* none yet */ ]` came out `[]`. One
+    /// that holds a comment is laid out like any other container now.
+    #[test]
+    fn test_comment_in_an_empty_container_is_kept() {
+        for (input, expected) in [
+            (
+                "(a: [ /* c */ ])",
+                "(\n    a: [\n        /* c */\n    ],\n)",
+            ),
+            ("(a: { // c\n})", "(\n    a: {\n        // c\n    },\n)"),
+            (
+                "(a: Foo(/* c */))",
+                "(\n    a: Foo(\n        /* c */\n    ),\n)",
+            ),
+        ] {
+            let formatted = format_ron(input);
+            assert_eq!(formatted, expected, "formatting {input:?}");
+            assert_eq!(ron_value(&formatted), ron_value(input), "{formatted:?}");
+            assert_eq!(
+                format_ron(&formatted),
+                formatted,
+                "reformatting {formatted:?}"
+            );
+        }
     }
 
     #[test]

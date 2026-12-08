@@ -2545,6 +2545,21 @@ mod tests {
             .collect()
     }
 
+    /// A comment between a field's colon and its value was read as the value,
+    /// so whatever followed it was never checked: `n: /* c */ "x"` for a `u16`
+    /// came back clean.
+    #[test]
+    fn test_value_behind_a_comment_is_checked() {
+        for literal in [r#"/* c */ "x""#, "// c\n\"x\"", r#"/* a */ /* b */ "x""#] {
+            let errors = numeric_errors("u16", literal);
+            assert!(
+                matches!(errors.as_slice(), [message] if message.contains("expected u16, got string")),
+                "{literal:?} got {errors:?}"
+            );
+        }
+        assert_eq!(numeric_errors("u16", "/* c */ 8080"), Vec::<String>::new());
+    }
+
     /// A suffixed number is read only into the type its suffix names. The
     /// grammar knew no suffixes, so `Some(30u64)` — which `ron` reads fine —
     /// was reported as `expected u64, got Some(...)`, while `5u8` for a `u16`,
