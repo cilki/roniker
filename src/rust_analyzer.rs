@@ -941,16 +941,23 @@ impl RustAnalyzer {
     /// and `Server`. The full path itself is left out, since an exact lookup
     /// finds that without help.
     ///
-    /// When two types share a tail the first one encountered wins, which
-    /// matches what the scan this replaces did — it returned whichever
-    /// candidate the `HashMap` happened to iterate first.
+    /// When two types share a tail, the one whose full path sorts first wins,
+    /// as with [`lookup_alias`] and [`Self::get_written_type`]. Taking
+    /// whichever the `HashMap` iterated first made the answer depend on its
+    /// random seed, so a server resolved a field's `Options` to one module's
+    /// struct on one launch and to the other's on the next.
     fn path_tails(&self) -> &HashMap<String, String> {
         self.path_tails.get_or_init(|| {
-            let mut tails = HashMap::new();
+            let mut tails: HashMap<String, String> = HashMap::new();
             for key in self.type_cache.keys() {
                 for (offset, separator) in key.match_indices("::") {
                     tails
                         .entry(key[offset + separator.len()..].to_string())
+                        .and_modify(|winner| {
+                            if key < winner {
+                                winner.clone_from(key);
+                            }
+                        })
                         .or_insert_with(|| key.clone());
                 }
             }
@@ -1278,6 +1285,43 @@ mod tests {
         // A tail has to start at a path segment, not in the middle of one.
         assert!(analyzer.get_type_info("Struct").is_none());
         assert!(analyzer.get_type_info("ested::MyStruct").is_none());
+    }
+
+    /// Two modules each defining an `Options` leave the bare name ambiguous.
+    /// Which one it resolves to must not depend on the order a `HashMap`
+    /// happens to iterate in, which changes with its random seed from one
+    /// analyzer — and one server launch — to the next. Every fresh analyzer
+    /// gets a fresh seed, so building a few dozen of them would catch it.
+    #[test]
+    fn test_get_type_info_resolves_a_shared_tail_the_same_way_every_time() {
+        for _ in 0..32 {
+            let mut analyzer = RustAnalyzer::new();
+            for path in [
+                "crate::config::b::Options",
+                "crate::config::a::Options",
+                "crate::config::c::Options",
+            ] {
+                analyzer.add_type(TypeInfo {
+                    name: path.to_string(),
+                    ..Default::default()
+                });
+            }
+
+            for lookup in ["Options", "a::Options", "config::a::Options"] {
+                assert_eq!(
+                    analyzer.get_type_info(lookup).map(|t| t.name.as_str()),
+                    Some("crate::config::a::Options"),
+                    "{lookup} should resolve to the path that sorts first"
+                );
+            }
+            // A tail only one of them has still finds that one.
+            assert_eq!(
+                analyzer
+                    .get_type_info("c::Options")
+                    .map(|t| t.name.as_str()),
+                Some("crate::config::c::Options")
+            );
+        }
     }
 
     /// A lifetime is never part of what a RON document writes, and leaving it

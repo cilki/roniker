@@ -81,9 +81,11 @@ None of which a build script has to work out, which is why the README's build
 script asks for `Configuration` and not for a full path: a root type is looked up by any
 `::`-delimited tail of a registered path, so the bare type name finds all four
 of those spellings. Spell out as much of the path as it takes to be unambiguous
-— two registered types sharing a final segment resolve to whichever one was
-registered first — and no more. Both examples in this repository name their
-root type that way.
+— two registered types sharing a final segment resolve to the one whose full
+path sorts first, `crate::a::Options` ahead of `crate::b::Options`, whatever
+order they were registered in — and no more. Both examples in this repository
+name their root type that way. A field's declared type that is looked up by
+its tail resolves by the same rule.
 
 A struct, enum, type alias, inline module, field or variant behind a
 `#[cfg(...)]` is read only if the predicate holds for the build the analyzer
