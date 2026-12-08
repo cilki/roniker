@@ -87,6 +87,15 @@ order they were registered in — and no more. Both examples in this repository
 name their root type that way. A field's declared type that is looked up by
 its tail resolves by the same rule.
 
+A field's declared type is resolved the way Rust resolves it, from the module
+the field is declared in: a `self::`, `super::` or `Self` path, a name the
+module declares (a struct, enum, type alias or module), and a name one of its
+`use` items imports — renamed (`use db::Options as DbOptions`) or grouped
+(`use net::{self as network, inner::Deep}`) — are spelled out from the crate
+root, so two modules that each declare an `Options` keep their fields apart.
+Only a glob import (`use net::*`) and a name brought in from another file
+without a `use` are left as written and looked up by tail like the root type.
+
 A struct, enum, type alias, inline module, field or variant behind a
 `#[cfg(...)]` is read only if the predicate holds for the build the analyzer
 is embedded into. `add_file` evaluates it against what Cargo tells the build

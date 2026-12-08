@@ -5,7 +5,7 @@
 //! rather than being repeated on each item.
 use super::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path};
 use syn::ext::IdentExt;
@@ -113,11 +113,12 @@ impl RustAnalyzer {
         file_path: Option<&Path>,
         cfg: &BuildCfg,
     ) {
+        let names = ModuleNames::new(items, module_prefix, cfg);
         for item in items {
             match item {
                 Item::Struct(item) if cfg.keeps(&item.attrs) => {
                     let name = qualified_name(module_prefix, &item.ident.to_string());
-                    let scope = Scope::new(module_prefix, Some(&name));
+                    let scope = Scope::new(module_prefix, Some(&name), &names);
                     self.add_type(TypeInfo {
                         unit: matches!(item.fields, Fields::Unit),
                         ..type_info(
@@ -131,7 +132,7 @@ impl RustAnalyzer {
                 }
                 Item::Enum(item) if cfg.keeps(&item.attrs) => {
                     let name = qualified_name(module_prefix, &item.ident.to_string());
-                    let scope = Scope::new(module_prefix, Some(&name));
+                    let scope = Scope::new(module_prefix, Some(&name), &names);
                     self.add_type(type_info(
                         &item.ident,
                         &item.attrs,
@@ -148,7 +149,7 @@ impl RustAnalyzer {
                 }
                 Item::Type(item) if cfg.keeps(&item.attrs) => self.add_type_alias(
                     &qualified_name(module_prefix, &item.ident.to_string()),
-                    &Scope::new(module_prefix, None).type_name(&item.ty),
+                    &Scope::new(module_prefix, None, &names).type_name(&item.ty),
                 ),
                 // Recurse into inline modules, extending the module path.
                 Item::Mod(item) if cfg.keeps(&item.attrs) => {
@@ -392,11 +393,121 @@ fn qualified_name(module_prefix: &str, name: &str) -> String {
 struct Scope<'a> {
     module: &'a str,
     self_type: Option<&'a str>,
+    names: &'a ModuleNames,
+}
+
+/// The names a module brings into scope for the types declared in it: the
+/// types, aliases and modules it declares itself, and the ones its `use`
+/// items import.
+///
+/// A bare `Options` is looked up by any registered path ending in it, which
+/// is ambiguous as soon as two modules each declare an `Options`: the field
+/// was checked against whichever of the two the lookup met first, so a
+/// correct document got another struct's fields reported as unknown or
+/// missing, differently from one run of the server to the next. And a type
+/// imported under another name (`use db::Options as DbOptions`) is
+/// registered under no path ending in `DbOptions` at all, so every field
+/// declared with it was an `unknown-type`.
+#[derive(Default)]
+struct ModuleNames {
+    declared: HashSet<String>,
+    /// The name each `use` brings in, and the path it names — from the crate
+    /// root where it can be spelled from there, as written otherwise.
+    imports: HashMap<String, syn::Path>,
+}
+
+impl ModuleNames {
+    fn new(items: &[Item], module: &str, cfg: &BuildCfg) -> Self {
+        let mut names = Self::default();
+        for item in items {
+            let ident = match item {
+                Item::Struct(item) if cfg.keeps(&item.attrs) => &item.ident,
+                Item::Enum(item) if cfg.keeps(&item.attrs) => &item.ident,
+                Item::Type(item) if cfg.keeps(&item.attrs) => &item.ident,
+                Item::Mod(item) if cfg.keeps(&item.attrs) => &item.ident,
+                _ => continue,
+            };
+            names.declared.insert(ident.to_string());
+        }
+
+        let mut imports = Vec::new();
+        for item in items {
+            if let Item::Use(item) = item
+                && cfg.keeps(&item.attrs)
+                && item.leading_colon.is_none()
+            {
+                collect_imports(&item.tree, &mut Vec::new(), &mut imports);
+            }
+        }
+        // A `use` path is resolved the way a type's path is, against what the
+        // module declares — `use net::Options` where `mod net` is declared —
+        // but not against the other imports.
+        let scope = Scope::new(module, None, &names);
+        let imports: HashMap<String, syn::Path> = imports
+            .into_iter()
+            .map(|(name, path)| {
+                let resolved = scope.resolve(&path).unwrap_or(path);
+                (name, resolved)
+            })
+            .collect();
+        names.imports = imports;
+        names
+    }
+}
+
+/// Every name `tree` imports, with the path it names. A glob imports no name
+/// it spells out and is left to the lookup by tail; `_` imports none at all.
+fn collect_imports(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<syn::Ident>,
+    out: &mut Vec<(String, syn::Path)>,
+) {
+    let path_of = |idents: &[syn::Ident]| syn::Path {
+        leading_colon: None,
+        segments: idents.iter().cloned().map(syn::PathSegment::from).collect(),
+    };
+    let mut import = |ident: &syn::Ident, name: &syn::Ident| {
+        // `use a::b::{self}` imports `b` itself.
+        let mut target = prefix.clone();
+        if ident != "self" {
+            target.push(ident.clone());
+        }
+        let name = if name == "self" {
+            prefix.last()
+        } else {
+            Some(name)
+        };
+        if let Some(name) = name
+            && name != "_"
+            && !target.is_empty()
+        {
+            out.push((name.to_string(), path_of(&target)));
+        }
+    };
+    match tree {
+        syn::UseTree::Path(path) => {
+            prefix.push(path.ident.clone());
+            collect_imports(&path.tree, prefix, out);
+            prefix.pop();
+        }
+        syn::UseTree::Name(name) => import(&name.ident, &name.ident),
+        syn::UseTree::Rename(rename) => import(&rename.ident, &rename.rename),
+        syn::UseTree::Glob(_) => {}
+        syn::UseTree::Group(group) => {
+            for tree in &group.items {
+                collect_imports(tree, prefix, out);
+            }
+        }
+    }
 }
 
 impl<'a> Scope<'a> {
-    fn new(module: &'a str, self_type: Option<&'a str>) -> Self {
-        Self { module, self_type }
+    fn new(module: &'a str, self_type: Option<&'a str>, names: &'a ModuleNames) -> Self {
+        Self {
+            module,
+            self_type,
+            names,
+        }
     }
 
     /// The name of `ty` with every path in it that is relative to this scope
@@ -446,7 +557,23 @@ impl<'a> Scope<'a> {
             }
         }
         if !relative {
-            return None;
+            // A path that starts with a name the module declares is relative
+            // to the module; one that starts with an imported name is
+            // relative to what the import names.
+            if self.names.declared.contains(&first.ident.to_string()) {
+                rest = path.segments.iter().peekable();
+            } else if let Some(import) = self.names.imports.get(&first.ident.to_string()) {
+                let mut resolved = import.clone();
+                if let Some(last) = resolved.segments.last_mut() {
+                    last.arguments = first.arguments.clone();
+                }
+                resolved
+                    .segments
+                    .extend(path.segments.iter().skip(1).cloned());
+                return Some(resolved);
+            } else {
+                return None;
+            }
         }
 
         let mut resolved = syn::Path {
@@ -1452,9 +1579,9 @@ mod tests {
                 "u16",
                 "Option<u16>",
                 "Vec<String>",
-                "Server",
+                "crate::config::Server",
                 "std::path::PathBuf",
-                "Pair<u8>",
+                "crate::config::Pair<u8>",
                 "u16",
             ]
         );
@@ -1532,9 +1659,10 @@ mod tests {
                 "crate::config::Mode",
                 "Option<Box<crate::config::App>>",
                 "crate::config::Mode",
-                // Paths that aren't relative are left exactly as written.
+                // Paths that name nothing the module declares or imports are
+                // left exactly as written.
                 "std::path::PathBuf",
-                "<Mode as Trait>::Out",
+                "<crate::config::Mode as Trait>::Out",
             ]
         );
         assert_eq!(
@@ -1575,6 +1703,82 @@ mod tests {
             .map(|f| f.type_name.as_str())
             .collect();
         assert_eq!(types, ["Vec<Node>", "Mode", "Mode"]);
+    }
+
+    /// A bare type name means the type the module declares or imports under
+    /// that name, not whichever registered type happens to end in it: with an
+    /// `Options` in two modules, a field of either was checked against the
+    /// other's fields on some runs of the server. And a type imported under
+    /// another name is registered under no path ending in that name, so it was
+    /// an `unknown-type` without this.
+    #[test]
+    fn test_bare_and_imported_names_resolve_in_their_module() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate::config",
+                r#"
+                use db::Options as DbOptions;
+                use net::{self as network, inner::Deep};
+                use std::time::Duration;
+                use serde::*;
+
+                pub mod db {
+                    pub struct Options { pub url: String }
+                }
+
+                pub mod net {
+                    pub struct Options { pub port: u16 }
+
+                    pub mod inner {
+                        use super::Options;
+                        use crate::config::db::{Options as Db};
+
+                        pub struct Deep { pub net: Options, pub db: Db, pub v: Vec<Options> }
+                    }
+                }
+
+                pub struct App {
+                    pub db: DbOptions,
+                    pub net: network::Options,
+                    pub deep: Deep,
+                    pub timeout: Duration,
+                    pub unknown: Missing,
+                }
+                "#,
+            )
+            .unwrap();
+
+        let field_types = |path: &str| -> Vec<String> {
+            let info = analyzer.get_type_info(path).expect(path);
+            info.fields()
+                .unwrap()
+                .iter()
+                .map(|f| f.type_name.clone())
+                .collect()
+        };
+
+        assert_eq!(
+            field_types("crate::config::App"),
+            [
+                "crate::config::db::Options",
+                "crate::config::net::Options",
+                "crate::config::net::inner::Deep",
+                // An import from outside the crate is spelled the way the
+                // `use` spells it.
+                "std::time::Duration",
+                // A name nothing declares or imports is left as written.
+                "Missing",
+            ]
+        );
+        assert_eq!(
+            field_types("crate::config::net::inner::Deep"),
+            [
+                "crate::config::net::Options",
+                "crate::config::db::Options",
+                "Vec<crate::config::net::Options>",
+            ]
+        );
     }
 
     #[test]
