@@ -5,6 +5,7 @@
 //! rather than being repeated on each item.
 use super::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path};
 use syn::ext::IdentExt;
@@ -58,7 +59,12 @@ impl RustAnalyzer {
             format!("Failed to parse Rust source from: {}", file_path.display())
         })?;
         let module_prefix = file_path_to_module_path(file_path);
-        Ok(self.add_items(&syntax_tree.items, &module_prefix, Some(file_path)))
+        Ok(self.add_items(
+            &syntax_tree.items,
+            &module_prefix,
+            Some(file_path),
+            &BuildCfg::from_env(),
+        ))
     }
 
     /// Add Rust source code with a custom module prefix.
@@ -75,7 +81,12 @@ impl RustAnalyzer {
     /// * `Err` - If the source cannot be parsed
     pub fn add_source_with_prefix(&mut self, module_prefix: &str, source: &str) -> Result<usize> {
         let syntax_tree = syn::parse_file(source).context("Failed to parse Rust source")?;
-        Ok(self.add_items(&syntax_tree.items, module_prefix, None))
+        Ok(self.add_items(
+            &syntax_tree.items,
+            module_prefix,
+            None,
+            &BuildCfg::from_env(),
+        ))
     }
 
     /// Register the types defined by `items`, returning how many the cache
@@ -85,24 +96,26 @@ impl RustAnalyzer {
         items: &[Item],
         module_prefix: &str,
         file_path: Option<&Path>,
+        cfg: &BuildCfg,
     ) -> usize {
         let initial_count = self.type_cache.len();
-        self.extract_types_from_items(items, module_prefix, file_path);
+        self.extract_types_from_items(items, module_prefix, file_path, cfg);
         self.type_cache.len() - initial_count
     }
 
     /// Extract type definitions from a list of items, recursing into inline
     /// modules so structs/enums/aliases nested at any depth are picked up under
-    /// their full module path.
+    /// their full module path. An item that `cfg` compiles out is skipped.
     fn extract_types_from_items(
         &mut self,
         items: &[Item],
         module_prefix: &str,
         file_path: Option<&Path>,
+        cfg: &BuildCfg,
     ) {
         for item in items {
             match item {
-                Item::Struct(item) => {
+                Item::Struct(item) if cfg.keeps(&item.attrs) => {
                     let name = qualified_name(module_prefix, &item.ident.to_string());
                     let scope = Scope::new(module_prefix, Some(&name));
                     self.add_type(TypeInfo {
@@ -110,13 +123,13 @@ impl RustAnalyzer {
                         ..type_info(
                             &item.ident,
                             &item.attrs,
-                            TypeKind::Struct(extract_fields(&item.fields, scope)),
+                            TypeKind::Struct(extract_fields(&item.fields, scope, cfg)),
                             module_prefix,
                             file_path,
                         )
                     })
                 }
-                Item::Enum(item) => {
+                Item::Enum(item) if cfg.keeps(&item.attrs) => {
                     let name = qualified_name(module_prefix, &item.ident.to_string());
                     let scope = Scope::new(module_prefix, Some(&name));
                     self.add_type(type_info(
@@ -125,25 +138,123 @@ impl RustAnalyzer {
                         TypeKind::Enum(
                             item.variants
                                 .iter()
-                                .map(|variant| extract_variant(variant, scope))
+                                .filter(|variant| cfg.keeps(&variant.attrs))
+                                .map(|variant| extract_variant(variant, scope, cfg))
                                 .collect(),
                         ),
                         module_prefix,
                         file_path,
                     ))
                 }
-                Item::Type(item) => self.add_type_alias(
+                Item::Type(item) if cfg.keeps(&item.attrs) => self.add_type_alias(
                     &qualified_name(module_prefix, &item.ident.to_string()),
                     &Scope::new(module_prefix, None).type_name(&item.ty),
                 ),
                 // Recurse into inline modules, extending the module path.
-                Item::Mod(item) => {
+                Item::Mod(item) if cfg.keeps(&item.attrs) => {
                     if let Some((_, items)) = &item.content {
                         let nested_prefix = qualified_name(module_prefix, &item.ident.to_string());
-                        self.extract_types_from_items(items, &nested_prefix, file_path);
+                        self.extract_types_from_items(items, &nested_prefix, file_path, cfg);
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+}
+
+/// The `cfg` the crate is being compiled under, as Cargo describes it to a
+/// build script.
+///
+/// A field, variant or type behind a `#[cfg(...)]` that is off doesn't exist
+/// in the application, so it is neither required nor accepted in its config
+/// file: read as written, a `#[cfg(feature = "tls")] tls: TlsConfig` was a
+/// `missing-required-field` on every document of a build without `tls`. The
+/// build script that runs the analyzer is told the package's features
+/// (`CARGO_FEATURE_<NAME>`) and every other `cfg` (`CARGO_CFG_<NAME>`, with the
+/// values of a key such as `target_os` comma-separated) of the very build it
+/// embeds the analyzer into, so the predicates are evaluated against those.
+///
+/// Anywhere else — a test, a tool that isn't a build script — Cargo sets none
+/// of them, and every item is kept, as is any predicate this doesn't
+/// understand.
+struct BuildCfg(Option<HashMap<String, String>>);
+
+impl BuildCfg {
+    fn from_env() -> Self {
+        Self::from_vars(std::env::vars())
+    }
+
+    /// The configuration described by `vars`, a build script's environment.
+    /// Without `CARGO_CFG_TARGET_OS`, which Cargo always sets for one, `vars`
+    /// is not a build script's, and nothing is compiled out.
+    fn from_vars(vars: impl IntoIterator<Item = (String, String)>) -> Self {
+        let vars: HashMap<String, String> = vars
+            .into_iter()
+            .filter(|(name, _)| {
+                name.starts_with("CARGO_CFG_") || name.starts_with("CARGO_FEATURE_")
+            })
+            .collect();
+        Self(vars.contains_key("CARGO_CFG_TARGET_OS").then_some(vars))
+    }
+
+    /// Whether every `#[cfg(...)]` among `attrs` holds.
+    fn keeps(&self, attrs: &[Attribute]) -> bool {
+        let Some(vars) = &self.0 else {
+            return true;
+        };
+        attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("cfg"))
+            .all(|attr| {
+                attr.parse_args::<syn::Meta>()
+                    .map_or(true, |predicate| cfg_holds(&predicate, vars))
+            })
+    }
+}
+
+/// Evaluates a `cfg` predicate against a build script's environment.
+fn cfg_holds(predicate: &syn::Meta, vars: &HashMap<String, String>) -> bool {
+    let var =
+        |prefix: &str, name: &str| format!("{prefix}{}", name.to_uppercase().replace('-', "_"));
+    match predicate {
+        syn::Meta::Path(path) => match path.get_ident() {
+            Some(name) => vars.contains_key(&var("CARGO_CFG_", &name.to_string())),
+            None => true,
+        },
+        syn::Meta::NameValue(nv) => {
+            let (
+                Some(name),
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(value),
+                    ..
+                }),
+            ) = (nv.path.get_ident(), &nv.value)
+            else {
+                return true;
+            };
+            let value = value.value();
+            if name == "feature" {
+                vars.contains_key(&var("CARGO_FEATURE_", &value))
+            } else {
+                vars.get(&var("CARGO_CFG_", &name.to_string()))
+                    .is_some_and(|values| values.split(',').any(|v| v == value))
+            }
+        }
+        syn::Meta::List(list) => {
+            let Ok(nested) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return true;
+            };
+            if list.path.is_ident("all") {
+                nested.iter().all(|p| cfg_holds(p, vars))
+            } else if list.path.is_ident("any") {
+                nested.iter().any(|p| cfg_holds(p, vars))
+            } else if list.path.is_ident("not") && nested.len() == 1 {
+                !cfg_holds(&nested[0], vars)
+            } else {
+                true
             }
         }
     }
@@ -227,13 +338,13 @@ fn type_info(
     }
 }
 
-fn extract_variant(variant: &syn::Variant, scope: Scope<'_>) -> EnumVariant {
+fn extract_variant(variant: &syn::Variant, scope: Scope<'_>, cfg: &BuildCfg) -> EnumVariant {
     let start = variant.ident.span().start();
     EnumVariant {
         // A raw identifier (`r#Type`) is the name without its `r#` to serde,
         // and so to RON: the prefix only gets a keyword past the Rust parser.
         name: variant.ident.unraw().to_string(),
-        fields: extract_fields(&variant.fields, scope),
+        fields: extract_fields(&variant.fields, scope, cfg),
         docs: extract_docs(&variant.attrs),
         line: Some(start.line),
         column: Some(start.column),
@@ -345,10 +456,12 @@ impl syn::visit_mut::VisitMut for Scope<'_> {
 }
 
 /// Extract FieldInfo entries from struct or enum-variant fields.
-/// Unnamed (tuple) fields are named by their index.
-fn extract_fields(fields: &Fields, scope: Scope<'_>) -> Vec<FieldInfo> {
+/// Unnamed (tuple) fields are named by their index among the fields `cfg`
+/// leaves in, which is the index the compiled type has.
+fn extract_fields(fields: &Fields, scope: Scope<'_>, cfg: &BuildCfg) -> Vec<FieldInfo> {
     fields
         .iter()
+        .filter(|field| cfg.keeps(&field.attrs))
         .enumerate()
         .map(|(index, field)| {
             let mut serde_attrs = serde_attributes::extract_serde_attributes(&field.attrs);
@@ -761,6 +874,85 @@ mod tests {
         assert!(!unit("Braced"));
         assert!(!unit("Parened"));
         assert!(!unit("Full"));
+    }
+
+    /// The source of `cfg_analyzer`: every kind of item behind a `cfg`.
+    const CFG_SOURCE: &str = r#"
+        pub struct Config {
+            pub always: u8,
+            #[cfg(feature = "tls")]
+            pub tls: String,
+            #[cfg(all(unix, not(feature = "tls")))]
+            pub socket: String,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            pub registry: String,
+            #[cfg(test)]
+            pub mock: bool,
+        }
+        pub enum Mode {
+            Plain,
+            #[cfg(feature = "fast-path")]
+            Fast,
+        }
+        pub struct Pair(#[cfg(windows)] pub u8, pub String);
+        #[cfg(windows)]
+        pub struct Paths { pub windows_dir: String }
+        #[cfg(not(windows))]
+        pub struct Paths { pub home: String }
+        #[cfg(test)]
+        mod tests { pub struct Fixture; }
+    "#;
+
+    /// `CFG_SOURCE` analyzed under the build-script environment `vars`.
+    fn cfg_analyzer(vars: &[(&str, &str)]) -> RustAnalyzer {
+        let mut analyzer = RustAnalyzer::new();
+        let syntax = syn::parse_file(CFG_SOURCE).unwrap();
+        let cfg = BuildCfg::from_vars(vars.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        analyzer.add_items(&syntax.items, "crate", None, &cfg);
+        analyzer
+    }
+
+    fn names(analyzer: &RustAnalyzer, type_name: &str) -> Vec<String> {
+        match &analyzer.get_type_info(type_name).unwrap().kind {
+            TypeKind::Struct(fields) => fields.iter().map(|f| f.name.clone()).collect(),
+            TypeKind::Enum(variants) => variants.iter().map(|v| v.name.clone()).collect(),
+        }
+    }
+
+    #[test]
+    fn test_cfg_follows_the_build_script_environment() {
+        let linux = cfg_analyzer(&[
+            ("CARGO_CFG_TARGET_OS", "linux"),
+            ("CARGO_CFG_UNIX", ""),
+            ("CARGO_FEATURE_FAST_PATH", "1"),
+        ]);
+        assert_eq!(names(&linux, "Config"), ["always", "socket"]);
+        assert_eq!(names(&linux, "Mode"), ["Plain", "Fast"]);
+        // The compiled-out position doesn't count, so `String` is `.0`.
+        assert_eq!(names(&linux, "Pair"), ["0"]);
+        assert_eq!(names(&linux, "Paths"), ["home"]);
+        assert!(linux.get_type_info("Fixture").is_none());
+
+        let windows = cfg_analyzer(&[
+            ("CARGO_CFG_TARGET_OS", "windows"),
+            ("CARGO_CFG_WINDOWS", ""),
+            ("CARGO_FEATURE_TLS", "1"),
+        ]);
+        assert_eq!(names(&windows, "Config"), ["always", "tls", "registry"]);
+        assert_eq!(names(&windows, "Mode"), ["Plain"]);
+        assert_eq!(names(&windows, "Pair"), ["0", "1"]);
+        assert_eq!(names(&windows, "Paths"), ["windows_dir"]);
+    }
+
+    #[test]
+    fn test_cfg_is_ignored_outside_a_build_script() {
+        let analyzer = cfg_analyzer(&[("CARGO_FEATURE_TLS", "1")]);
+        assert_eq!(
+            names(&analyzer, "Config"),
+            ["always", "tls", "socket", "registry", "mock"]
+        );
+        assert_eq!(names(&analyzer, "Mode"), ["Plain", "Fast"]);
+        assert!(analyzer.get_type_info("Fixture").is_some());
     }
 
     #[test]

@@ -85,6 +85,21 @@ of those spellings. Spell out as much of the path as it takes to be unambiguous
 registered first — and no more. Both examples in this repository name their
 root type that way.
 
+A struct, enum, type alias, inline module, field or variant behind a
+`#[cfg(...)]` is read only if the predicate holds for the build the analyzer
+is embedded into. `add_file` evaluates it against what Cargo tells the build
+script running it: the package's features (`CARGO_FEATURE_<NAME>`, for
+`feature = "..."`) and every other `cfg` (`CARGO_CFG_<NAME>`, for `unix`,
+`target_os = "linux"`, `debug_assertions` and the like), combined with `all`,
+`any` and `not`. So a `#[cfg(feature = "tls")] tls: TlsConfig` field is
+required in a build with the `tls` feature and an `unknown-field` in one
+without it, and of two `Paths` structs gated on `unix` and `windows`, the one
+for the target is the one registered. `test` never holds in a build script, so
+a `#[cfg(test)] mod tests` is skipped. Outside a build script — no
+`CARGO_CFG_TARGET_OS` in the environment — and for any predicate it doesn't
+understand, every item is read. `#[cfg_attr(...)]` is not evaluated: a serde
+attribute behind one is ignored whatever the predicate.
+
 A root type that resolves to nothing is not fatal on its own: the server falls
 back to the type named at the top of the document, so a file written
 `Configuration(...)` still gets everything. It's a file whose root value leaves
