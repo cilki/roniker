@@ -519,30 +519,82 @@ fn extract_fields(fields: &Fields, scope: Scope<'_>, cfg: &BuildCfg) -> Vec<Fiel
         .collect()
 }
 
+/// The doc comment on an item, as the Markdown rustdoc would render it.
+///
+/// Each `///` line is a `#[doc]` of its own, and a `/** */` block is one
+/// `#[doc]` spanning several lines. The text keeps its indentation relative to
+/// the least indented line, the way rustdoc unindents it, because Markdown
+/// reads meaning into indentation: trimming every line on its own flattened a
+/// nested list item into its parent and stripped the indentation out of a code
+/// block. A block comment also loses the ` * ` decoration down its left edge,
+/// and the lines that are nothing but its opening and closing stars.
 fn extract_docs(attrs: &[syn::Attribute]) -> Option<String> {
-    let docs: Vec<String> = attrs
+    let mut lines: Vec<String> = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("doc") {
+            continue;
+        }
+        let Ok(nv) = attr.meta.require_name_value() else {
+            continue;
+        };
+        if let syn::Expr::Lit(lit) = &nv.value
+            && let syn::Lit::Str(s) = &lit.lit
+        {
+            lines.extend(doc_fragment_lines(&s.value()));
+        }
+    }
+
+    let indent = lines
         .iter()
-        .filter_map(|attr| {
-            if attr.path().is_ident("doc") {
-                attr.meta.require_name_value().ok().and_then(|nv| {
-                    if let syn::Expr::Lit(lit) = &nv.value
-                        && let syn::Lit::Str(s) = &lit.lit
-                    {
-                        return Some(s.value().trim().to_string());
-                    }
-                    None
-                })
-            } else {
-                None
-            }
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    let lines: Vec<&str> = lines
+        .iter()
+        .map(|line| {
+            let cut = line
+                .char_indices()
+                .take_while(|&(i, c)| i < indent && c.is_whitespace())
+                .last()
+                .map_or(0, |(i, c)| i + c.len_utf8());
+            line[cut..].trim_end()
         })
         .collect();
 
-    if docs.is_empty() {
-        None
-    } else {
-        Some(docs.join("\n"))
+    let first = lines.iter().position(|line| !line.is_empty())?;
+    let last = lines.iter().rposition(|line| !line.is_empty())?;
+    Some(lines[first..=last].join("\n"))
+}
+
+/// The lines of one `#[doc]` value. A `///` line is a single line already; a
+/// `/** */` block is split, and its decoration removed: a first or last line
+/// made only of `*`s, and a leading `*` that every line carries.
+fn doc_fragment_lines(value: &str) -> Vec<String> {
+    let mut lines: Vec<&str> = value.lines().collect();
+    if lines.len() <= 1 {
+        return vec![value.to_string()];
     }
+
+    let only_stars = |line: &str| line.trim().chars().all(|c| c == '*');
+    if lines.first().is_some_and(|line| only_stars(line)) {
+        lines.remove(0);
+    }
+    if lines.last().is_some_and(|line| only_stars(line)) {
+        lines.pop();
+    }
+
+    let starred = lines
+        .iter()
+        .all(|line| line.trim().is_empty() || line.trim_start().starts_with('*'));
+    lines
+        .into_iter()
+        .map(|line| match line.trim_start().strip_prefix('*') {
+            Some(rest) if starred => rest.to_string(),
+            _ if starred => String::new(),
+            _ => line.to_string(),
+        })
+        .collect()
 }
 
 fn type_to_string(ty: &syn::Type) -> String {
@@ -816,6 +868,51 @@ mod tests {
             let ty: syn::Type = syn::parse_str(input).unwrap();
             assert_eq!(type_to_string(&ty), expected, "for input {input}");
         }
+    }
+
+    /// Doc comments keep the indentation Markdown reads meaning into — a code
+    /// block's, a nested list item's — relative to the least indented line,
+    /// and a block comment loses its ` * ` decoration.
+    #[test]
+    fn test_docs_keep_relative_indentation() {
+        let docs_of = |item: &str| -> Option<String> {
+            let item: syn::ItemStruct = syn::parse_str(item).unwrap();
+            extract_docs(&item.attrs)
+        };
+
+        assert_eq!(
+            docs_of(
+                "/// For example:\n\
+                 ///\n\
+                 /// ```ron\n\
+                 /// listeners: [\n\
+                 ///     (port: 80),\n\
+                 /// ]\n\
+                 /// ```\n\
+                 ///\n\
+                 /// - `tcp`\n\
+                 ///     - nested\n\
+                 struct S;"
+            )
+            .as_deref(),
+            Some(
+                "For example:\n\n```ron\nlisteners: [\n    (port: 80),\n]\n```\n\n- `tcp`\n    - nested"
+            )
+        );
+        assert_eq!(
+            docs_of("/**\n * Line A\n *   indented B\n */\nstruct S;").as_deref(),
+            Some("Line A\n  indented B")
+        );
+        assert_eq!(
+            docs_of("/**\n    Plain block\n        indented\n*/\nstruct S;").as_deref(),
+            Some("Plain block\n    indented")
+        );
+        assert_eq!(
+            docs_of("/** One line. */\nstruct S;").as_deref(),
+            Some("One line.")
+        );
+        assert_eq!(docs_of("///\n///\nstruct S;"), None);
+        assert_eq!(docs_of("struct S;"), None);
     }
 
     #[test]
