@@ -310,7 +310,11 @@ understood by name instead, by the RON spelling serde reads each one from:
   already handled
 - written as the wrapped value and nothing else: `Cow<T>`, `Cell<T>`,
   `RefCell<T>`, `Mutex<T>`, `RwLock<T>`, alongside `Box<T>`, `Rc<T>` and
-  `Arc<T>`
+  `Arc<T>`. So are the newtypes `Wrapping<T>`, `Saturating<T>` and
+  `Reverse<T>`, which serde reads from the bare value: a `Wrapping<u8>` is
+  written `255`, and `Wrapping(255)` is a `type-mismatch`. A `Saturating<u8>`
+  is held to the `u8` range like any `u8`, since `ron` refuses `300` before
+  serde could clamp it
 
 Each is accepted wherever a type can appear — on its own, behind an `Option`,
 as a `Vec`'s element, in a position of a tuple — and the module path in front
@@ -327,7 +331,8 @@ quick-fix as `Duration()`.
 
 Anything else in `std` is still read as a type the build script should have
 registered, and a field declared as one gets `unknown-type`. `Result<T, E>`,
-`PhantomData<T>` and the atomics are the ones most likely to come up.
+`PhantomData<T>`, the atomics, `Range<T>`, `RangeInclusive<T>` and `Bound<T>`
+are the ones most likely to come up.
 
 ### Secrets
 

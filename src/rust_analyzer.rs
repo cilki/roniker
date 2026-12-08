@@ -69,7 +69,7 @@ pub(crate) fn strip_lifetimes(type_name: &str) -> Cow<'_, str> {
 /// `Option<T>` makes a field optional, `Vec<T>` is written as an array, a
 /// `HashMap` as a map, and so on. Every one of those checks matches the bare
 /// spelling, by equality or by a `Name<` prefix.
-pub(crate) const STD_GENERIC_NAMES: [&str; 19] = [
+pub(crate) const STD_GENERIC_NAMES: [&str; 22] = [
     "Option",
     "Vec",
     "VecDeque",
@@ -88,6 +88,9 @@ pub(crate) const STD_GENERIC_NAMES: [&str; 19] = [
     "RefCell",
     "Mutex",
     "RwLock",
+    "Wrapping",
+    "Saturating",
+    "Reverse",
     "NonZero",
 ];
 

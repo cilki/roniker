@@ -52,8 +52,25 @@ pub fn is_identifier(text: &str) -> bool {
 /// *any* integer — [`crate::rust_analyzer::std_type`] answers for both its
 /// spellings, so that the value offered for one is the value offered for the
 /// other.
-pub const TRANSPARENT_WRAPPERS: [&str; 8] = [
-    "Box<", "Rc<", "Arc<", "Cow<", "Cell<", "RefCell<", "Mutex<", "RwLock<",
+///
+/// `Wrapping<T>`, `Saturating<T>` and `Reverse<T>` are newtypes, but serde
+/// deserializes each from the bare `T` rather than as a newtype struct, so
+/// `ron` refuses `Wrapping(1)` and reads `1`. `Saturating`'s visitor would
+/// clamp an integer out of range, but `ron` parses the literal as the
+/// primitive it was asked for first and refuses `300` for a `Saturating<u8>`
+/// just as it does for a `u8`.
+pub const TRANSPARENT_WRAPPERS: [&str; 11] = [
+    "Box<",
+    "Rc<",
+    "Arc<",
+    "Cow<",
+    "Cell<",
+    "RefCell<",
+    "Mutex<",
+    "RwLock<",
+    "Wrapping<",
+    "Saturating<",
+    "Reverse<",
 ];
 
 /// Standard-library collections RON writes as an array of their elements: the

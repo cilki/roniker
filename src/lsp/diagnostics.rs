@@ -3170,6 +3170,12 @@ mod tests {
             ("Cow<'static, str>", r#""prod""#),
             ("Mutex<u8>", "1"),
             ("NonZero<u32>", "4"),
+            // The newtypes serde reads from the bare value they wrap.
+            ("Wrapping<u8>", "255"),
+            ("std::num::Wrapping<u32>", "1"),
+            ("Reverse<u16>", "2"),
+            ("Saturating<i8>", "-128"),
+            ("Option<Wrapping<u8>>", "Some(1)"),
             // A lifetime is not part of what the document writes.
             ("&'a str", r#""prod""#),
             // ... and each of them through a wrapper, in a sequence, or in a
@@ -3215,6 +3221,11 @@ mod tests {
             ("Vec<PathBuf>", "[1]", "expected PathBuf, got number"),
             ("Option<PathBuf>", "Some(7)", "expected PathBuf, got number"),
             ("(PathBuf, u16)", "(1, 2)", "expected PathBuf, got number"),
+            // `Wrapping` and `Reverse` hold their value to the wrapped type,
+            // and are never written with their own name in front of it.
+            ("Wrapping<u8>", "256", "256 is out of range for u8"),
+            ("Reverse<u16>", r#""2""#, "expected u16, got string"),
+            ("Saturating<u8>", "300", "300 is out of range for u8"),
         ] {
             let errors = numeric_errors(type_name, literal);
             assert!(
