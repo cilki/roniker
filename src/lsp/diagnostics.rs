@@ -505,9 +505,12 @@ fn tree_satisfies(node: &tree_sitter::Node, content: &str, declared: &str) -> bo
     // field holds a string. The integer ones fall through to the
     // `integer` arm below, which has the range the literal must fit, and the
     // record ones to the full check. An address is a string with a syntax of
-    // its own, which only the full check reads.
+    // its own, which only the full check reads, and so is a byte string, which
+    // the tree calls a string too.
     if std_type(declared).map(|std| std.shape) == Some(StdShape::Text) {
-        return node.kind() == "string" && address_parser(declared).is_none();
+        return node.kind() == "string"
+            && address_parser(declared).is_none()
+            && !is_byte_string(node, content);
     }
 
     match (node.kind(), declared) {
@@ -1329,6 +1332,7 @@ fn value_kind_mismatch(
         "map" => "map",
         "integer" => "integer",
         "float" => "float",
+        "string" if is_byte_string(node, content) => "byte string",
         "string" => "string",
         "char" => "char",
         "boolean" => "bool",
@@ -1338,6 +1342,13 @@ fn value_kind_mismatch(
         _ => return None,
     };
     Some(format!("expected {expected}, got {found}"))
+}
+
+/// Whether the `string` node `node` is a byte string, `b"..."` or `br"..."`,
+/// which the grammar is shown as an ordinary one (see
+/// [`super::ts_utils::mask_for_grammar`]).
+fn is_byte_string(node: &tree_sitter::Node<'_>, content: &str) -> bool {
+    super::ts_utils::node_text(node, content).is_some_and(|text| text.starts_with('b'))
 }
 
 /// What is wrong with a value declared to be the primitive or
@@ -1573,6 +1584,13 @@ fn check_type_mismatch(value: &Value, expected_type: &str) -> Option<String> {
                 .filter(|accepts| !accepts(text))
                 .map(|_| format!("\"{text}\" is not a valid {display_type}"));
         }
+        // A byte string, `b"..."`, is read only where serde asks for bytes:
+        // a borrowed `&[u8]`, or a field read through `serde_bytes`, which is
+        // never checked at all. `ron` refuses one for a `String` ("Expected
+        // string") and for a `Vec<u8>` ("Expected opening `[`") alike.
+        Value::Bytes(_) if clean_type != "&[u8]" => {
+            return Some(format!("expected {display_type}, got byte string"));
+        }
         Value::Seq(_) => {
             if array_element_type(&clean_type).is_some() {
                 // [`validate_nested_value`] walks a `Vec`, a set or a slice
@@ -1698,6 +1716,10 @@ fn validate_secret(node: &tree_sitter::Node, content: &str, clean: &str) -> Vec<
         }]
     };
     match value.kind() {
+        // `Secret` reads a string and nothing else.
+        "string" if is_byte_string(&value, content) => {
+            mismatch(format!("expected {clean}, got byte string"))
+        }
         "string" => {
             let Ok(string) = ron::from_str::<String>(text) else {
                 return Vec::new();
@@ -7961,6 +7983,11 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh
                 "expected 1 element for Secret, got 2",
             ),
             (r#"Secret(value: "x")"#, "not with named fields"),
+            (r#"b"hunter2""#, "expected Secret<String>, got byte string"),
+            (
+                r#"Secret(br"x")"#,
+                "expected Secret<String>, got byte string",
+            ),
         ] {
             let found = secret_diagnostics("Secret<String>", literal);
             assert!(
@@ -7972,6 +7999,111 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh
                 "{literal} should be a type-mismatch containing {expected:?}, got {found:?}"
             );
         }
+    }
+
+    /// A byte string, `b"..."` or `br"..."`, is read only where serde asks for
+    /// bytes. The grammar knows no byte strings and is shown each one as an
+    /// ordinary string, so these hold the checks to what `ron` itself says.
+    #[test]
+    fn test_byte_string_fits_only_bytes() {
+        #[derive(serde::Deserialize)]
+        struct Borrowed<'a> {
+            #[allow(dead_code)]
+            n: &'a [u8],
+        }
+        let ron_reads = |type_name: &str, literal: &str| {
+            let content = format!("(n: {literal})");
+            match type_name {
+                "String" => ron::from_str::<SingleField<String>>(&content).is_ok(),
+                "Vec<u8>" => ron::from_str::<SingleField<Vec<u8>>>(&content).is_ok(),
+                "u32" => ron::from_str::<SingleField<u32>>(&content).is_ok(),
+                "Option<String>" => ron::from_str::<SingleField<Option<String>>>(&content).is_ok(),
+                "&'a [u8]" => ron::from_str::<Borrowed>(&content).is_ok(),
+                _ => unreachable!(),
+            }
+        };
+        for (type_name, literal, expected) in [
+            (
+                "String",
+                r#"b"ab""#,
+                Some("expected String, got byte string"),
+            ),
+            (
+                "String",
+                r##"br#"a"b"#"##,
+                Some("expected String, got byte string"),
+            ),
+            (
+                "Vec<u8>",
+                r#"b"ab\x00""#,
+                Some("expected Vec<u8>, got byte string"),
+            ),
+            ("u32", r#"b"1""#, Some("expected u32, got byte string")),
+            ("Option<String>", r#"Some(b"ab")"#, Some("got byte string")),
+            ("&'a [u8]", r#"b"ab""#, None),
+            ("&'a [u8]", r#"br"a\b""#, None),
+            ("String", r#""b""#, None),
+        ] {
+            assert_eq!(
+                ron_reads(type_name, literal),
+                expected.is_none(),
+                "ron on {literal} for {type_name}"
+            );
+            let found = secret_diagnostics(type_name, literal);
+            match expected {
+                None => assert!(found.is_empty(), "{literal} for {type_name}: {found:?}"),
+                Some(expected) => assert!(
+                    matches!(
+                        found.as_slice(),
+                        [(code, DiagnosticSeverity::ERROR, message)]
+                            if code == codes::TYPE_MISMATCH && message.contains(expected)
+                    ),
+                    "{literal} for {type_name} should be a type-mismatch containing \
+                     {expected:?}, got {found:?}"
+                ),
+            }
+        }
+
+        // A struct or an enum is no more written as one.
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "Inner".to_string(),
+            kind: TypeKind::Struct(Vec::new()),
+            ..Default::default()
+        });
+        let type_info = single_field_type("Inner");
+        let messages: Vec<_> =
+            validate_ron_with_analyzer(r#"Cfg(n: b"x")"#, None, &type_info, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect();
+        assert_eq!(messages, ["Type mismatch: expected Inner, got byte string"]);
+
+        // And a field read through a function of the consumer's own, the way
+        // `serde_bytes` reads one, is not checked at all.
+        let type_info = TypeInfo {
+            name: "Cfg".to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "n".to_string(),
+                type_name: "Vec<u8>".to_string(),
+                deserialize_with: true,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let found: Vec<_> =
+            validate_ron_with_analyzer(r#"Cfg(n: b"x")"#, None, &type_info, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity != Some(DiagnosticSeverity::INFORMATION))
+                .collect();
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SingleField<T> {
+        #[allow(dead_code)]
+        n: T,
     }
 
     /// A `Secret` the workspace defines itself keeps its own meaning.

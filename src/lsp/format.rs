@@ -857,6 +857,18 @@ Post(
         assert_eq!(format_ron(expected), expected, "formatting is idempotent");
     }
 
+    /// A byte string — `b"..."`, `br"..."`, what `ron` reads into a field
+    /// through `serde_bytes` — is laid out as written. The grammar knows no
+    /// byte strings, so a document holding one parsed with an `ERROR` in it
+    /// and format-on-save did nothing to it.
+    #[test]
+    fn test_byte_strings_are_formatted() {
+        let input = r##"Cfg(key: b"\x00\xff", raw: br#"a"b"#, keys: [b"x"], n: 1)"##;
+        let expected = "Cfg(\n    key: b\"\\x00\\xff\",\n    raw: br#\"a\"b\"#,\n    keys: [\n        b\"x\",\n    ],\n    n: 1,\n)";
+        assert_eq!(format_ron(input), expected);
+        assert_eq!(format_ron(expected), expected, "formatting is idempotent");
+    }
+
     /// A field name typed without its colon yet — `debug` among `name: value`
     /// fields — isn't RON, but the grammar takes it as a tuple-style value in
     /// a field-style struct and reports no error. Laying out only the fields

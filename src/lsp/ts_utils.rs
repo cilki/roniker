@@ -9,8 +9,14 @@ use tree_sitter::{Node, Parser, Point, Tree};
 
 /// `content` with what the RON grammar mis-lexes rewritten, byte for byte, as
 /// something it lexes correctly, for tree-sitter to parse in its place: every
-/// raw string (`r"..."`, `r#"..."#`, ...) as an ordinary quoted string, and
-/// every number's type suffix (`5u8`, `1.5f32`) as digit separators.
+/// raw string (`r"..."`, `r#"..."#`, ...) and byte string (`b"..."`,
+/// `br"..."`) as an ordinary quoted string, and every number's type suffix
+/// (`5u8`, `1.5f32`) as digit separators.
+///
+/// The grammar knows no byte strings. It reads `b"ab"` as the name `b` and a
+/// string, an `ERROR` that leaves a document `ron` reads into a
+/// `#[serde(with = "serde_bytes")]` field unformattable. Which types a byte
+/// string fits is the diagnostics' to judge, from the literal's own text.
 ///
 /// The grammar knows no number suffixes. It reads `5u8` as the integer `5` and
 /// an `ERROR` holding `u8`, which breaks the value around it — `Some(30u64)`
@@ -71,13 +77,26 @@ pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                // `r"..."`, or `br"..."`, whose `b` the grammar handles as it
-                // does on any byte string.
-                let r = match &bytes[start..i] {
-                    b"r" => start,
-                    b"br" => start + 1,
-                    _ => continue,
-                };
+                // A byte string, `b"..."`: the grammar knows no `b` prefix and
+                // reads it as a name followed by a string. Moving its opening
+                // quote onto the `b` leaves a string spanning all of it, with
+                // contents and escapes the grammar reads as it is.
+                if &bytes[start..i] == b"b"
+                    && bytes.get(i) == Some(&b'"')
+                    && let Some(end) = skip_comment_or_quoted(bytes, i)
+                {
+                    let out = masked.get_or_insert_with(|| bytes.to_vec());
+                    out[start] = b'"';
+                    out[i] = b'x';
+                    i = end;
+                    continue;
+                }
+                // `r"..."`, or the raw byte string `br"..."`, whose `b` is
+                // masked along with the `r`.
+                if !matches!(&bytes[start..i], b"r" | b"br") {
+                    continue;
+                }
+                let r = start;
                 let hashes = bytes[i..].iter().take_while(|&&b| b == b'#').count();
                 let open_quote = i + hashes;
                 if bytes.get(open_quote) != Some(&b'"') {
@@ -1237,7 +1256,10 @@ mod tests {
             (r#"(a: r"h", b: "u")"#, r#"(a: "xh", b: "u")"#),
             (r##"(a: r#"q"x"#, b: 1)"##, r#"(a: "xxqxxx", b: 1)"#),
             (r##"(a: r#"\"#)"##, r#"(a: "xxxx")"#),
-            (r##"(a: br#"z"#)"##, r#"(a: b"xxzx")"#),
+            (r##"(a: br#"z"#)"##, r#"(a: "xxxzx")"#),
+            // A byte string's opening quote moves onto its `b`.
+            (r#"(a: b"z\x00", b: 1)"#, r#"(a: "xz\x00", b: 1)"#),
+            ("(a: b\"x\ny\")", "(a: \"xx\ny\")"),
             ("(a: r\"x\ny\")", "(a: \"xx\ny\")"),
             // Non-ASCII contents are left alone.
             ("(a: r\"é🚀\")", "(a: \"xé🚀\")"),
@@ -1294,6 +1316,8 @@ mod tests {
             r#"(a: '"', b: "r#type")"#,
             r#"(bar: 1, var: "x")"#,
             r#"(a: r"unterminated, b: 1)"#,
+            // A field or a value named `b`, and a `b"` inside a string.
+            r#"(b: "x", c: b, d: "b\"y\"", e: ab)"#,
             // Numbers with no suffix, a hex number ending in digits that spell
             // one, and suffix-like names, strings and comments.
             r#"(a: 5, b: -1.5e3, c: 0xf32, d: u8, e: x5u8, f: "5u8" /* 5u8 */)"#,
@@ -1333,6 +1357,36 @@ mod tests {
                 ("a", "string", r##"r#"x"#"##),
                 ("b", "string", r#""y""#),
                 ("c", "string", r#"r"z""#),
+            ]
+        );
+    }
+
+    /// A byte string is one `string` spanning its `b`, and the document around
+    /// it parses without an `ERROR`, which is what lets the formatter at it.
+    #[test]
+    fn test_parse_byte_string_fields() {
+        let content = r##"Blob(a: b"x\x00", b: br#"y"#, c: [b"z"], d: 1)"##;
+        let tree = parse(content);
+        assert!(
+            !tree.root_node().has_error(),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        let value = find_main_value(&tree).unwrap();
+        let values: Vec<_> = struct_fields(&value)
+            .iter()
+            .map(|field| {
+                let value = field_value(field).unwrap();
+                (value.kind(), node_text(&value, content).unwrap())
+            })
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("string", r#"b"x\x00""#),
+                ("string", r##"br#"y"#"##),
+                ("array", r#"[b"z"]"#),
+                ("integer", "1"),
             ]
         );
     }

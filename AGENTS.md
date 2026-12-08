@@ -179,7 +179,11 @@ Each error is tagged with a stable code so editors can filter them:
   the unit type `()` (`nothing: Unit`): `ron` takes only `()` there. A decimal integer literal in a
   float field is fine — serde widens it — and is not reported, but a
   hexadecimal, octal or binary one (`weight: 0x10`) is: `ron` reads a float's
-  digits as a float and stops at the `x`. It is also every way
+  digits as a float and stops at the `x`. A byte string (`b"..."`,
+  `br"..."`) is `got byte string` for every type but a borrowed `&[u8]`,
+  `Vec<u8>` and `String` included: `ron` reads one only where serde asks for
+  bytes, which a field read through `serde_bytes` does, and such a field is
+  not checked at all (see [Serde attributes](#serde-attributes)). It is also every way
   a value can contradict a struct or enum it is written for: naming a
   different type (`expected ServerConfig, got ServerMode`) or naming a type
   nothing in the workspace defines (`unknown type 'Bogus'`) — each reported
@@ -435,8 +439,10 @@ file — and so do the blank lines that group fields into sections: a blank line
 between two items (or between the header comment and the root value) stays, a
 run of them becomes one, and one just inside an opening or closing delimiter is
 dropped. RON's extension header (`#![enable(implicit_some)]` and friends) is
-kept exactly as written, each extension on the line it was on. Laying out a
-document that is already in this shape changes nothing.
+kept exactly as written, each extension on the line it was on. Every literal,
+a raw string (`r#"..."#`) or a byte string (`b"..."`, `br"..."`) included, is
+kept exactly as written. Laying out a document that is already in this shape
+changes nothing.
 
 A document that doesn't parse — a half-typed `timeout: `, a field name whose
 colon isn't typed yet, an unclosed parenthesis, or one that is still only a
