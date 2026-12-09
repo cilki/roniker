@@ -105,9 +105,11 @@ fn map_half_type(clean: &str, key: bool) -> Option<String> {
             let half = if key { key_type } else { value_type };
             return Some(normalize_type(half).into_owned());
         }
-        current = single_value_wrapped_type(&current)
-            .or_else(|| array_element_type(&current))?
-            .to_string();
+        // Normalized again, as in `position_type`: the
+        // `std::collections::HashMap<..>` of an `Option<std::..>` keeps its
+        // module path until it is stepped into.
+        let inner = single_value_wrapped_type(&current).or_else(|| array_element_type(&current))?;
+        current = normalize_type(inner).into_owned();
     }
     None
 }
@@ -128,10 +130,13 @@ pub fn position_type(analyzer: &RustAnalyzer, clean: &str, position: usize) -> O
             let field = info.fields()?.iter().find(|field| field.name == position)?;
             return Some(normalize_type(&field.type_name).into_owned());
         }
-        current = single_value_wrapped_type(&current)
+        // Normalized again: only the outermost name lost its module path, so
+        // the `std::collections::HashMap<..>` of an `Option<std::..>` still has
+        // its own.
+        let inner = single_value_wrapped_type(&current)
             .or_else(|| array_element_type(&current))
-            .or_else(|| map_entry_types(&current).map(|(_, value)| value))?
-            .to_string();
+            .or_else(|| map_entry_types(&current).map(|(_, value)| value))?;
+        current = normalize_type(inner).into_owned();
     }
     None
 }
@@ -312,7 +317,11 @@ fn value_type_by<'a>(
         let inner = single_value_wrapped_type(&current)
             .or_else(|| array_element_type(&current))
             .or_else(|| map_entry_types(&current).map(|(_, value)| value))?;
-        current = inner.to_string();
+        // The type arguments keep the module paths the source wrote, which
+        // only the outermost name is stripped of: an
+        // `Option<std::collections::HashMap<String, Server>>` holds a map that
+        // is recognised as one only once it is normalized in turn.
+        current = normalize_type(inner).into_owned();
     }
     None
 }
@@ -340,6 +349,9 @@ mod tests {
             nested: HashMap<String, Option<BTreeMap<Region, Vec<Prod>>>>,
             keyed: Vec<HashMap<(u8, Region), u8>>,
             boxed: Box<[HashMap<Region, Prod>]>,
+            by_name: Option<std::collections::HashMap<String, Option<Prod>>>,
+            rules: Vec<std::boxed::Box<(u8, Prod)>>,
+            regions: Option<std::collections::BTreeMap<Region, u8>>,
         }
         pub enum Rule { Rate(u32, Prod), Two(Prod, Region), Nested(u8, (u8, Prod)) }
         pub struct Pair(pub u8, pub Prod);
@@ -492,5 +504,30 @@ mod tests {
         ] {
             assert_eq!(owner_at(document).as_deref(), expected, "{document}");
         }
+    }
+
+    /// Only the outermost name of a declared type loses its module path when
+    /// it is normalized, and each wrapper seen through used to be followed as
+    /// written, so the `std::collections::HashMap<..>` inside an `Option` was
+    /// taken for a type of the consumer's own. A struct value in it resolved
+    /// to nothing: no completion and no hover there, though the validator,
+    /// which normalizes each level again, checked it fine.
+    #[test]
+    fn test_value_inside_a_path_qualified_wrapper_resolves() {
+        for document in [
+            "Config(by_name: Some({\"a\": Some((region: |))}))",
+            "Config(by_name: Some({\"a\": (region: |)}))",
+            "Config(rules: [(1, (region: |))])",
+        ] {
+            assert_eq!(
+                owner_at(document).as_deref(),
+                Some("crate::Prod"),
+                "{document}"
+            );
+        }
+        assert_eq!(
+            owner_at("Config(regions: Some({(name: |): 1}))").as_deref(),
+            Some("crate::Region")
+        );
     }
 }

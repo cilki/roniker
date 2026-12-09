@@ -323,9 +323,10 @@ fn map_types(declared_type: &str) -> Option<(String, String)> {
         if let Some((key, value)) = map_entry_types(&current) {
             return Some((key.to_string(), value.to_string()));
         }
-        current = single_value_wrapped_type(&current)
-            .or_else(|| wrapped_type(&current, &ARRAY_WRAPPERS))?
-            .to_string();
+        let inner = single_value_wrapped_type(&current)
+            .or_else(|| wrapped_type(&current, &ARRAY_WRAPPERS))?;
+        // A type argument keeps the module path the source wrote it with.
+        current = normalize_type(inner).into_owned();
     }
     None
 }
@@ -2647,6 +2648,47 @@ mod tests {
                 (
                     "Add 1 required field to nested[\"a\"][0][key Tls()]".to_string(),
                     "Cfg(\n    pins: Some({(): Tls(cert: \"x\"), Tls(cert: \"y\"): ()}),\n    nested: {\"a\": [{Tls(cert: \"\"): 1}]},\n)".to_string(),
+                ),
+            ]
+        );
+    }
+
+    /// A map spelled with its module path inside an `Option` or a `Vec` is the
+    /// map it is: only the outermost name of a declared type loses its path
+    /// when it is normalized, so the `std::collections::BTreeMap<..>` an
+    /// `Option` held was taken for a type of the consumer's own and its keys
+    /// got no quick-fix.
+    #[test]
+    fn test_nested_struct_walk_finds_a_path_qualified_map_inside_a_wrapper() {
+        let (_, analyzer) = nested_struct_fixture();
+        let root = TypeInfo {
+            name: "Cfg".to_string(),
+            kind: TypeKind::Struct(vec![
+                FieldInfo {
+                    name: "pins".to_string(),
+                    type_name: "Option<std::collections::BTreeMap<Tls, u8>>".to_string(),
+                    ..Default::default()
+                },
+                FieldInfo {
+                    name: "all".to_string(),
+                    type_name: "Vec<std::collections::HashMap<Tls, u8>>".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let content = "Cfg(pins: Some({(): 1}), all: [{Tls(): 2}])";
+
+        assert_eq!(
+            missing_field_actions(content, &root, &analyzer),
+            vec![
+                (
+                    "Add 1 required field to pins[key ()]".to_string(),
+                    "Cfg(pins: Some({(cert: \"\"): 1}), all: [{Tls(): 2}])".to_string(),
+                ),
+                (
+                    "Add 1 required field to all[0][key Tls()]".to_string(),
+                    "Cfg(pins: Some({(): 1}), all: [{Tls(cert: \"\"): 2}])".to_string(),
                 ),
             ]
         );

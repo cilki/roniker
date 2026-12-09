@@ -989,7 +989,8 @@ enum Unwrapped<'a> {
 fn unwrapped_newtype_struct<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> Unwrapped<'a> {
     let mut clean = normalize_type(type_name).into_owned();
     while let Some(inner) = single_value_wrapped_type(&clean) {
-        clean = inner.to_string();
+        // A type argument keeps the module path the source wrote it with.
+        clean = normalize_type(inner).into_owned();
     }
     if !is_custom_type(&clean) {
         return Unwrapped::NotAStruct;
@@ -7062,6 +7063,9 @@ mod tests {
                 newtype("Run", "Inner"),
                 newtype("Boxed", "Box<Inner>"),
                 newtype("Maybe", "Option<Inner>"),
+                // Only the outermost name loses its module path when it is
+                // normalized; the `Box` inside has to be seen through as well.
+                newtype("Qualified", "Option<std::boxed::Box<Inner>>"),
                 newtype("Opaque", "Unregistered"),
             ]),
             ..Default::default()
@@ -7086,6 +7090,7 @@ mod tests {
             "R(step: Run(a: 1))",
             "R(step: Boxed(a: 1))",
             "R(step: Maybe(a: 1))",
+            "R(step: Qualified(a: 1))",
             // Nothing to hold the fields to, so nothing is reported.
             "R(step: Opaque(x: 1))",
         ] {
@@ -7114,6 +7119,13 @@ mod tests {
                 Position::new(0, 17),
                 "Type mismatch: 300 is out of range for u8".to_string()
             )]
+        );
+        assert_eq!(
+            errors("R(step: Qualified(b: 1))"),
+            vec![
+                (Position::new(0, 18), "Unknown field 'b'".to_string()),
+                (Position::new(0, 8), "Required fields: a".to_string()),
+            ]
         );
     }
 
