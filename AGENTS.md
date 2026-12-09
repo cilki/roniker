@@ -532,14 +532,16 @@ A raw identifier in the document (`r#type: 1`, `mode: r#struct`) is read as
 the name `ron` reads, without its `r#`, so it is checked, completed around,
 formatted (`r#` kept) and quick-fixed like any other name.
 
-Names containing a hyphen are only **partly** supported: that means
-`rename_all = "kebab-case"`, `rename_all = "SCREAMING-KEBAB-CASE"`, and any
-explicit `rename` to a hyphenated name, on fields and on enum variants alike.
-RON can only write such a name as a raw identifier (`r#max-size: 3`). The
-diagnostics read one correctly, but completions insert the bare `max-size: `,
-which doesn't parse at all, and hover and go-to-definition on a hyphenated
-name return nothing. Tracked in
-[#68](https://git.cilki.net/cilki/roniker/issues/68).
+A name that isn't a plain identifier — `rename_all = "kebab-case"`,
+`rename_all = "SCREAMING-KEBAB-CASE"`, or an explicit `rename` to something
+like `max-size` or `a.b`, on a field, a variant or a struct — can only be
+written as a raw identifier (`r#max-size: 3`), and everything the server
+writes into the document spells it that way: completion (the field name, the
+names laid out in a struct's or a variant's snippet, a variant value), the
+fields *Add N required fields* inserts and the variant it fills an enum in
+with, *Make ... explicit*, and *Change to '...'*. The completion's label is
+still the serde name, `max-size`. Hover and go-to-definition resolve one from
+anywhere in it, the `r#` included.
 
 The bullet list above is the whole of what the analyzer reads. Four serde
 attributes change the names or the shape a config file has to use, and none of

@@ -1,7 +1,7 @@
 use super::tree_sitter_parser;
 use super::type_utils::{
     MAP_WRAPPERS, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type, is_number_type,
-    is_wrapped_by, map_entry_types, missing_fields, normalize_type, short_name,
+    is_wrapped_by, map_entry_types, missing_fields, normalize_type, ron_identifier, short_name,
     tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{
@@ -839,7 +839,7 @@ fn value_completions(
 /// are already written.
 fn name_only(item: CompletionItem) -> CompletionItem {
     CompletionItem {
-        insert_text: Some(item.label.clone()),
+        insert_text: Some(ron_identifier(&item.label).into_owned()),
         insert_text_format: None,
         ..item
     }
@@ -978,7 +978,7 @@ fn field_completion(name: &str, field: &FieldInfo) -> CompletionItem {
         kind: Some(CompletionItemKind::FIELD),
         detail: Some(field.type_name.clone()),
         documentation: Some(markdown_docs(value)),
-        insert_text: Some(format!("{}: ", name)),
+        insert_text: Some(format!("{}: ", ron_identifier(name))),
         ..Default::default()
     }
 }
@@ -1081,14 +1081,24 @@ fn positional_slot<'t, 'f>(
 fn parenthesized_snippet<N: AsRef<str>>(name: &str, fields: &[(N, &FieldInfo)]) -> String {
     if fields.iter().all(|(_, f)| f.is_positional()) {
         let stops: Vec<String> = (1..=fields.len()).map(|i| format!("${{{i}}}")).collect();
-        format!("{}({})", name, stops.join(", "))
+        format!("{}({})", ron_identifier(name), stops.join(", "))
     } else {
         let field_snippets: Vec<String> = fields
             .iter()
             .enumerate()
-            .map(|(i, (field_name, _))| format!("    {}: ${{{}}}", field_name.as_ref(), i + 1))
+            .map(|(i, (field_name, _))| {
+                format!(
+                    "    {}: ${{{}}}",
+                    ron_identifier(field_name.as_ref()),
+                    i + 1
+                )
+            })
             .collect();
-        format!("{}(\n{},\n)", name, field_snippets.join(",\n"))
+        format!(
+            "{}(\n{},\n)",
+            ron_identifier(name),
+            field_snippets.join(",\n")
+        )
     }
 }
 
@@ -1110,10 +1120,13 @@ fn variant_completions(type_info: &TypeInfo, variants: &[EnumVariant]) -> Vec<Co
             let fields = variant.effective_fields();
             let fields: Vec<_> = fields.iter().map(|(n, f)| (n, f)).collect();
             let (insert_text, insert_text_format) = if variant.fields.is_empty() {
-                (name.to_string(), None)
+                (ron_identifier(&name).into_owned(), None)
             } else if fields.is_empty() {
                 // Every field is skipped: leave the caret in the parentheses.
-                (format!("{}($0)", name), Some(InsertTextFormat::SNIPPET))
+                (
+                    format!("{}($0)", ron_identifier(&name)),
+                    Some(InsertTextFormat::SNIPPET),
+                )
             } else {
                 (
                     parenthesized_snippet(&name, &fields),
@@ -1174,9 +1187,9 @@ fn create_type_completion(type_info: &TypeInfo) -> CompletionItem {
             let snippet = if type_info.unit {
                 // `Marker` is a whole unit struct, and `Marker()` is one `ron`
                 // refuses.
-                type_name.to_string()
+                ron_identifier(type_name).into_owned()
             } else if fields.is_empty() {
-                format!("{}()", type_name)
+                format!("{}()", ron_identifier(type_name))
             } else {
                 // Under the names serde reads.
                 let rename_all = type_info.rename_all.as_deref();
@@ -2138,6 +2151,86 @@ mod tests {
         let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
         assert!(labels.contains(&"fast-mode"), "got: {:?}", labels);
         assert!(labels.contains(&"legacy"), "got: {:?}", labels);
+
+        // `ron` reads a kebab-case name only as a raw identifier.
+        let inserted: Vec<_> = completions
+            .iter()
+            .map(|c| c.insert_text.as_deref().unwrap())
+            .collect();
+        assert_eq!(inserted, ["r#fast-mode", "legacy"]);
+    }
+
+    /// A field or variant name that isn't a plain identifier is labeled with
+    /// the name serde reads and inserted as the raw identifier `ron` requires,
+    /// wherever completion writes one: a field name, a field laid out in a
+    /// struct's or a variant's snippet, and a variant named in front of the
+    /// parentheses already written.
+    #[test]
+    fn test_kebab_case_names_are_inserted_as_raw_identifiers() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "Cfg".to_string(),
+            kind: TypeKind::Struct(vec![
+                FieldInfo {
+                    name: "max_size".to_string(),
+                    type_name: "u32".to_string(),
+                    ..Default::default()
+                },
+                FieldInfo {
+                    name: "speed".to_string(),
+                    type_name: "Speed".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            rename_all: Some("kebab-case".to_string()),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Speed".to_string(),
+            kind: TypeKind::Enum(vec![EnumVariant {
+                name: "SlowIo".to_string(),
+                // An enum's `rename_all` names its variants, not their fields.
+                fields: vec![FieldInfo {
+                    name: "retry_limit".to_string(),
+                    type_name: "u8".to_string(),
+                    rename: Some("retry-limit".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }]),
+            rename_all: Some("kebab-case".to_string()),
+            ..Default::default()
+        });
+        let root = analyzer.get_type_info("Cfg").unwrap().clone();
+        let complete = |marked: &str| -> Vec<(String, String)> {
+            let offset = marked.find('|').unwrap();
+            let content = marked.replace('|', "");
+            let position = Position::new(0, offset as u32);
+            let tree = crate::lsp::ts_utils::parse(&content);
+            generate_completions_for_type(&tree, &content, position, &root, &analyzer)
+                .into_iter()
+                .map(|c| (c.label, c.insert_text.unwrap()))
+                .collect()
+        };
+
+        assert_eq!(
+            complete("Cfg(|)"),
+            [
+                ("max-size".to_string(), "r#max-size: ".to_string()),
+                ("speed".to_string(), "speed: ".to_string()),
+            ]
+        );
+        assert_eq!(
+            complete("Cfg(r#max-size: 1, speed: |)"),
+            [(
+                "slow-io".to_string(),
+                "r#slow-io(\n    r#retry-limit: ${1},\n)".to_string()
+            )]
+        );
+        assert_eq!(
+            complete("Cfg(r#max-size: 1, speed: Sl|ow(r#retry-limit: 1))"),
+            [("slow-io".to_string(), "r#slow-io".to_string())]
+        );
     }
 
     /// `AppConfig { server: ServerConfig { host, mode: ServerMode } }`, which is

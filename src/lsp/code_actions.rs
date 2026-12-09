@@ -1,3 +1,4 @@
+use super::type_utils::ron_identifier;
 use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
 use std::borrow::Cow;
 use tower_lsp_server::ls_types::*;
@@ -64,7 +65,7 @@ pub fn generate_respell_actions(diagnostics: &[Diagnostic], url: &Uri) -> Vec<Co
                 CodeActionKind::QUICKFIX,
                 vec![TextEdit {
                     range: diag.range,
-                    new_text: ron_identifier(name),
+                    new_text: ron_identifier(name).into_owned(),
                 }],
                 Some(vec![diag.clone()]),
             );
@@ -161,17 +162,6 @@ pub fn generate_encrypt_actions(
             Some(action)
         })
         .collect()
-}
-
-/// `name` the way RON writes it as a field or variant name: as it is when it is
-/// a plain identifier, and as a raw identifier (`r#max-retries`) otherwise —
-/// the only way RON can spell a serde name such as a kebab-case rename.
-fn ron_identifier(name: &str) -> String {
-    if super::type_utils::is_identifier(name) {
-        name.to_string()
-    } else {
-        format!("r#{name}")
-    }
 }
 
 /// Quick-fixes that delete fields flagged as `unknown-field` or
@@ -730,7 +720,7 @@ fn generate_explicit_type_actions(
             format!("Make struct name explicit: {type_name}"),
             &main_value,
             content,
-            type_name,
+            ron_identifier(type_name),
         ));
     }
 
@@ -750,7 +740,7 @@ fn generate_explicit_type_actions(
                 format!("Make field type explicit: {} {type_name}", field.name),
                 &value_node,
                 content,
-                type_name,
+                ron_identifier(&type_name),
             ));
         }
     }
@@ -893,7 +883,7 @@ fn generate_field_insertions(
         for (name, field) in missing_fields {
             body.push_str(newline);
             body.push_str(&indent);
-            body.push_str(name);
+            body.push_str(&ron_identifier(name));
             body.push_str(": ");
             body.push_str(&generate_default_value(&field.type_name, analyzer));
             body.push(',');
@@ -946,7 +936,7 @@ fn one_line_fields(missing_fields: &[(String, FieldInfo)], analyzer: &RustAnalyz
         .map(|(name, field)| {
             format!(
                 "{}: {}",
-                name,
+                ron_identifier(name),
                 generate_default_value(&field.type_name, analyzer)
             )
         })
@@ -1091,7 +1081,8 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
                 // An enum with no variants has no inhabitant to name.
                 return opaque();
             };
-            let name = variant.serialized_name(info.rename_all.as_deref());
+            let serialized = variant.serialized_name(info.rename_all.as_deref());
+            let name = ron_identifier(&serialized);
             match positional_elements(&variant.fields, analyzer, depth) {
                 Some(elements) => format!("{name}({elements})"),
                 None if variant.fields.is_empty() => name.into_owned(),
@@ -1102,9 +1093,9 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
         }
         // A unit struct is written as its bare name: `ron` refuses `Marker()`.
         // A struct is named the way serde names it, container rename included.
-        TypeKind::Struct(_) if info.unit => info.written_name().to_string(),
+        TypeKind::Struct(_) if info.unit => ron_identifier(info.written_name()).into_owned(),
         TypeKind::Struct(fields) => {
-            let name = info.written_name();
+            let name = ron_identifier(info.written_name());
             match positional_elements(fields, analyzer, depth) {
                 Some(elements) => format!("{name}({elements})"),
                 None => format!("{name}()"),
@@ -3132,6 +3123,44 @@ mod tests {
         ron::from_str::<ron::Value>(&result)
             .unwrap_or_else(|e| panic!("insertion produced invalid RON ({e}):\n{result}"));
         result
+    }
+
+    /// A kebab-case field name is inserted as the raw identifier `ron` reads,
+    /// on a line of its own, on the struct's one line and into `()` alike: a
+    /// bare `max-size: 0` is not RON at all.
+    #[test]
+    fn test_insert_kebab_case_names_as_raw_identifiers() {
+        assert_eq!(
+            insert("Cfg(\n    a: 1,\n)", &[("max-size", "u32")]),
+            "Cfg(\n    a: 1,\n    r#max-size: 0,\n)"
+        );
+        assert_eq!(
+            insert("Cfg(a: 1)", &[("max-size", "u32"), ("a.b", "bool")]),
+            "Cfg(a: 1, r#max-size: 0, r#a.b: false)"
+        );
+        assert_eq!(insert("()", &[("max-size", "u32")]), "(r#max-size: 0)");
+    }
+
+    /// The placeholder for an enum names a variant, and one renamed to a
+    /// kebab-case name only as the raw identifier `ron` reads.
+    #[test]
+    fn test_generate_default_value_for_kebab_case_variant() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "Speed".to_string(),
+            kind: TypeKind::Enum(vec![EnumVariant {
+                name: "SlowIo".to_string(),
+                ..Default::default()
+            }]),
+            rename_all: Some("kebab-case".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(generate_default_value("Speed", &analyzer), "r#slow-io");
+        assert_eq!(
+            generate_default_value("Option<Speed>", &analyzer),
+            "None",
+            "an Option is still left out"
+        );
     }
 
     #[test]

@@ -802,6 +802,22 @@ fn get_word_at_position(content: &str, position: Position) -> Option<&str> {
     type_utils::is_identifier(word).then_some(word)
 }
 
+/// The name a raw identifier the cursor is on spells, without its `r#`:
+/// `max-size` for anywhere in `r#max-size`. Read off the tree, because the
+/// `-`, `.` and `+` a raw identifier may hold split it into several words for
+/// [`get_word_at_position`], none of them the name serde reads. `None` on
+/// anything else, a plain identifier included.
+fn raw_identifier_at<'a>(
+    tree: &tree_sitter::Tree,
+    content: &'a str,
+    position: Position,
+) -> Option<&'a str> {
+    let node = ts_utils::node_at_position(tree, content, position)?;
+    (node.kind() == "identifier" && ts_utils::source_text(&node, content)?.starts_with("r#"))
+        .then(|| ts_utils::node_text(&node, content))
+        .flatten()
+}
+
 impl Backend {
     /// Resolve the root TypeInfo for a document, either from the configured root type
     /// or by inferring it from the struct name at the top of the RON content.
@@ -842,7 +858,8 @@ impl Backend {
         content: &str,
         position: Position,
     ) -> Option<Symbol<'_>> {
-        let word = get_word_at_position(content, position)?;
+        let word = raw_identifier_at(tree, content, position)
+            .or_else(|| get_word_at_position(content, position))?;
         if let Some(owner) = self.resolve_owner_type_at(content, tree, position) {
             let cursor_field = tree_sitter_parser::get_field_at_position(tree, content, position);
 
@@ -5240,5 +5257,61 @@ Document::new(content.to_string()),
             })
             .await;
         assert!(result.is_err());
+    }
+
+    /// A kebab-case name is written as a raw identifier, `r#max-size`, whose
+    /// `-` splits it into words none of which is the name serde reads: hover
+    /// and go-to-definition answered nothing on either half of it.
+    #[test]
+    fn test_symbol_on_a_raw_identifier() {
+        let mut analyzer = RustAnalyzer::with_root_type("Cfg");
+        analyzer.add_type(rust_analyzer::TypeInfo {
+            name: "Cfg".to_string(),
+            kind: rust_analyzer::TypeKind::Struct(vec![
+                rust_analyzer::FieldInfo {
+                    name: "max_size".to_string(),
+                    type_name: "u32".to_string(),
+                    ..Default::default()
+                },
+                rust_analyzer::FieldInfo {
+                    name: "speed".to_string(),
+                    type_name: "Speed".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            rename_all: Some("kebab-case".to_string()),
+            ..Default::default()
+        });
+        analyzer.add_type(rust_analyzer::TypeInfo {
+            name: "Speed".to_string(),
+            kind: rust_analyzer::TypeKind::Enum(vec![rust_analyzer::EnumVariant {
+                name: "SlowIo".to_string(),
+                ..Default::default()
+            }]),
+            rename_all: Some("kebab-case".to_string()),
+            ..Default::default()
+        });
+        let (service, _) =
+            LspService::new(|client| Backend::new(client, analyzer, true, Vec::new()));
+        let backend = service.inner();
+
+        let content = "Cfg(r#max-size: 1, speed: r#slow-io)";
+        let tree = ts_utils::parse(content);
+        let symbol =
+            |character| backend.resolve_symbol(&tree, content, Position::new(0, character));
+
+        // On the `r#`, on `max` and on `size` alike.
+        for character in [4, 7, 12] {
+            assert!(
+                matches!(symbol(character), Some(Symbol::Field { field, .. }) if field.name == "max_size"),
+                "field at column {character}"
+            );
+        }
+        for character in [27, 31, 34] {
+            assert!(
+                matches!(symbol(character), Some(Symbol::Variant { variant, .. }) if variant.name == "SlowIo"),
+                "variant at column {character}"
+            );
+        }
     }
 }

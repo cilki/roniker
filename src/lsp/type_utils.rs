@@ -43,6 +43,19 @@ pub fn is_identifier(text: &str) -> bool {
         && chars.all(|c| c.is_alphanumeric() || c == '_')
 }
 
+/// `name` the way RON writes it as a field, variant or struct name: as it is
+/// when it is a plain identifier, and as a raw identifier (`r#max-retries`)
+/// otherwise — the only way RON can spell a serde name such as a kebab-case
+/// rename. Anything that writes a serde name into the document goes through
+/// here; `ron` refuses the bare `max-retries`.
+pub fn ron_identifier(name: &str) -> Cow<'_, str> {
+    if is_identifier(name) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(format!("r#{name}"))
+    }
+}
+
 /// Standard-library wrappers a value is written straight through: the document
 /// spells out the wrapped value and nothing else, so each of these asks of a
 /// value exactly what the type it wraps would.
