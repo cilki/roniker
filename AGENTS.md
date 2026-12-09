@@ -238,7 +238,8 @@ Each error is tagged with a stable code so editors can filter them:
   a `type-mismatch`, as above. A standard-library type is never reported here
   — see [Standard-library types](#standard-library-types) below for the ones
   that are understood without being registered — and neither is roniker's own
-  `Secret<T>`.
+  `Secret<T>`, nor `ron::Value`, `serde_json::Value` or `ron::Map` (see
+  [Free-form values](#free-form-values)).
 - `plaintext-secret` - a *warning*, not an error: a `Secret<T>` field still
   holds the plaintext it was typed as. See [Secrets](#secrets).
 
@@ -350,6 +351,31 @@ Anything else in `std` is still read as a type the build script should have
 registered, and a field declared as one gets `unknown-type`. `Result<T, E>`,
 `PhantomData<T>`, the atomics, `Range<T>`, `RangeInclusive<T>` and `Bound<T>`
 are the ones most likely to come up.
+
+### Free-form values
+
+A configuration that takes data it doesn't define the shape of — plugin
+settings, metadata passed through — declares the field as `ron::Value` or
+`serde_json::Value`, from crates the build script can't register. Both are
+understood by name, under the path the source spells or a `use` item imports
+(`ron::Value`, `ron::value::Value`, `serde_json::Value`,
+`serde_json::value::Value`, and a `use ron::Value;` brought in under any
+name). Each reads anything a document writes, so nothing written for one is
+reported, wherever it sits: a field, an `Option`, a `Vec` element, a map key
+or value, a tuple position or a variant's payload. The one exception `ron` has
+is a byte string in a `serde_json::Value`, which it refuses and the server
+doesn't report. A bare `Value` that only a glob import (`use ron::*`) brings
+in is read as a type of the consumer's own.
+
+`ron::Map` takes a map of such values and nothing else, so it is read as the
+`BTreeMap<ron::Value, ron::Value>` it holds: `{..}` with any keys and values,
+and the struct spelling or any other value reported as for any map, the
+message naming it `BTreeMap<ron::Value,ron::Value>`.
+
+*Add N required fields* fills a missing value in as `()`, which a `ron::Value`
+reads as its unit and a `serde_json::Value` as `null`, and a `ron::Map` as
+`{}`. Completion has no value of its own to offer for one, and falls back to
+every registered type, any of which it reads.
 
 ### Secrets
 

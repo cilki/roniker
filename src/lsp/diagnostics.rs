@@ -350,6 +350,11 @@ fn validate_typed_value(
         return Vec::new();
     }
 
+    // A `ron::Value` or `serde_json::Value` reads whatever is written for it.
+    if crate::rust_analyzer::is_any_value(&normalize_type(declared_type)) {
+        return Vec::new();
+    }
+
     // Deep validation: Vec<T>, Option<T>, plain custom structs/enums.
     // validate_nested_value handles all generic-wrapper cases uniformly, so
     // there are no per-container special cases here.
@@ -6424,6 +6429,126 @@ mod tests {
                 "Type mismatch: expected 2 elements for variant 'After', got 1".to_string(),
             ]
         );
+    }
+
+    /// End to end from Rust source: a `ron::Value` or `serde_json::Value`
+    /// field is where a configuration keeps free-form data, and it reads
+    /// whatever is written for it. Neither is a type the build script can
+    /// register, and every one used to come back `unknown-type` — at each
+    /// value, in each position — on a document the application loads.
+    /// `ron::Map` takes any map, and only a map.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_any_value_types_take_whatever_is_written() {
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Config {
+            extra: ron::Value,
+            meta: std::collections::HashMap<String, ron::Value>,
+            json: Option<serde_json::Value>,
+            list: Vec<ron::Value>,
+            pair: (u8, ron::Value),
+            plugin: Plugin,
+            keyed: std::collections::HashMap<ron::Value, u8>,
+            #[serde(default)]
+            map: ron::Map,
+        }
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        enum Plugin {
+            Raw(ron::Value),
+            Named {
+                settings: serde_json::Value,
+                port: u16,
+            },
+        }
+
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                use ron::Value;
+                use serde_json::value::Value as Json;
+
+                #[derive(Deserialize)]
+                pub struct Config {
+                    pub extra: ron::Value,
+                    pub meta: HashMap<String, Value>,
+                    pub json: Option<Json>,
+                    pub list: Vec<ron::value::Value>,
+                    pub pair: (u8, ron::Value),
+                    pub plugin: Plugin,
+                    pub keyed: HashMap<ron::Value, u8>,
+                    #[serde(default)]
+                    pub map: ron::Map,
+                }
+
+                #[derive(Deserialize)]
+                pub enum Plugin {
+                    Raw(ron::Value),
+                    Named { settings: serde_json::Value, port: u16 },
+                }
+                "#,
+            )
+            .unwrap();
+        let root = analyzer.get_type_info("crate::Config").expect("Config");
+
+        let errors = |content: &str| {
+            validate_ron_with_analyzer(content, None, root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+        };
+        let document = |pair: &str, plugin: &str, map: &str| {
+            format!(
+                "Config(\n    extra: Named(x: [1, \"a\"], y: {{1: ()}}),\n    \
+                 meta: {{\"a\": Foo(1), \"b\": \"s\", \"c\": None}},\n    \
+                 json: Some({{\"k\": [true, 1.5]}}),\n    list: [1, \"two\", (a: 3), Bare],\n    \
+                 pair: {pair},\n    plugin: {plugin},\n    \
+                 keyed: {{(1, 2): 3, \"k\": 4}},\n    map: {map},\n)"
+            )
+        };
+
+        // Every one of these `ron` loads, and so does the server.
+        for content in [
+            document("(1, [true])", "Raw(Anything(1))", "{}"),
+            document(
+                "(1, ())",
+                "Named(settings: (a: 1), port: 3)",
+                "{\"q\": 1, 2: [3]}",
+            ),
+        ] {
+            ron::from_str::<Config>(&content).unwrap_or_else(|e| panic!("{content}: {e}"));
+            assert_eq!(errors(&content), Vec::<String>::new(), "{content}");
+        }
+
+        // What sits next to such a value is checked as before, and a
+        // `ron::Map` is held to the braces `ron` requires of it.
+        for (content, expected) in [
+            (
+                document("(300, 1)", "Named(settings: 1, port: \"x\")", "{}"),
+                vec![
+                    "Type mismatch: 300 is out of range for u8",
+                    "Type mismatch: expected u16, got string",
+                ],
+            ),
+            (
+                document("(1, 1)", "Raw(1)", "(a: 1)"),
+                vec![
+                    "Type mismatch: BTreeMap<ron::Value,ron::Value> is written as a map, \
+                     in braces, not as a struct",
+                ],
+            ),
+            (
+                document("(1, 1)", "Raw(1)", "[1]"),
+                vec!["Type mismatch: expected BTreeMap<ron::Value,ron::Value>, got array"],
+            ),
+        ] {
+            assert!(ron::from_str::<Config>(&content).is_err(), "{content}");
+            assert_eq!(errors(&content), expected, "{content}");
+        }
     }
 
     /// An `Option` field is filled in with `None` when the document leaves it

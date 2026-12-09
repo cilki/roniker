@@ -1017,6 +1017,10 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
         // `char()` — which is what the opaque fallback below used to insert.
         "char" => Some("'a'"),
         _ if is_number_type(&clean) => Some("0"),
+        // A `ron::Value` or `serde_json::Value` reads anything, and `()` is
+        // the value that says nothing: its unit, or JSON's `null`. The
+        // opaque `Value()` below is read too, but as an empty sequence.
+        _ if crate::rust_analyzer::is_any_value(&clean) => Some("()"),
         _ => None,
     };
     if let Some(literal) = literal {
@@ -1204,6 +1208,19 @@ mod tests {
         // way RON spells a type: by its last path segment.
         assert_eq!(default_value("Server"), "Server()");
         assert_eq!(default_value("config::Server"), "Server()");
+
+        // A value that takes anything is filled in with the one that says
+        // nothing, rather than a `Value()` that `ron` reads as `[]`. A
+        // `ron::Map` is the map it is.
+        assert_eq!(default_value("ron::Value"), "()");
+        assert_eq!(default_value("serde_json::Value"), "()");
+        assert_eq!(default_value("Box<ron::value::Value>"), "()");
+        assert_eq!(default_value("ron::Map"), "{}");
+        assert_eq!(ron::from_str::<ron::Value>("()").unwrap(), ron::Value::Unit);
+        assert_eq!(
+            ron::from_str::<serde_json::Value>("()").unwrap(),
+            serde_json::Value::Null
+        );
     }
 
     /// A field that names a std type through its module path used to miss

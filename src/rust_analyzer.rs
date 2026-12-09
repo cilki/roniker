@@ -338,7 +338,34 @@ pub(crate) fn is_custom_type(clean: &str) -> bool {
         && !is_std_generic(clean)
         && !is_std_composite(clean)
         && std_type(clean).is_none()
+        && !is_any_value(clean)
 }
+
+/// Whether an already-normalized type name is a self-describing value type —
+/// `ron::Value` or `serde_json::Value` — which deserializes whatever the
+/// document writes for it, and so a type no value can mismatch.
+///
+/// A configuration holds one wherever it takes free-form data (plugin
+/// settings, metadata passed through), and it lives in a crate the build
+/// script can't register: such a field used to get `unknown-type`, at the
+/// declaration and at every value written for it, on a document the
+/// application loads.
+///
+/// The name is matched as the analyzer records it, which is the path the
+/// source spells or a `use` item imports (`use ron::Value;` is read as
+/// `ron::Value`). A bare `Value` brought in by a glob import is left alone,
+/// since it is as likely to be a type of the consumer's own.
+pub(crate) fn is_any_value(clean: &str) -> bool {
+    matches!(
+        clean,
+        "ron::Value" | "ron::value::Value" | "serde_json::Value" | "serde_json::value::Value"
+    )
+}
+
+/// What `ron::Map` is read as: a map whose keys and values are each any value,
+/// which is what it deserializes. Unlike a `ron::Value`, it takes only a map,
+/// written in braces, so it is checked like the `BTreeMap` it wraps.
+const RON_MAP: &str = "BTreeMap<ron::Value,ron::Value>";
 
 /// Drop the module path in front of a standard-library type name, so that the
 /// `std::collections::HashMap<String, u32>` a crate that doesn't import the
@@ -390,14 +417,19 @@ fn unqualify_std_type(type_name: &str) -> &str {
 /// Reduce a type name to the spelling the crate's type checks are written
 /// against: no lifetime arguments ([`strip_lifetimes`]), no whitespace
 /// ([`strip_type_whitespace`]) and no module path in front of a
-/// standard-library name ([`unqualify_std_type`]).
+/// standard-library name ([`unqualify_std_type`]). `ron::Map` is spelled as
+/// the map it is ([`RON_MAP`]).
 pub(crate) fn normalize_type_name(type_name: &str) -> Cow<'_, str> {
-    match strip_lifetimes(type_name) {
+    let name = match strip_lifetimes(type_name) {
         Cow::Borrowed(name) => unqualify_whitespace(name),
         // A name holding a lifetime has already been copied, and there are few
         // enough of those that reusing the copy is not worth threading the two
         // strips together.
         Cow::Owned(name) => Cow::Owned(unqualify_whitespace(&name).into_owned()),
+    };
+    match name.as_ref() {
+        "ron::Map" | "ron::value::Map" => Cow::Borrowed(RON_MAP),
+        _ => name,
     }
 }
 
@@ -1665,6 +1697,43 @@ mod tests {
                 "crate::Config".to_string(),
                 "stopped".to_string(),
                 "OffsetDateTime".to_string()
+            )]
+        );
+    }
+
+    /// `ron::Value`, `serde_json::Value` and `ron::Map` live in crates the
+    /// build script can't read, and need no definition: they take any value,
+    /// or any map. A `Value` of the consumer's own is still asked about.
+    #[test]
+    fn test_validate_field_types_knows_the_any_value_types() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "crate::Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("a", "ron::Value"),
+                field("b", "Option<ron::value::Value>"),
+                field("c", "Vec<serde_json::Value>"),
+                field(
+                    "d",
+                    "std::collections::HashMap<String, serde_json::value::Value>",
+                ),
+                field("e", "ron::Map"),
+                field("f", "Value"),
+            ]),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            analyzer.validate_field_types(),
+            vec![(
+                "crate::Config".to_string(),
+                "f".to_string(),
+                "Value".to_string()
             )]
         );
     }
