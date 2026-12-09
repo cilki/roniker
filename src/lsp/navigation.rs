@@ -106,7 +106,7 @@ fn map_half_type(clean: &str, key: bool) -> Option<String> {
             return Some(normalize_type(half).into_owned());
         }
         current = single_value_wrapped_type(&current)
-            .or_else(|| wrapped_type(&current, &ARRAY_WRAPPERS))?
+            .or_else(|| array_element_type(&current))?
             .to_string();
     }
     None
@@ -339,6 +339,7 @@ mod tests {
             by_region: HashMap<Region, Prod>,
             nested: HashMap<String, Option<BTreeMap<Region, Vec<Prod>>>>,
             keyed: Vec<HashMap<(u8, Region), u8>>,
+            boxed: Box<[HashMap<Region, Prod>]>,
         }
         pub enum Rule { Rate(u32, Prod), Two(Prod, Region), Nested(u8, (u8, Prod)) }
         pub struct Pair(pub u8, pub Prod);
@@ -467,6 +468,11 @@ mod tests {
             ),
             // A position of a key, in a `Vec` of maps.
             ("Config(keyed: [{(1, (name: |)): 2}])", "crate::Region"),
+            // A boxed slice of maps, which serde reads like a `Vec`.
+            (
+                "Config(boxed: [{(name: |): (region: \"a\")}])",
+                "crate::Region",
+            ),
         ] {
             assert_eq!(owner_at(document).as_deref(), Some(expected), "{document}");
         }
