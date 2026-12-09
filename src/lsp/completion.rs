@@ -215,13 +215,23 @@ fn value_steps<'a>(
                 }
                 match entry {
                     // Past the entry's colon is its value; before it, its key.
-                    Some(entry) => match ts_utils::child_by_kind(&entry, ":") {
-                        Some(colon) if cursor >= colon.end_byte() => (
-                            ValueStep::MapValue,
-                            colon.next_sibling().filter(|value| contains(value)),
-                        ),
-                        _ => (ValueStep::MapKey, entry.named_child(0)),
-                    },
+                    // A comment on either side of the colon is neither.
+                    Some(entry) => {
+                        let mut walk = entry.walk();
+                        let mut halves = entry
+                            .named_children(&mut walk)
+                            .filter(|child| !ts_utils::is_comment(child));
+                        let key = halves.next();
+                        match ts_utils::child_by_kind(&entry, ":") {
+                            Some(colon) if cursor >= colon.end_byte() => (
+                                ValueStep::MapValue,
+                                halves.find(|value| {
+                                    value.start_byte() >= colon.end_byte() && contains(value)
+                                }),
+                            ),
+                            _ => (ValueStep::MapKey, key),
+                        }
+                    }
                     // Between entries a new key is about to be written.
                     None => (ValueStep::MapKey, None),
                 }
@@ -364,10 +374,7 @@ fn with_placeholder_in_open_parens(
     if bytes.get(close) != Some(&b')') {
         return None;
     }
-    if !content[..open]
-        .trim_end()
-        .ends_with([':', '[', '{', '(', ','])
-    {
+    if !last_significant_byte(&content[..open]).is_some_and(|b| b":[{(,".contains(&b)) {
         return None;
     }
 
@@ -383,6 +390,35 @@ fn with_placeholder_in_open_parens(
     patched.push_str(&blank(&content[cursor..close]));
     patched.push_str(&content[close..]);
     Some(patched)
+}
+
+/// The last byte of `text` that is neither whitespace nor in a comment, lexed
+/// the way `ron` lexes it — what decides whether the parentheses after it are
+/// where a value goes. A comment may sit between a field's colon and its
+/// value (`server: /* primary */ (|)`), and it was read as the value's name,
+/// so the fields of the struct were not offered.
+///
+/// A string or char counts as its closing quote, so a `//` or `/*` inside one
+/// is not read as a comment.
+fn last_significant_byte(text: &str) -> Option<u8> {
+    let masked = super::ts_utils::mask_for_grammar(text);
+    let bytes = masked.as_bytes();
+    let mut last = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = super::ts_utils::skip_comment_or_quoted(bytes, i) {
+            if bytes[i] != b'/' {
+                last = Some(bytes[i]);
+            }
+            i = end;
+        } else {
+            if !bytes[i].is_ascii_whitespace() {
+                last = Some(bytes[i]);
+            }
+            i += 1;
+        }
+    }
+    last
 }
 
 /// `content` with the delimiters it leaves open closed at its end, or `None`

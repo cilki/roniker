@@ -2469,6 +2469,7 @@ Document::new(content.to_string()),
                     ("fallback", "Option<Mode>"),
                     ("maybe_modes", "Option<Vec<Mode>>"),
                     ("by_name", "HashMap<String, Mode>"),
+                    ("lists", "HashMap<String, Vec<Mode>>"),
                     ("ports", "Box<Vec<u16>>"),
                     ("route", "(u16, Mode)"),
                     ("routes", "Vec<(String, Mode)>"),
@@ -2527,6 +2528,14 @@ Document::new(content.to_string()),
             ("Config(by_name: {\"a\": |})", &variants),
             ("Config(by_name: {\"a\": Fast, \"b\": Sl|})", &variants),
             ("Config(by_name: {|})", &vec!["\"\""]),
+            ("Config(lists: {\"a\": [|]})", &variants),
+            // A comment beside the colon is neither the key nor the value.
+            ("Config(lists: {\"a\": /* c */ [|]})", &variants),
+            ("Config(lists: {\"a\" /* c */ : [|]})", &variants),
+            (
+                "Config(lists: {/* c */ \"a\": // c\n [Fast, |]})",
+                &variants,
+            ),
             ("Config(ports: [|])", &vec!["0"]),
             // A tuple's element takes the type of its position. Inside the
             // `()` that accepting the tuple's snippet leaves behind, another
@@ -2626,6 +2635,15 @@ Document::new(content.to_string()),
             ("Config(servers: [(|)])", &server),
             ("Config(servers: [Server(host: \"a\"), (|)])", &server),
             ("Config(backup: Some((|)))", &server),
+            // A comment between the colon and the value is no name.
+            ("Config(server: /* primary */ (|))", &server),
+            ("Config(server: // primary\n    (|))", &server),
+            (
+                "Config(server: /* a /* nested */ b */ (\n    |\n))",
+                &server,
+            ),
+            ("Config(servers: [/* first */ (|)])", &server),
+            ("Config(backup: Some( /* c */ (|)))", &server),
             // Once a field is written the value parsed as a struct already.
             ("Config(server: (host: \"a\", |))", &vec!["port"]),
             // A tuple's parentheses still take the values of its positions,
@@ -2637,6 +2655,7 @@ Document::new(content.to_string()),
             ("Config(route: (\n    |\n))", &vec!["0"]),
             ("Config(route: (1|))", &vec!["0"]),
             ("Config(routes: [(\n    |\n)])", &vec!["0"]),
+            ("Config(route: /* c */ ( | ))", &vec!["0"]),
             ("Config(\n    route: (\n        |", &vec!["0"]),
             // And with more of the document after the value.
             (
