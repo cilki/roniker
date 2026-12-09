@@ -3775,6 +3775,27 @@ mod tests {
             "got {errors:?}"
         );
 
+        // Written without a digit before the point, a float is still one:
+        // the grammar alone read `.5` as the integer `5`, which a `u16` holds.
+        for literal in [".5", "-.5", "+.5", ".5e3", "Some(.5)"] {
+            let errors = numeric_errors("Option<u16>", literal);
+            assert!(
+                errors.iter().any(|m| m.contains("expected u16, got float")),
+                "{literal}: got {errors:?}"
+            );
+        }
+        for (type_name, literal) in [
+            ("f64", ".5"),
+            ("f32", "-.25e-3"),
+            ("Option<f64>", "Some(+.5)"),
+        ] {
+            let errors = numeric_errors(type_name, literal);
+            assert!(
+                errors.is_empty(),
+                "{literal} is valid for {type_name}, got {errors:?}"
+            );
+        }
+
         let errors = numeric_errors("String", "1");
         assert!(
             errors

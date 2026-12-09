@@ -22,6 +22,12 @@ use tree_sitter::{Node, Parser, Point, Tree};
 /// an `ERROR` holding `u8`, which breaks the value around it — `Some(30u64)`
 /// stops being a `Some` at all — though `ron` reads it fine.
 ///
+/// Nor does it know a float with no digit before its point, `.5`, which `ron`
+/// reads as `0.5`. The grammar reads it as an `ERROR` holding the `.` and the
+/// integer `5`, so the value was checked as an integer — `port: .5` for a
+/// `u16` went unreported — and the document was never formatted. The point
+/// and the first digit trade places, `5.`, a float of the same length.
+///
 /// The RON grammar lexes a raw string as `r`, any `#`s, `"`, as much as it can
 /// of the rest of the line, and a last `"`. That is the longest match, not the
 /// first closing delimiter, so `host: r"h", user: "u"` reads as one field whose
@@ -188,13 +194,27 @@ pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
                     out[i..i + 4].copy_from_slice(b"-0.0");
                     i += 4;
                 } else {
-                    if bytes[i] == b'+' && word.first().is_some_and(u8::is_ascii_digit) {
+                    let leading_point = bytes.get(i + 1) == Some(&b'.')
+                        && bytes.get(i + 2).is_some_and(u8::is_ascii_digit);
+                    if bytes[i] == b'+'
+                        && (word.first().is_some_and(u8::is_ascii_digit) || leading_point)
+                    {
                         // The number itself, its suffix included, is masked by
                         // the arm above on the next byte.
                         masked.get_or_insert_with(|| bytes.to_vec())[i] = b'-';
                     }
                     i += 1;
                 }
+            }
+            // A float written without a digit before its point, `.5`. Numbers
+            // are consumed whole above, so a `.` here never sits inside one.
+            // Swapping the point with the digit after it gives `5.`, which
+            // the grammar reads as a float; the rest of the literal, a suffix
+            // included, is left to the number arm on the next byte.
+            b'.' if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => {
+                let out = masked.get_or_insert_with(|| bytes.to_vec());
+                out.swap(i, i + 1);
+                i += 1;
             }
             _ => i += 1,
         }
@@ -1283,6 +1303,12 @@ mod tests {
                 "(a: -inf, b: +inf, c: -NaN, d: [+NaN])",
                 "(a: -0.0, b: -0.0, c: -0.0, d: [-0.0])",
             ),
+            // A float with no digit before its point trades the point for its
+            // first digit, whatever sign, exponent or suffix comes with it.
+            (
+                "(a: .5, b: -.25, c: +.5, d: .5e3, e: .5f64, f: [.5_5])",
+                "(a: 5., b: -2.5, c: -5., d: 5.e3, e: 5.___, f: [5._5])",
+            ),
             // A nested block comment, and one closing after an even run of
             // `*`s, keep only their outer delimiters. What looks like a raw
             // string inside one is left alone.
@@ -1331,6 +1357,9 @@ mod tests {
             // signed words that are neither.
             r#"(a: -5, b: inf, c: NaN, d: -infinity, e: "+1", f: '+' // -inf
                 )"#,
+            // Points that start no float: inside a number, a string, a
+            // comment or a raw identifier, and one followed by no digit.
+            r#"(a: 1.5, b: 1., c: ".5", d: '.' /* .5 */, e: ._5, f: +.e3) // .5"#,
         ] {
             assert!(
                 matches!(mask_for_grammar(content), Cow::Borrowed(_)),
@@ -1487,6 +1516,40 @@ mod tests {
                 ("identifier", "inf"),
             ]
         );
+    }
+
+    /// A float written without a digit before its point is one `float`
+    /// spanning all of it: the grammar alone read `.5` as an `ERROR` and the
+    /// integer `5`, so `port: .5` was checked as the integer it isn't.
+    #[test]
+    fn test_parse_leading_point_float_fields() {
+        let content = "Cfg(a: .5, b: -.25, c: Some(+.5e3), d: [.5f64], e: 2)";
+        let tree = parse(content);
+        assert!(
+            !tree.root_node().has_error(),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        let value = find_main_value(&tree).unwrap();
+        let values: Vec<_> = struct_fields(&value)
+            .iter()
+            .map(|field| {
+                let value = field_value(field).unwrap();
+                (value.kind(), node_text(&value, content).unwrap())
+            })
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("float", ".5"),
+                ("float", "-.25"),
+                ("struct", "Some(+.5e3)"),
+                ("array", "[.5f64]"),
+                ("integer", "2"),
+            ]
+        );
+        let some = field_value(&struct_fields(&value)[2]).unwrap();
+        assert_eq!(unwrap_some(&some, content).map(|n| n.kind()), Some("float"));
     }
 
     #[test]
