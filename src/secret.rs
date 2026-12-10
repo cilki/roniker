@@ -45,7 +45,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use age::armor::{ArmoredReader, ArmoredWriter, Format};
-use serde::de::{self, Deserialize, Deserializer, Visitor};
+use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, Visitor};
 
 /// The environment variable holding the identities that decrypt a [`Secret`].
 pub const IDENTITY_VAR: &str = "RONIKER_IDENTITY";
@@ -102,6 +102,40 @@ where
     }
 }
 
+/// Refuses a number or a `bool` where a [`Secret`]'s string belongs.
+///
+/// Either is a plaintext nobody encrypted yet, the same as a string without
+/// the armor, and the language server flags the two alike as
+/// `plaintext-secret`. It is reported as one, and without the value, which
+/// serde's own "invalid type" error would spell out in full.
+macro_rules! refuse_plaintext_scalars {
+    ($value:ty) => {
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<$value, E> {
+            Err(E::custom(NotEncrypted))
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<$value, E> {
+            Err(E::custom(NotEncrypted))
+        }
+
+        fn visit_i128<E: de::Error>(self, _: i128) -> Result<$value, E> {
+            Err(E::custom(NotEncrypted))
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<$value, E> {
+            Err(E::custom(NotEncrypted))
+        }
+
+        fn visit_u128<E: de::Error>(self, _: u128) -> Result<$value, E> {
+            Err(E::custom(NotEncrypted))
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<$value, E> {
+            Err(E::custom(NotEncrypted))
+        }
+    };
+}
+
 struct SecretVisitor<T>(PhantomData<T>);
 
 impl<'de, T> Visitor<'de> for SecretVisitor<T>
@@ -115,14 +149,16 @@ where
         f.write_str("an age-encrypted, armored string")
     }
 
+    refuse_plaintext_scalars!(Secret<T>);
+
     fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        let ciphertext = String::deserialize(d)?;
+        let ciphertext = Ciphertext.deserialize(d)?;
         self.visit_str(&ciphertext)
     }
 
     fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let ciphertext: String = seq
-            .next_element()?
+        let ciphertext = seq
+            .next_element_seed(Ciphertext)?
             .ok_or_else(|| de::Error::invalid_length(0, &self))?;
         if seq.next_element::<de::IgnoredAny>()?.is_some() {
             return Err(de::Error::invalid_length(2, &self));
@@ -138,6 +174,31 @@ where
             .parse()
             .map(Secret)
             .map_err(|e| E::custom(format_args!("invalid decrypted secret: {e}")))
+    }
+}
+
+/// The one value inside `Secret(..)`: the ciphertext, read like the bare one.
+struct Ciphertext;
+
+impl<'de> DeserializeSeed<'de> for Ciphertext {
+    type Value = String;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Ciphertext {
+    type Value = String;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an age-encrypted, armored string")
+    }
+
+    refuse_plaintext_scalars!(String);
+
+    fn visit_str<E: de::Error>(self, ciphertext: &str) -> Result<String, E> {
+        Ok(ciphertext.to_owned())
     }
 }
 
@@ -298,11 +359,22 @@ const ARMOR_BEGIN: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
 fn armor(ciphertext: &str) -> anyhow::Result<String> {
     let armor = unindent(ciphertext);
     if !armor.starts_with(ARMOR_BEGIN) {
-        anyhow::bail!(
-            "secret is not encrypted: a Secret holds an age-encrypted, armored string starting with {ARMOR_BEGIN}"
-        );
+        anyhow::bail!("{NotEncrypted}");
     }
     Ok(armor)
+}
+
+/// The error for a plaintext where a [`Secret`] belongs, which leaves the
+/// plaintext out.
+struct NotEncrypted;
+
+impl fmt::Display for NotEncrypted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "secret is not encrypted: a Secret holds an age-encrypted, armored string starting with {ARMOR_BEGIN}"
+        )
+    }
 }
 
 /// Decrypts an armored age ciphertext with the identities in scope, or else
@@ -526,13 +598,32 @@ mod tests {
             "Secret(\"  \")",
             "Secret(\"age-encryption.org/v1\")",
             "Secret(\"-----BEGIN AGE ENCRYPTED\")",
+            // The language server flags these as `plaintext-secret` too, and
+            // serde's own error would have spelled the value out.
+            "8080",
+            "Secret(8080)",
+            "-8080",
+            "Secret(-8080)",
+            "8080.5",
+            "Secret(8080.5)",
+            "340282366920938463463374607431768211455",
+            "true",
+            "Secret(true)",
+            "'h'",
+            "Secret('h')",
         ] {
             let err = identities
                 .scope(|| ron::from_str::<Secret>(value))
                 .unwrap_err()
                 .to_string();
             assert!(err.contains(NOT_ENCRYPTED), "{value}: {err}");
-            assert!(!err.contains("hunter2"), "{value}: {err}");
+            for plaintext in ["hunter2", "8080", "3402823", "true"] {
+                assert!(!err.contains(plaintext), "{value}: {err}");
+            }
+            if !value.contains('"') {
+                // A number or a bool never reaches `decrypt`.
+                continue;
+            }
 
             assert!(
                 identities
