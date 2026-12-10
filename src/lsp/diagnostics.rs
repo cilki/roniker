@@ -538,11 +538,14 @@ fn tree_satisfies(node: &tree_sitter::Node, content: &str, declared: &str) -> bo
         ("boolean", "bool") | ("char", "char") => true,
         // An integer literal in a float field is fine — serde widens it — and
         // [`check_type_mismatch`] deliberately lets it through — as long as it
-        // is decimal, since `ron` reads a float's digits as a float.
-        ("float", "f32" | "f64") => true,
-        ("integer", "f32" | "f64") => {
-            !super::ts_utils::node_text(node, content).is_some_and(has_radix_prefix)
-        }
+        // is decimal, since `ron` reads a float's digits as a float. Either way
+        // a suffix has to name the field's own type: `ron` reads `1.5f64` and
+        // `5u8` only as an `f64` and a `u8`, never as an `f32`.
+        ("float" | "integer", "f32" | "f64") => super::ts_utils::node_text(node, content)
+            .is_some_and(|text| {
+                !has_radix_prefix(text)
+                    && super::ts_utils::number_suffix(text).is_none_or(|suffix| suffix == declared)
+            }),
         ("integer", _) => {
             // The document has already been deserialized once, so the literal
             // is one `ron` accepts; what is left to check is whether the
@@ -2603,6 +2606,8 @@ mod tests {
             ("Option<u64>", "30u64"),
             ("Vec<u8>", "[1u8, 2]"),
             ("Box<i8>", "-1i8"),
+            ("Option<f32>", "Some(1.5f32)"),
+            ("Vec<f64>", "[2f64, 1, 0.5]"),
         ] {
             let errors = numeric_errors(type_name, literal);
             assert!(
@@ -2651,6 +2656,28 @@ mod tests {
                 "Vec<u16>",
                 "[1u16, 2u8]",
                 "expected u16, got 2u8, which reads only as u8",
+            ),
+            // Behind a wrapper, a float field was settled by the literal's
+            // kind alone, suffix or not.
+            (
+                "Option<f32>",
+                "Some(1.5f64)",
+                "expected f32, got 1.5f64, which reads only as f64",
+            ),
+            (
+                "Option<f64>",
+                "Some(5u8)",
+                "expected f64, got 5u8, which reads only as u8",
+            ),
+            (
+                "Vec<f32>",
+                "[1.5f32, 2e3f64]",
+                "expected f32, got 2e3f64, which reads only as f64",
+            ),
+            (
+                "Box<f64>",
+                "1.5f32",
+                "expected f64, got 1.5f32, which reads only as f32",
             ),
         ] {
             let errors = numeric_errors(type_name, literal);
