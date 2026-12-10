@@ -200,7 +200,7 @@ impl Identities {
         // What `age -p -a` makes of an identity file, which the age CLI asks
         // the passphrase for. There is no one to ask here, and read as the SSH
         // key its armor looks like, it would only be "invalid".
-        if first_line == "-----BEGIN AGE ENCRYPTED FILE-----" {
+        if first_line == ARMOR_BEGIN {
             anyhow::bail!(
                 "{name} is a passphrase-protected age identity file, which can't be used to decrypt secrets: decrypt it with `age -d` first"
             );
@@ -252,7 +252,7 @@ impl Identities {
     /// Whitespace around each line of the armor is ignored, so a ciphertext
     /// indented to line up with the document around it still decrypts.
     pub fn decrypt(&self, ciphertext: &str) -> anyhow::Result<Vec<u8>> {
-        let armor = unindent(ciphertext);
+        let armor = armor(ciphertext)?;
         let decryptor = age::Decryptor::new_buffered(ArmoredReader::new(armor.as_bytes()))
             .map_err(|e| anyhow::anyhow!("invalid secret: {e}"))?;
         let mut reader = decryptor
@@ -283,9 +283,34 @@ pub(crate) fn unindent(ciphertext: &str) -> String {
         .join("\n")
 }
 
+/// The first line of an armored age ciphertext.
+const ARMOR_BEGIN: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
+
+/// The armor of `ciphertext`, unindented, or an error when it isn't one.
+///
+/// A string that doesn't open with the armor's first line is a plaintext
+/// nobody encrypted yet — the state the language server flags as
+/// `plaintext-secret`. Handed to age as it is, it would be read as a binary
+/// age file and refused as "failed to fill whole buffer", or not reach age at
+/// all when no identity is set, which says nothing about what is wrong with
+/// the document. The plaintext itself is left out of the error, which may
+/// well end up in a log.
+fn armor(ciphertext: &str) -> anyhow::Result<String> {
+    let armor = unindent(ciphertext);
+    if !armor.starts_with(ARMOR_BEGIN) {
+        anyhow::bail!(
+            "secret is not encrypted: a Secret holds an age-encrypted, armored string starting with {ARMOR_BEGIN}"
+        );
+    }
+    Ok(armor)
+}
+
 /// Decrypts an armored age ciphertext with the identities in scope, or else
 /// those from the environment.
 fn decrypt(ciphertext: &str) -> anyhow::Result<Vec<u8>> {
+    // Before looking for identities, so that a plaintext is reported as one
+    // whether or not the application was given any.
+    armor(ciphertext)?;
     let identities = match SCOPED.with(|s| s.borrow().clone()) {
         Some(identities) => identities,
         None => Identities::from_env()?.ok_or_else(|| {
@@ -487,13 +512,57 @@ mod tests {
         );
     }
 
+    /// A plaintext nobody encrypted yet is the commonest way to get a secret
+    /// wrong, and it used to come back as age's "failed to fill whole buffer",
+    /// or as "no identity to decrypt the secret with" when the application ran
+    /// without one, neither of which says the value isn't encrypted.
     #[test]
     fn plaintext_is_not_accepted_as_a_secret() {
+        const NOT_ENCRYPTED: &str = "secret is not encrypted";
         let (identities, _) = keypair();
-        let err = identities
-            .scope(|| ron::from_str::<Secret>("Secret(\"hunter2\")"))
-            .unwrap_err();
-        assert!(err.to_string().contains("invalid secret"), "{err}");
+        for value in [
+            "Secret(\"hunter2\")",
+            "\"hunter2\"",
+            "Secret(\"  \")",
+            "Secret(\"age-encryption.org/v1\")",
+            "Secret(\"-----BEGIN AGE ENCRYPTED\")",
+        ] {
+            let err = identities
+                .scope(|| ron::from_str::<Secret>(value))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(NOT_ENCRYPTED), "{value}: {err}");
+            assert!(!err.contains("hunter2"), "{value}: {err}");
+
+            assert!(
+                identities
+                    .decrypt(value)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(NOT_ENCRYPTED),
+                "{value}"
+            );
+        }
+
+        // With no identity in scope or in the environment, a plaintext is
+        // still reported as one rather than as a missing identity. Only when
+        // neither variable is set in the environment the tests run in.
+        if std::env::var_os(IDENTITY_VAR).is_none() && std::env::var_os(IDENTITY_FILE_VAR).is_none()
+        {
+            let err = ron::from_str::<Secret>("Secret(\"hunter2\")").unwrap_err();
+            assert!(err.to_string().contains(NOT_ENCRYPTED), "{err}");
+        }
+    }
+
+    /// A truncated armor is not a plaintext: it is still handed to age, whose
+    /// reason is the one reported.
+    #[test]
+    fn a_broken_armor_is_reported_by_age() {
+        let (identities, recipient) = keypair();
+        let ciphertext = encrypt(b"hunter2", &[&recipient]).unwrap();
+        let truncated: String = ciphertext.lines().take(2).collect::<Vec<_>>().join("\n");
+        let err = identities.decrypt(&truncated).unwrap_err().to_string();
+        assert!(err.starts_with("invalid secret: "), "{err}");
     }
 
     #[test]
