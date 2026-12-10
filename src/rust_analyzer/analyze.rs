@@ -723,7 +723,9 @@ fn extract_docs(attrs: &[syn::Attribute]) -> Option<String> {
 
 /// The lines of one `#[doc]` value. A `///` line is a single line already; a
 /// `/** */` block is split, and its decoration removed: a first or last line
-/// made only of `*`s, and a leading `*` that every line carries.
+/// made only of `*`s, and a leading `*` that every line carries. As in rustdoc,
+/// the first line is let off that last test, since the Javadoc style opens with
+/// text on the `/**` line itself and starts the stars on the line below it.
 fn doc_fragment_lines(value: &str) -> Vec<String> {
     let mut lines: Vec<&str> = value.lines().collect();
     if lines.len() <= 1 {
@@ -740,12 +742,14 @@ fn doc_fragment_lines(value: &str) -> Vec<String> {
 
     let starred = lines
         .iter()
+        .skip(1)
         .all(|line| line.trim().is_empty() || line.trim_start().starts_with('*'));
     lines
         .into_iter()
-        .map(|line| match line.trim_start().strip_prefix('*') {
+        .enumerate()
+        .map(|(i, line)| match line.trim_start().strip_prefix('*') {
             Some(rest) if starred => rest.to_string(),
-            _ if starred => String::new(),
+            _ if starred && i > 0 => String::new(),
             _ => line.to_string(),
         })
         .collect()
@@ -1061,6 +1065,12 @@ mod tests {
         assert_eq!(
             docs_of("/**\n * Line A\n *   indented B\n */\nstruct S;").as_deref(),
             Some("Line A\n  indented B")
+        );
+        // Javadoc style: text on the opening line, stars from the next one.
+        // The stars are still decoration, not a Markdown list.
+        assert_eq!(
+            docs_of("/** Summary line.\n * More detail.\n *\n * - item\n */\nstruct S;").as_deref(),
+            Some("Summary line.\nMore detail.\n\n- item")
         );
         assert_eq!(
             docs_of("/**\n    Plain block\n        indented\n*/\nstruct S;").as_deref(),

@@ -1336,7 +1336,7 @@ fn push_docs(hover_text: &mut String, docs: &Option<String>) {
     }
 }
 
-/// Append a hover's `**Fields:**` list, one line per field with its type and
+/// Append a hover's `**Fields:**` list, one item per field with its type and
 /// docs, when there are fields to list.
 fn push_field_list(hover_text: &mut String, fields: &[rust_analyzer::FieldInfo]) {
     if fields.is_empty() {
@@ -1346,10 +1346,29 @@ fn push_field_list(hover_text: &mut String, fields: &[rust_analyzer::FieldInfo])
     for field in fields {
         hover_text.push_str(&format!("- `{}`: `{}`", field.name, field.type_name));
         if let Some(docs) = &field.docs {
-            hover_text.push_str(&format!(" - {}", docs));
+            hover_text.push_str(" - ");
+            hover_text.push_str(&indent_list_item_continuation(docs));
         }
         hover_text.push('\n');
     }
+}
+
+/// `docs` laid out as the content of a `- ` list item: every line after the
+/// first indented by the two columns the marker takes. Without it, a field's
+/// second paragraph, its code block or its own bullet list would end the
+/// field's item and be read as text between the items, or as an item of the
+/// field list.
+fn indent_list_item_continuation(docs: &str) -> String {
+    let mut lines = docs.lines();
+    let mut out = lines.next().unwrap_or_default().to_string();
+    for line in lines {
+        out.push('\n');
+        if !line.is_empty() {
+            out.push_str("  ");
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1998,6 +2017,38 @@ Document::new(content.to_string()),
         } else {
             panic!("Expected Markup hover contents");
         }
+    }
+
+    /// A field documented over several paragraphs stays inside its own item
+    /// of the type hover's field list: its second paragraph, code block and
+    /// bullets are indented under it, rather than ending the list and showing
+    /// up as text between two fields or as a field of their own.
+    #[test]
+    fn test_type_hover_keeps_multi_paragraph_field_docs_in_their_item() {
+        let field = |name: &str, docs: Option<&str>| FieldInfo {
+            name: name.to_string(),
+            type_name: "u16".to_string(),
+            docs: docs.map(str::to_string),
+            ..Default::default()
+        };
+        let type_info = TypeInfo {
+            name: "crate::Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                field(
+                    "port",
+                    Some("Port to bind.\n\n    port: 8080\n\n- `0` picks one"),
+                ),
+                field("backlog", None),
+            ]),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            format_type_hover(&type_info),
+            "```rust\nstruct Config\n```\n\n**Fields:**\n\
+             - `port`: `u16` - Port to bind.\n\n      port: 8080\n\n  - `0` picks one\n\
+             - `backlog`: `u16`\n"
+        );
     }
 
     /// Test that hover returns None for positions with no meaningful content
