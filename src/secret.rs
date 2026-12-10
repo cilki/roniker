@@ -102,13 +102,14 @@ where
     }
 }
 
-/// Refuses a number or a `bool` where a [`Secret`]'s string belongs.
+/// Refuses a number, a `bool` or a byte string where a [`Secret`]'s string
+/// belongs, without the value, which serde's own "invalid type" error would
+/// spell out in full.
 ///
-/// Either is a plaintext nobody encrypted yet, the same as a string without
-/// the armor, and the language server flags the two alike as
-/// `plaintext-secret`. It is reported as one, and without the value, which
-/// serde's own "invalid type" error would spell out in full.
-macro_rules! refuse_plaintext_scalars {
+/// A number or a `bool` is a plaintext nobody encrypted yet, the same as a
+/// string without the armor, and the language server flags the two alike as
+/// `plaintext-secret`. It is reported as one.
+macro_rules! refuse_without_the_value {
     ($value:ty) => {
         fn visit_bool<E: de::Error>(self, _: bool) -> Result<$value, E> {
             Err(E::custom(NotEncrypted))
@@ -133,6 +134,17 @@ macro_rules! refuse_plaintext_scalars {
         fn visit_f64<E: de::Error>(self, _: f64) -> Result<$value, E> {
             Err(E::custom(NotEncrypted))
         }
+
+        // Not a plaintext the language server knows (it reports a byte string
+        // as the wrong shape), but serde's default error would print the
+        // bytes all the same. `visit_borrowed_bytes` and `visit_byte_buf`
+        // forward here.
+        fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<$value, E> {
+            Err(E::invalid_type(
+                de::Unexpected::Other("a byte string"),
+                &self,
+            ))
+        }
     };
 }
 
@@ -149,7 +161,7 @@ where
         f.write_str("an age-encrypted, armored string")
     }
 
-    refuse_plaintext_scalars!(Secret<T>);
+    refuse_without_the_value!(Secret<T>);
 
     fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
         let ciphertext = Ciphertext.deserialize(d)?;
@@ -195,7 +207,7 @@ impl<'de> Visitor<'de> for Ciphertext {
         f.write_str("an age-encrypted, armored string")
     }
 
-    refuse_plaintext_scalars!(String);
+    refuse_without_the_value!(String);
 
     fn visit_str<E: de::Error>(self, ciphertext: &str) -> Result<String, E> {
         Ok(ciphertext.to_owned())
@@ -633,6 +645,22 @@ mod tests {
                     .contains(NOT_ENCRYPTED),
                 "{value}"
             );
+        }
+
+        // A byte string is the wrong shape rather than a plaintext, but its
+        // bytes stay out of the error all the same, in either spelling.
+        for value in [
+            "b\"hunter2\"",
+            "br\"hunter2\"",
+            "Secret(b\"hunter2\")",
+            "Secret(br#\"hunter2\"#)",
+        ] {
+            let err = identities
+                .scope(|| ron::from_str::<Secret>(value))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("byte string"), "{value}: {err}");
+            assert!(!err.contains("hunter2"), "{value}: {err}");
         }
 
         // With no identity in scope or in the environment, a plaintext is
