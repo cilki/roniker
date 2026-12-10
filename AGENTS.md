@@ -162,7 +162,9 @@ Each error is tagged with a stable code so editors can filter them:
 - `syntax-error` - the file doesn't parse as RON
 - `unknown-field` - the struct has no such field
 - `duplicate-field` - the same field is given twice, reported at the second
-  occurrence
+  occurrence. That counts a field written once under its name and once under
+  a `#[serde(alias)]`, or under two of its aliases, which serde refuses just
+  the same (`Duplicate field 'host': 'addr' already sets it`)
 - `missing-required-field` - a field with no default was left out. One
   diagnostic per struct, listing every field that struct is missing, reported
   on the struct's name — or at the value's first character when the struct is

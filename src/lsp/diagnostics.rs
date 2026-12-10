@@ -227,18 +227,34 @@ fn validate_struct_node(
         let name_range =
             || ts_utils::node_to_lsp_range(&field_node.child(0).unwrap_or(field_node), content);
 
-        // Duplicate field — report at the second occurrence
-        if present_fields.contains(&field_name) {
-            diagnostics.push(error(
-                name_range(),
-                codes::DUPLICATE_FIELD,
-                format!("Duplicate field '{}'", field_name),
-            ));
+        let matched = matching_field(&expected.fields, field_name);
+
+        // Duplicate field — report at the second occurrence. A field answers
+        // to its serde name and to each of its aliases, and serde refuses the
+        // second of any two of them (`addr: "a", host: "b"` for a `host` that
+        // carries `alias = "addr"`), so it is the field the name fills that
+        // counts, not the spelling.
+        let earlier = present_fields.iter().copied().find(|&written| {
+            written == field_name
+                || matched.is_some_and(|f| {
+                    matching_field(&expected.fields, written).is_some_and(|g| std::ptr::eq(f, g))
+                })
+        });
+        if let Some(earlier) = earlier {
+            let message = if earlier == field_name {
+                format!("Duplicate field '{}'", field_name)
+            } else {
+                format!(
+                    "Duplicate field '{}': '{}' already sets it",
+                    field_name, earlier
+                )
+            };
+            diagnostics.push(error(name_range(), codes::DUPLICATE_FIELD, message));
             continue;
         }
         present_fields.push(field_name);
 
-        let Some(field_info) = matching_field(&expected.fields, field_name) else {
+        let Some(field_info) = matched else {
             if !expected.allow_unknown_fields {
                 diagnostics.push(misspelled_name(
                     name_range(),
@@ -5427,6 +5443,60 @@ mod tests {
             "Nested duplicate should be reported. Got: {:?}",
             diagnostics
         );
+    }
+
+    /// serde refuses a field given twice whichever of its names each
+    /// occurrence uses — `ron` reports ``duplicate field named `port` `` for
+    /// `(old_port: 1, port: 2)` — so a name and its alias, or two aliases of
+    /// one field, are a duplicate just as the same name twice is.
+    #[test]
+    fn test_duplicate_field_through_alias() {
+        let analyzer = RustAnalyzer::new();
+        let type_info = TypeInfo {
+            name: "Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                FieldInfo {
+                    name: "port".to_string(),
+                    type_name: "u16".to_string(),
+                    aliases: vec!["old_port".to_string(), "listen".to_string()],
+                    ..Default::default()
+                },
+                FieldInfo {
+                    name: "host".to_string(),
+                    type_name: "String".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let duplicates = |content: &str| -> Vec<(u32, String)> {
+            validate_ron_with_analyzer(content, None, &type_info, &analyzer)
+                .into_iter()
+                .filter(|d| d.code == Some(NumberOrString::String(codes::DUPLICATE_FIELD.into())))
+                .map(|d| (d.range.start.character, d.message))
+                .collect()
+        };
+
+        assert_eq!(
+            duplicates(r#"(old_port: 1, host: "h", port: 2)"#),
+            vec![(
+                25,
+                "Duplicate field 'port': 'old_port' already sets it".to_string()
+            )]
+        );
+        assert_eq!(
+            duplicates(r#"(listen: 1, old_port: 2, host: "h")"#),
+            vec![(
+                12,
+                "Duplicate field 'old_port': 'listen' already sets it".to_string()
+            )]
+        );
+        assert_eq!(
+            duplicates(r#"(port: 1, port: 2, host: "h")"#),
+            vec![(10, "Duplicate field 'port'".to_string())]
+        );
+        // Two different fields, one of them under its alias, are no duplicate.
+        assert_eq!(duplicates(r#"(old_port: 1, host: "h")"#), vec![]);
     }
 
     /// The document root and a nested field value share one struct validator,
