@@ -506,6 +506,13 @@ the application will deserialize:
   value never reaches the application. A renamed enum variant written under its
   Rust name is reported as `unknown-variant` the same way, since `ron` refuses
   it outright.
+- An enum's own `rename_all` renames its variants and nothing else. The fields
+  of a struct variant are renamed by `#[serde(rename_all_fields = "...")]` on
+  the enum, or by `#[serde(rename_all = "...")]` on the variant itself, which
+  wins over the enum's for that variant; a field's own `rename` wins over both.
+  So with `rename_all_fields = "camelCase"` and a variant
+  `Fast { max_retries: u32 }`, the field is written `maxRetries: 3`, and
+  `max_retries: 3` is reported as `unknown-field` suggesting `maxRetries`.
 - `#[serde(rename = "...")]` on a struct itself names the struct the way `ron`
   checks it: a `Window` renamed `Win` is written `Win(..)`, and `Window(..)` is
   a `type-mismatch` (`expected Win, got Window`) — the root value included.
@@ -580,20 +587,14 @@ with, *Make ... explicit*, and *Change to '...'*. The completion's label is
 still the serde name, `max-size`. Hover and go-to-definition resolve one from
 anywhere in it, the `r#` included.
 
-The bullet list above is the whole of what the analyzer reads. Four serde
-attributes change the names or the shape a config file has to use, and none of
-them reach the LSP beyond the analyzer noting that an enum carries `tag` or
-`untagged`, so that a value that names no variant isn't reported as the wrong
-shape — on three of them a file the application deserializes without
-complaint is still reported as broken. Tracked in
+The bullet list above is the whole of what the analyzer reads. Three serde
+attributes change the shape a config file has to use, and none of them reach
+the LSP beyond the analyzer noting that an enum carries `tag` or `untagged`,
+so that a value that names no variant isn't reported as the wrong shape — on
+two of them a file the application deserializes without complaint is still
+reported as broken. Tracked in
 [#72](https://git.cilki.net/cilki/roniker/issues/72):
 
-- `#[serde(rename_all_fields = "...")]` on an enum is ignored, so the fields of
-  its struct variants are expected under their Rust names. With
-  `rename_all_fields = "camelCase"` and a variant `Fast { max_retries: u32 }`,
-  the `maxRetries: 3` that serde requires is reported as `unknown-field` plus
-  `missing-required-field`, and the "did you mean" suggests `max_retries` —
-  the one spelling serde rejects.
 - `#[serde(untagged)]` enums are written as the variant's content alone, with no
   variant name. The LSP accepts a value that names no variant — `port: 8080`,
   `port: "http"`, `[1, 2]`, `{"a": 1}`, `()`, a tuple, an unnamed struct —

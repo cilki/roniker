@@ -6327,6 +6327,57 @@ mod tests {
         );
     }
 
+    /// A variant whose fields serde renames — by its own `rename_all` or the
+    /// enum's `rename_all_fields` — takes them under the renamed spelling and
+    /// no other, as `ron` does: `Fast(maxRetries: 3)` loads, and
+    /// `Fast(max_retries: 3)` fails with "missing field `maxRetries`".
+    #[test]
+    fn test_variant_fields_take_the_variant_rename_all_spelling() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "Mode".to_string(),
+            kind: TypeKind::Enum(vec![EnumVariant {
+                name: "Fast".to_string(),
+                fields: vec![FieldInfo {
+                    name: "max_retries".to_string(),
+                    type_name: "u32".to_string(),
+                    ..Default::default()
+                }],
+                rename_all: Some("camelCase".to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        let config = TypeInfo {
+            name: "Config".to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "mode".to_string(),
+                type_name: "Mode".to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let errors = |content: &str| -> Vec<String> {
+            validate_ron_with_analyzer(content, None, &config, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect()
+        };
+
+        assert_eq!(
+            errors("Config(mode: Fast(maxRetries: 3))"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            errors("Config(mode: Fast(max_retries: 3))"),
+            [
+                "Unknown field 'max_retries' in variant 'Fast' (did you mean 'maxRetries'?)",
+                "Required fields in variant 'Fast': maxRetries",
+            ]
+        );
+    }
+
     /// A struct variant spells out named fields exactly the way a struct value
     /// does, so it goes through the same validator: its field values are
     /// type-checked, recursed into, and reported at their own position — not at

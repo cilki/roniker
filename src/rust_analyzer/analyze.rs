@@ -133,6 +133,8 @@ impl RustAnalyzer {
                 Item::Enum(item) if cfg.keeps(&item.attrs) => {
                     let name = qualified_name(module_prefix, &item.ident.to_string());
                     let scope = Scope::new(module_prefix, Some(&name), &names);
+                    let rename_all_fields =
+                        serde_attributes::extract_serde_attributes(&item.attrs).rename_all_fields;
                     self.add_type(type_info(
                         &item.ident,
                         &item.attrs,
@@ -140,7 +142,14 @@ impl RustAnalyzer {
                             item.variants
                                 .iter()
                                 .filter(|variant| cfg.keeps(&variant.attrs))
-                                .map(|variant| extract_variant(variant, scope, cfg))
+                                .map(|variant| {
+                                    extract_variant(
+                                        variant,
+                                        rename_all_fields.as_deref(),
+                                        scope,
+                                        cfg,
+                                    )
+                                })
                                 .collect(),
                         ),
                         module_prefix,
@@ -364,9 +373,22 @@ fn type_info(
     }
 }
 
-fn extract_variant(variant: &syn::Variant, scope: Scope<'_>, cfg: &BuildCfg) -> EnumVariant {
+/// The [`EnumVariant`] for `variant`, of an enum whose
+/// `#[serde(rename_all_fields = "...")]` is `rename_all_fields`.
+fn extract_variant(
+    variant: &syn::Variant,
+    rename_all_fields: Option<&str>,
+    scope: Scope<'_>,
+    cfg: &BuildCfg,
+) -> EnumVariant {
     let start = variant.ident.span().start();
     let serde_attrs = serde_attributes::extract_serde_attributes(&variant.attrs);
+    // serde lets a variant's own `rename_all` override the enum's
+    // `rename_all_fields`, which is only the default for the variants that
+    // don't say.
+    let rename_all = serde_attrs
+        .rename_all
+        .or_else(|| rename_all_fields.map(str::to_string));
     EnumVariant {
         // A raw identifier (`r#Type`) is the name without its `r#` to serde,
         // and so to RON: the prefix only gets a keyword past the Rust parser.
@@ -377,6 +399,7 @@ fn extract_variant(variant: &syn::Variant, scope: Scope<'_>, cfg: &BuildCfg) -> 
         column: Some(start.column),
         rename: serde_attrs.rename,
         other: serde_attrs.other,
+        rename_all,
     }
 }
 
@@ -799,19 +822,16 @@ fn normalize_type_tokens(s: &str) -> String {
 /// Serde attributes that are understood, and those that are not.
 ///
 /// `extract_serde_attributes` reads `default`, `rename`, `alias`, `rename_all`,
-/// `skip`/`skip_deserializing`, `flatten`, `with`/`deserialize_with` and
-/// `other`, and
+/// `rename_all_fields`, `skip`/`skip_deserializing`, `flatten`,
+/// `with`/`deserialize_with` and `other`, and
 /// `extract_serde_as` reads serde_with's `serde_as(as = ...)`, which comes to
 /// the same as a `with`. `tag` and `untagged` are only noted, so that a value
 /// naming no variant isn't reported as the wrong shape (for `untagged`, no
 /// value at all). Every other serde attribute is
 /// silently ignored, which is harmless for the ones that only affect
-/// serialization but not for these four, each of which changes the names or the
-/// shape a config file must use:
+/// serialization but not for these three, each of which changes the shape a
+/// config file must use:
 ///
-/// - `rename_all_fields` - the fields of an enum's struct variants keep their
-///   Rust names here, so a file spelling them the way serde requires is
-///   reported as unknown/missing.
 /// - `untagged` - the value carries no variant name, and nothing checks what it
 ///   carries instead, while a variant's name in front of it, which serde
 ///   rejects, is still accepted.
@@ -832,6 +852,9 @@ mod serde_attributes {
         pub rename: Option<String>,
         pub aliases: Vec<String>,
         pub rename_all: Option<String>,
+        /// `rename_all_fields = "..."` on an enum: the `rename_all` of every
+        /// variant that doesn't carry one of its own.
+        pub rename_all_fields: Option<String>,
         pub skip: bool,
         pub flatten: bool,
         pub deserialize_with: bool,
@@ -866,6 +889,10 @@ mod serde_attributes {
                 } else if meta.path.is_ident("rename_all") {
                     if let Some(name) = deserialize_name(&meta)? {
                         out.rename_all = Some(name);
+                    }
+                } else if meta.path.is_ident("rename_all_fields") {
+                    if let Some(name) = deserialize_name(&meta)? {
+                        out.rename_all_fields = Some(name);
                     }
                 } else if meta.path.is_ident("skip") || meta.path.is_ident("skip_deserializing") {
                     out.skip = true;
@@ -2416,6 +2443,76 @@ mod tests {
 
         // Lookup by alias resolves to the field
         assert!(analyzer.field_written_as(config, "old_port").is_some());
+    }
+
+    #[test]
+    fn test_variant_fields_renamed_by_rename_all_fields_and_variant_rename_all() {
+        // What serde itself reads: the enum's `rename_all_fields` renames the
+        // fields of every variant that doesn't say otherwise, a variant's own
+        // `rename_all` overrides it, a field's `rename` overrides both, and
+        // the enum's `rename_all` renames only the variants.
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all_fields = "camelCase", rename_all = "lowercase")]
+        #[allow(dead_code)]
+        enum Backend {
+            Pg {
+                host_name: String,
+                #[serde(rename = "Port")]
+                port_number: u16,
+            },
+            #[serde(rename_all(deserialize = "UPPERCASE"))]
+            Redis { host_name: String },
+        }
+        let read = |json: &str| serde_json::from_str::<Backend>(json).is_ok();
+        assert!(read(r#"{"pg": {"hostName": "h", "Port": 1}}"#));
+        assert!(!read(r#"{"pg": {"host_name": "h", "Port": 1}}"#));
+        assert!(read(r#"{"redis": {"HOST_NAME": "h"}}"#));
+        assert!(!read(r#"{"redis": {"hostName": "h"}}"#));
+
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all_fields = "camelCase", rename_all = "lowercase")]
+                pub enum Backend {
+                    Pg { host_name: String, #[serde(rename = "Port")] port_number: u16 },
+                    #[serde(rename_all(deserialize = "UPPERCASE"))]
+                    Redis { host_name: String },
+                }
+
+                #[derive(serde::Deserialize)]
+                pub enum Mode {
+                    #[serde(rename_all = "camelCase")]
+                    Fast { max_retries: u32 },
+                    Slow { max_retries: u32 },
+                }
+                "#,
+            )
+            .unwrap();
+
+        let names = |info: &TypeInfo, variant: &str| -> Vec<String> {
+            let variant = info.find_variant(variant).unwrap();
+            variant
+                .effective_fields()
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect()
+        };
+        let backend = analyzer.get_type_info("crate::Backend").unwrap();
+        assert_eq!(names(backend, "pg"), ["hostName", "Port"]);
+        assert_eq!(names(backend, "redis"), ["HOST_NAME"]);
+
+        // Without `rename_all_fields`, only the variant that asks is renamed.
+        let mode = analyzer.get_type_info("crate::Mode").unwrap();
+        assert_eq!(names(mode, "Fast"), ["maxRetries"]);
+        assert_eq!(names(mode, "Slow"), ["max_retries"]);
+
+        // A document's field is looked up by the same names, and only those.
+        let fast = mode.find_variant("Fast").unwrap();
+        assert!(fast.field_written_as("maxRetries").is_some());
+        assert!(fast.field_written_as("max_retries").is_none());
     }
 
     #[test]

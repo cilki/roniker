@@ -647,22 +647,27 @@ pub struct EnumVariant {
     /// allows it on a unit variant.
     #[serde(default)]
     pub other: bool,
+    /// The `rename_all` convention serde renames this variant's fields by:
+    /// the variant's own `#[serde(rename_all = "...")]`, or else the enum's
+    /// `#[serde(rename_all_fields = "...")]`. The enum's own `rename_all`
+    /// renames its variants, not their fields, so it plays no part here.
+    #[serde(default)]
+    pub rename_all: Option<String>,
 }
 
 impl EnumVariant {
     /// The fields serde accepts for this variant as `(serialized_name, field)`
-    /// pairs, with `skip` fields excluded.
-    ///
-    /// No container convention is applied: a field-level `#[serde(rename)]` is
-    /// honored, but the enum's `#[serde(rename_all_fields = "...")]` is not
-    /// extracted, so variants of such an enum are validated against the Rust
-    /// field names rather than the names serde expects. See
-    /// <https://git.cilki.net/cilki/roniker/issues/72>.
+    /// pairs, with `skip` fields excluded, each named the way serde reads it:
+    /// its own `rename`, else the variant's `rename_all` convention applied
+    /// to its Rust name.
     pub fn effective_fields(&self) -> Vec<(String, FieldInfo)> {
         self.fields
             .iter()
             .filter(|f| !f.skip)
-            .map(|f| (f.serialized_name(None).into_owned(), f.clone()))
+            .map(|f| {
+                let name = f.serialized_name(self.rename_all.as_deref());
+                (name.into_owned(), f.clone())
+            })
             .collect()
     }
 
@@ -671,7 +676,7 @@ impl EnumVariant {
     pub fn field_written_as(&self, name: &str) -> Option<&FieldInfo> {
         self.fields
             .iter()
-            .find(|f| !f.skip && f.accepts_name(name, None))
+            .find(|f| !f.skip && f.accepts_name(name, self.rename_all.as_deref()))
     }
 
     /// The name serde expects for this variant, honoring `#[serde(rename)]`
