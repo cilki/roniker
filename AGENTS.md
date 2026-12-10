@@ -191,7 +191,11 @@ Each error is tagged with a stable code so editors can filter them:
   `br"..."`) is `got byte string` for every type but a borrowed `&[u8]`,
   `Vec<u8>` and `String` included: `ron` reads one only where serde asks for
   bytes, which a field read through `serde_bytes` does, and such a field is
-  not checked at all (see [Serde attributes](#serde-attributes)). It is also every way
+  not checked at all (see [Serde attributes](#serde-attributes)). A borrowed
+  `&str` or `&[u8]` points into the document, so `ron` lends it only what is
+  written there byte for byte: a string with an escape in it (`name:
+  "a\nb"`, `b"\x00"`) is reported, while a raw string, which has none, is
+  fine. It is also every way
   a value can contradict a struct or enum it is written for: naming a
   different type (`expected ServerConfig, got ServerMode`) or naming a type
   nothing in the workspace defines (`unknown type 'Bogus'`) — each reported

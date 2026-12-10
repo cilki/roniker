@@ -527,11 +527,14 @@ fn tree_satisfies(node: &tree_sitter::Node, content: &str, declared: &str) -> bo
     // `integer` arm below, which has the range the literal must fit, and the
     // record ones to the full check. An address is a string with a syntax of
     // its own, which only the full check reads, and so is a byte string, which
-    // the tree calls a string too.
+    // the tree calls a string too. So is a `&str` whose string has an escape in
+    // it, which `ron` can't lend out of the document.
     if std_type(declared).map(|std| std.shape) == Some(StdShape::Text) {
         return node.kind() == "string"
             && address_parser(declared).is_none()
-            && !is_byte_string(node, content);
+            && !is_byte_string(node, content)
+            && !(declared == "&str"
+                && super::ts_utils::node_text(node, content).is_some_and(|t| t.contains('\\')));
     }
 
     match (node.kind(), declared) {
@@ -1419,7 +1422,32 @@ fn check_declared_type(value: &Value, expected_type: &str, value_text: &str) -> 
             return Some(format!("expected {clean}, got number"));
         }
     }
+    if let Some(tail) = unborrowable_mismatch(&normalize_type(expected_type), value, value_text) {
+        return Some(tail);
+    }
     check_type_mismatch(value, expected_type)
+}
+
+/// What is wrong with `text`, a string or a byte string written for the
+/// borrowed type `clean` (`&str`, `&[u8]`), worded as the tail of a "Type
+/// mismatch: ..." message. `None` when `clean` is neither, or `text` can be
+/// borrowed.
+///
+/// A borrowed field points into the document itself, so `ron` can only hand it
+/// a literal whose contents are written there byte for byte. An escape
+/// (`"a\nb"`, `b"\x00"`) has to be decoded into a buffer of its own first,
+/// and `ron` refuses the document ("Expected a borrowed string but found the
+/// string ... instead"). A raw string has no escapes, so it is always fine.
+fn unborrowable_mismatch(clean: &str, value: &Value, text: &str) -> Option<String> {
+    let text = text.trim();
+    let (escapable, what) = match (clean, value) {
+        ("&str", Value::String(_)) => (text.starts_with('"'), "string"),
+        ("&[u8]", Value::Bytes(_)) => (text.starts_with("b\""), "byte string"),
+        _ => return None,
+    };
+    (escapable && text.contains('\\')).then(|| {
+        format!("{clean} borrows from the document and can't hold a {what} with an escape in it")
+    })
 }
 
 /// Whether `text` is a decimal integer literal — digits, with an optional sign
@@ -8426,6 +8454,70 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh
                 .filter(|d| d.severity != Some(DiagnosticSeverity::INFORMATION))
                 .collect();
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// A borrowed `&str` or `&[u8]` points into the document, so `ron` lends
+    /// it only a literal written there byte for byte. One with an escape in it
+    /// fails to load ("Expected a borrowed string but found the string ...
+    /// instead"), and the editor used to show it clean.
+    #[test]
+    fn test_borrowed_text_holds_no_escape() {
+        #[derive(serde::Deserialize)]
+        struct Str<'a> {
+            #[allow(dead_code)]
+            n: &'a str,
+        }
+        #[derive(serde::Deserialize)]
+        struct Bytes<'a> {
+            #[allow(dead_code)]
+            n: &'a [u8],
+        }
+        #[derive(serde::Deserialize)]
+        struct Strs<'a> {
+            #[allow(dead_code)]
+            #[serde(borrow)]
+            n: Option<Vec<&'a str>>,
+        }
+        for (type_name, literal, expected) in [
+            ("&'a str", r#""plain""#, None),
+            ("&'a str", "\"two\nlines\"", None),
+            ("&'a str", r#"r"a\nb""#, None),
+            ("&'a str", r##"r#"a"b"#"##, None),
+            ("&'a str", r#""a\nb""#, Some("&str borrows")),
+            ("&'a str", r#""\u{41}""#, Some("&str borrows")),
+            ("&'a [u8]", r#"b"ab""#, None),
+            ("&'a [u8]", r#"br"a\x00""#, None),
+            ("&'a [u8]", r#"b"a\x00""#, Some("&[u8] borrows")),
+            ("Option<Vec<&'a str>>", r#"Some(["a", "b"])"#, None),
+            (
+                "Option<Vec<&'a str>>",
+                r#"Some(["a", "\"b\""])"#,
+                Some("&str borrows"),
+            ),
+            // An owned string decodes its escapes into a buffer of its own.
+            ("String", r#""a\nb""#, None),
+        ] {
+            let content = format!("(n: {literal})");
+            let ron_reads = match type_name {
+                "&'a str" => ron::from_str::<Str>(&content).is_ok(),
+                "&'a [u8]" => ron::from_str::<Bytes>(&content).is_ok(),
+                "Option<Vec<&'a str>>" => ron::from_str::<Strs>(&content).is_ok(),
+                _ => ron::from_str::<SingleField<String>>(&content).is_ok(),
+            };
+            assert_eq!(
+                ron_reads,
+                expected.is_none(),
+                "ron on {literal} for {type_name}"
+            );
+            let errors = numeric_errors(type_name, literal);
+            match expected {
+                None => assert!(errors.is_empty(), "{literal} for {type_name}: {errors:?}"),
+                Some(expected) => assert!(
+                    matches!(errors.as_slice(), [message] if message.contains(expected)),
+                    "{literal} for {type_name} should report {expected:?}, got {errors:?}"
+                ),
+            }
+        }
     }
 
     #[derive(serde::Deserialize)]
