@@ -156,7 +156,7 @@ impl Identities {
     /// `AGE-SECRET-KEY-...` per line, `#` comments allowed) or from an
     /// unencrypted SSH private key.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        Self::from_reader(text.as_bytes(), None)
+        Self::from_reader(text.as_bytes(), "identity", None)
     }
 
     /// Reads identities from a file, in either of the formats [`Self::parse`]
@@ -165,7 +165,8 @@ impl Identities {
         let path = path.as_ref();
         let data = std::fs::read(path)
             .map_err(|e| anyhow::anyhow!("reading identity file {}: {e}", path.display()))?;
-        Self::from_reader(&data[..], Some(path.display().to_string()))
+        let name = path.display().to_string();
+        Self::from_reader(&data[..], &name, Some(name.clone()))
     }
 
     /// The identities named by the `RONIKER_IDENTITY` or
@@ -176,7 +177,9 @@ impl Identities {
             let text = text
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("{IDENTITY_VAR} is not valid UTF-8"))?;
-            return Self::parse(&text).map(Some);
+            // Named after the variable, so that an application failing at its
+            // first `Secret` says which of the two it was given that is wrong.
+            return Self::from_reader(text.as_bytes(), IDENTITY_VAR, None).map(Some);
         }
         if let Some(path) = std::env::var_os(IDENTITY_FILE_VAR) {
             return Self::from_file(path).map(Some);
@@ -184,8 +187,10 @@ impl Identities {
         Ok(None)
     }
 
-    fn from_reader(data: &[u8], filename: Option<String>) -> anyhow::Result<Self> {
-        let name = || filename.clone().unwrap_or_else(|| "identity".to_string());
+    /// Reads identities from `data`, naming them `name` in every error: the
+    /// path of the file they were read from, the variable they were taken
+    /// from, or just "identity". `filename` is the path, for the SSH reader.
+    fn from_reader(data: &[u8], name: &str, filename: Option<String>) -> anyhow::Result<Self> {
         let first_line = data
             .lines()
             .map_while(Result::ok)
@@ -197,34 +202,33 @@ impl Identities {
         // key its armor looks like, it would only be "invalid".
         if first_line == "-----BEGIN AGE ENCRYPTED FILE-----" {
             anyhow::bail!(
-                "{} is a passphrase-protected age identity file, which can't be used to decrypt secrets: decrypt it with `age -d` first",
-                name()
+                "{name} is a passphrase-protected age identity file, which can't be used to decrypt secrets: decrypt it with `age -d` first"
             );
         }
 
         let identities: Vec<BoxedIdentity> = if first_line.starts_with("-----BEGIN") {
-            match age::ssh::Identity::from_buffer(data, filename.clone())
-                .map_err(|e| anyhow::anyhow!("{}: {e}", name()))?
+            match age::ssh::Identity::from_buffer(data, filename)
+                .map_err(|e| anyhow::anyhow!("{name}: {e}"))?
             {
                 age::ssh::Identity::Unencrypted(key) => {
                     vec![Box::new(age::ssh::Identity::Unencrypted(key))]
                 }
                 age::ssh::Identity::Encrypted(_) => anyhow::bail!(
-                    "{} is a passphrase-protected SSH key, which can't be used to decrypt secrets",
-                    name()
+                    "{name} is a passphrase-protected SSH key, which can't be used to decrypt secrets"
                 ),
                 age::ssh::Identity::Unsupported(_) => {
-                    anyhow::bail!("{} is an SSH key of a type age doesn't support", name())
+                    anyhow::bail!("{name} is an SSH key of a type age doesn't support")
                 }
             }
         } else {
-            age::IdentityFile::from_buffer(data)?
+            age::IdentityFile::from_buffer(data)
+                .map_err(|e| anyhow::anyhow!("{name}: {e}"))?
                 .into_identities()
-                .map_err(|e| anyhow::anyhow!("{}: {e}", name()))?
+                .map_err(|e| anyhow::anyhow!("{name}: {e}"))?
         };
 
         if identities.is_empty() {
-            anyhow::bail!("{} holds no identities", name());
+            anyhow::bail!("{name} holds no identities");
         }
         Ok(Identities(Arc::new(identities)))
     }
@@ -574,6 +578,49 @@ AAAEADBJvjZT8X6JRJI8xVq/1aU8nMVgOtVnmdwqWwrSlXG3sKLqeplhpW+uObz5dvMgjz
             .unwrap()
             .to_string();
         assert!(err.starts_with("identity: "), "{err}");
+    }
+
+    /// The commonest way to get an identity file wrong — pointing at the
+    /// wrong file, or one saved with a byte-order mark — used to come back as
+    /// age's bare "identity file contains non-identity data on line 1", which
+    /// names neither the file nor where the identities were looked for.
+    #[test]
+    fn an_identity_file_that_does_not_parse_names_where_it_came_from() {
+        let path =
+            std::env::temp_dir().join(format!("roniker-not-a-key-{}.txt", std::process::id()));
+        let identity = age::pq::Identity::generate();
+        std::fs::write(
+            &path,
+            format!("\u{feff}{}\n", identity.to_string().expose_secret()),
+        )
+        .unwrap();
+        let err = Identities::from_file(&path).err().unwrap().to_string();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            err,
+            format!(
+                "{}: identity file contains non-identity data on line 1",
+                path.display()
+            )
+        );
+    }
+
+    /// Identities taken from `RONIKER_IDENTITY` are named after it, so an
+    /// application that fails at its first `Secret` says which of the two
+    /// variables holds the wrong thing.
+    #[test]
+    fn identities_from_the_environment_are_named_after_the_variable() {
+        let err = |text: &str| {
+            Identities::from_reader(text.as_bytes(), IDENTITY_VAR, None)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            err("AGE-SECRET-KEY-1 "),
+            "RONIKER_IDENTITY: identity file contains non-identity data on line 1"
+        );
+        assert_eq!(err(""), "RONIKER_IDENTITY holds no identities");
     }
 
     #[test]
