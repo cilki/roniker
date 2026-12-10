@@ -9,8 +9,8 @@ use crate::rust_analyzer::{
 };
 use std::borrow::Cow;
 use tower_lsp_server::ls_types::{
-    CompletionItem, CompletionItemKind, Documentation, InsertTextFormat, MarkupContent, MarkupKind,
-    Position,
+    CompletionItem, CompletionItemKind, CompletionTextEdit, Documentation, InsertTextFormat,
+    MarkupContent, MarkupKind, Position,
 };
 use tree_sitter::Tree;
 
@@ -1289,6 +1289,70 @@ fn snippet_item(
     }
 }
 
+/// `item` for a client that takes no snippets: one whose text is a snippet
+/// inserts the text the snippet expands to, as plain text. Left as a snippet,
+/// such a client inserts `Server(\n    host: ${1},\n)` exactly as written.
+pub fn without_snippet(mut item: CompletionItem) -> CompletionItem {
+    if item.insert_text_format != Some(InsertTextFormat::SNIPPET) {
+        return item;
+    }
+    item.insert_text_format = Some(InsertTextFormat::PLAIN_TEXT);
+    if let Some(text) = &mut item.insert_text {
+        *text = expand_snippet(text);
+    }
+    match &mut item.text_edit {
+        Some(CompletionTextEdit::Edit(edit)) => edit.new_text = expand_snippet(&edit.new_text),
+        Some(CompletionTextEdit::InsertAndReplace(edit)) => {
+            edit.new_text = expand_snippet(&edit.new_text)
+        }
+        None => {}
+    }
+    item
+}
+
+/// The text `snippet` inserts with its tab stops left as they are: nothing for
+/// a bare one (`$1`, `${1}`), a placeholder's default (`${1:0.0.0.0}`), a
+/// choice's first option (`${1|a,b|}`), and an escaped `$`, `}` or `\` as
+/// itself.
+fn expand_snippet(snippet: &str) -> String {
+    fn expand(chars: &mut std::iter::Peekable<std::str::Chars>, out: &mut String, nested: bool) {
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.peek() {
+                    Some(&escaped @ ('$' | '}' | '\\')) => {
+                        out.push(escaped);
+                        chars.next();
+                    }
+                    _ => out.push('\\'),
+                },
+                '}' if nested => return,
+                '$' if chars.peek().is_some_and(char::is_ascii_digit) => {
+                    while chars.next_if(char::is_ascii_digit).is_some() {}
+                }
+                '$' if chars.peek() == Some(&'{') => {
+                    chars.next();
+                    while chars.next_if(char::is_ascii_digit).is_some() {}
+                    match chars.next() {
+                        Some(':') => expand(chars, out, true),
+                        Some('|') => {
+                            let choices: String =
+                                chars.by_ref().take_while(|&c| c != '}').collect();
+                            let choices = choices.strip_suffix('|').unwrap_or(&choices);
+                            out.push_str(choices.split(',').next().unwrap_or_default());
+                        }
+                        _ => {}
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(snippet.len());
+    expand(&mut snippet.chars().peekable(), &mut out, false);
+    out
+}
+
 /// Generate value completions based on field type
 fn generate_value_completions_by_type(
     field_type: &str,
@@ -1437,6 +1501,26 @@ fn generate_value_completions_by_type(
 mod tests {
     use super::*;
     use crate::rust_analyzer::{EnumVariant, FieldInfo, TypeInfo, TypeKind};
+
+    #[test]
+    fn test_expand_snippet() {
+        for (snippet, expanded) in [
+            (
+                "Server(\n    host: ${1},\n    port: ${2},\n)",
+                "Server(\n    host: ,\n    port: ,\n)",
+            ),
+            ("Some($0)", "Some()"),
+            ("Some(($1, $2))", "Some((, ))"),
+            ("\"${1:0.0.0.0}\"", "\"0.0.0.0\""),
+            ("${1:a${2:b}c}d", "abcd"),
+            ("${1|Low,High|}", "Low"),
+            ("\\$1 \\} \\\\ \\n", "$1 } \\ \\n"),
+            ("{$0}", "{}"),
+            ("cost: $", "cost: $"),
+        ] {
+            assert_eq!(expand_snippet(snippet), expanded, "{snippet:?}");
+        }
+    }
 
     #[test]
     fn test_with_closed_delimiters() {

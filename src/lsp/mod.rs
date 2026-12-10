@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::RwLock;
@@ -201,6 +202,10 @@ pub struct Backend {
     /// The age recipients the *Encrypt secret* action encrypts a plaintext
     /// `Secret` to. Empty, the action is not offered.
     pub recipients: Vec<String>,
+    /// Whether the client inserts a completion's snippet syntax (`${1}`, `$0`)
+    /// as tab stops, which it says in `initialize`. One that doesn't would
+    /// insert it literally, so its completions are sent as plain text.
+    snippet_support: AtomicBool,
 }
 
 impl Backend {
@@ -216,13 +221,37 @@ impl Backend {
             rust_analyzer: analyzer,
             info_diagnostics,
             recipients,
+            snippet_support: AtomicBool::new(true),
         }
     }
 
+    /// `items` as this client can insert them: unchanged for one that takes
+    /// snippets, and with every snippet turned into the plain text it expands
+    /// to for one that doesn't.
+    fn for_client(&self, items: Vec<CompletionItem>) -> Vec<CompletionItem> {
+        if self.snippet_support.load(Ordering::Relaxed) {
+            items
+        } else {
+            items.into_iter().map(completion::without_snippet).collect()
+        }
+    }
 }
 
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        // Snippets are an opt-in of the client's: one that leaves
+        // `snippetSupport` out takes plain text only.
+        let snippet_support = params
+            .capabilities
+            .text_document
+            .as_ref()
+            .and_then(|text_document| text_document.completion.as_ref())
+            .and_then(|completion| completion.completion_item.as_ref())
+            .and_then(|item| item.snippet_support)
+            .unwrap_or(false);
+        self.snippet_support
+            .store(snippet_support, Ordering::Relaxed);
+
         // Log workspace info (types are now added via add_file/add_source methods)
         if let Some(workspace_folders) = &params.workspace_folders
             && let Some(folder) = workspace_folders.first()
@@ -443,7 +472,7 @@ impl LanguageServer for Backend {
                     })
                 })
             {
-                return Ok(Some(CompletionResponse::Array(
+                return Ok(Some(CompletionResponse::Array(self.for_client(
                     completion::generate_completions_for_type(
                         &tree,
                         &patched,
@@ -451,7 +480,7 @@ impl LanguageServer for Backend {
                         type_info,
                         &self.rust_analyzer,
                     ),
-                )));
+                ))));
             }
         }
 
@@ -477,7 +506,9 @@ impl LanguageServer for Backend {
             type_info,
             &self.rust_analyzer,
         );
-        Ok(Some(CompletionResponse::Array(completions)))
+        Ok(Some(CompletionResponse::Array(
+            self.for_client(completions),
+        )))
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
@@ -1392,6 +1423,114 @@ mod tests {
         let (service, _) =
             LspService::new(|client| Backend::new(client, analyzer, true, Vec::new()));
         service
+    }
+
+    /// A client that doesn't say it takes snippets is sent the text a snippet
+    /// expands to, as plain text, rather than `${1}` for it to insert as is.
+    #[tokio::test]
+    async fn test_completion_is_plain_text_without_snippet_support() {
+        let mut analyzer = RustAnalyzer::with_root_type("Cfg");
+        analyzer.add_type(TypeInfo {
+            name: "Cfg".to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "server".to_string(),
+                type_name: "Server".to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Server".to_string(),
+            kind: TypeKind::Struct(vec![
+                FieldInfo {
+                    name: "host".to_string(),
+                    type_name: "String".to_string(),
+                    ..Default::default()
+                },
+                FieldInfo {
+                    name: "port".to_string(),
+                    type_name: "u16".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        });
+        let uri: Uri = "file:///test/cfg.ron".parse().unwrap();
+        let content = "Cfg(server: )";
+
+        for (snippet_support, insert_text, format) in [
+            (
+                None,
+                "Server(\n    host: ,\n    port: ,\n)",
+                InsertTextFormat::PLAIN_TEXT,
+            ),
+            (
+                Some(false),
+                "Server(\n    host: ,\n    port: ,\n)",
+                InsertTextFormat::PLAIN_TEXT,
+            ),
+            (
+                Some(true),
+                "Server(\n    host: ${1},\n    port: ${2},\n)",
+                InsertTextFormat::SNIPPET,
+            ),
+        ] {
+            let (service, _) =
+                LspService::new(|client| Backend::new(client, analyzer.clone(), true, Vec::new()));
+            let backend = service.inner();
+            let completion_item =
+                snippet_support.map(|snippet_support| CompletionClientCapabilities {
+                    completion_item: Some(CompletionItemCapability {
+                        snippet_support: Some(snippet_support),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            backend
+                .initialize(InitializeParams {
+                    capabilities: ClientCapabilities {
+                        text_document: Some(TextDocumentClientCapabilities {
+                            completion: completion_item,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content.to_string()));
+
+            let Some(CompletionResponse::Array(items)) = backend
+                .completion(CompletionParams {
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        position: Position::new(0, 12),
+                    },
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                    context: None,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("no completions");
+            };
+            let item = items
+                .iter()
+                .find(|item| item.label == "Server")
+                .unwrap_or_else(|| panic!("no Server among {items:?}"));
+            assert_eq!(
+                item.insert_text.as_deref(),
+                Some(insert_text),
+                "{snippet_support:?}"
+            );
+            assert_eq!(item.insert_text_format, Some(format), "{snippet_support:?}");
+        }
     }
 
     /// The recipients the server was given are what the *Encrypt secret*

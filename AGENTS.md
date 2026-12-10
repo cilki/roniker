@@ -679,6 +679,11 @@ declares — in a tuple, a fixed-size array, a tuple struct or a tuple variant.
 Nothing is offered inside a comment or a string, so typing `// port: 80` or
 `"a, b"` doesn't pop up suggestions.
 
+The tab stops above are snippet syntax, which only a client that declares
+`snippetSupport` in `initialize` is sent. Any other client gets the same text
+as plain text, each tab stop left empty and each placeholder filled in with
+its default: `Some((, ))` for a tuple, `"0.0.0.0:0"` for a `SocketAddr`.
+
 Fields the value has already written are left out of the field-name
 completions. That is the value the cursor is in, at whatever depth: inside a
 nested `DatabaseConfig(...)` it is that value's `port` that counts, not the root
