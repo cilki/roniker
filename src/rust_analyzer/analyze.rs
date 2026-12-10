@@ -117,7 +117,7 @@ impl RustAnalyzer {
         for item in items {
             match item {
                 Item::Struct(item) if cfg.keeps(&item.attrs) => {
-                    let name = qualified_name(module_prefix, &item.ident.to_string());
+                    let name = qualified_name(module_prefix, &item.ident.unraw().to_string());
                     let scope = Scope::new(module_prefix, Some(&name), &names);
                     self.add_type(TypeInfo {
                         unit: matches!(item.fields, Fields::Unit),
@@ -131,7 +131,7 @@ impl RustAnalyzer {
                     })
                 }
                 Item::Enum(item) if cfg.keeps(&item.attrs) => {
-                    let name = qualified_name(module_prefix, &item.ident.to_string());
+                    let name = qualified_name(module_prefix, &item.ident.unraw().to_string());
                     let scope = Scope::new(module_prefix, Some(&name), &names);
                     let rename_all_fields =
                         serde_attributes::extract_serde_attributes(&item.attrs).rename_all_fields;
@@ -158,7 +158,7 @@ impl RustAnalyzer {
                 }
                 Item::Type(item) if cfg.keeps(&item.attrs) => self.add_type_alias(
                     &generic_alias_name(
-                        &qualified_name(module_prefix, &item.ident.to_string()),
+                        &qualified_name(module_prefix, &item.ident.unraw().to_string()),
                         &item.generics,
                     ),
                     &Scope::new(module_prefix, None, &names).type_name(&item.ty),
@@ -166,7 +166,8 @@ impl RustAnalyzer {
                 // Recurse into inline modules, extending the module path.
                 Item::Mod(item) if cfg.keeps(&item.attrs) => {
                     if let Some((_, items)) = &item.content {
-                        let nested_prefix = qualified_name(module_prefix, &item.ident.to_string());
+                        let nested_prefix =
+                            qualified_name(module_prefix, &item.ident.unraw().to_string());
                         self.extract_types_from_items(items, &nested_prefix, file_path, cfg);
                     }
                 }
@@ -345,7 +346,9 @@ fn type_info(
     let not_externally_tagged = is_enum && (serde_attrs.tagged || serde_attrs.untagged);
     let untagged = is_enum && serde_attrs.untagged;
     TypeInfo {
-        name: qualified_name(module_prefix, &ident.to_string()),
+        // serde names a type `r#type` declares `type`, as it does a field or a
+        // variant (see `extract_variant`), and so does `ron`.
+        name: qualified_name(module_prefix, &ident.unraw().to_string()),
         kind,
         docs: extract_docs(attrs),
         // The path travels into the application's binary with the rest of the
@@ -475,7 +478,7 @@ impl ModuleNames {
                 Item::Mod(item) if cfg.keeps(&item.attrs) => &item.ident,
                 _ => continue,
             };
-            names.declared.insert(ident.to_string());
+            names.declared.insert(ident.unraw().to_string());
         }
 
         let mut imports = Vec::new();
@@ -512,7 +515,10 @@ fn collect_imports(
 ) {
     let path_of = |idents: &[syn::Ident]| syn::Path {
         leading_colon: None,
-        segments: idents.iter().cloned().map(syn::PathSegment::from).collect(),
+        segments: idents
+            .iter()
+            .map(|ident| syn::PathSegment::from(ident.unraw()))
+            .collect(),
     };
     let mut import = |ident: &syn::Ident, name: &syn::Ident| {
         // `use a::b::{self}` imports `b` itself.
@@ -529,7 +535,7 @@ fn collect_imports(
             && name != "_"
             && !target.is_empty()
         {
-            out.push((name.to_string(), path_of(&target)));
+            out.push((name.unraw().to_string(), path_of(&target)));
         }
     };
     match tree {
@@ -568,9 +574,19 @@ impl<'a> Scope<'a> {
     /// with it. Left as written, a field declared that way was reported as an
     /// `unknown-type` on every document, and the value written for it was never
     /// checked or completed.
+    ///
+    /// A raw identifier is spelled without its `r#`, which is how the type it
+    /// names was registered: `r#type::r#Kind` is `type::Kind`.
     fn type_name(mut self, ty: &syn::Type) -> String {
         use syn::visit_mut::VisitMut;
+        struct Unraw;
+        impl VisitMut for Unraw {
+            fn visit_ident_mut(&mut self, ident: &mut syn::Ident) {
+                *ident = ident.unraw();
+            }
+        }
         let mut ty = ty.clone();
+        Unraw.visit_type_mut(&mut ty);
         self.visit_type_mut(&mut ty);
         type_to_string(&ty)
     }
@@ -587,7 +603,17 @@ impl<'a> Scope<'a> {
             if path.segments.len() != 1 || !first.arguments.is_none() {
                 return None;
             }
-            return syn::Path::parse_mod_style.parse_str(self.self_type?).ok();
+            // Segment by segment, since a raw identifier's name may be a
+            // keyword (`crate::type`), which a path parser refuses.
+            let mut resolved = syn::Path {
+                leading_colon: None,
+                segments: Default::default(),
+            };
+            for segment in self.self_type?.split("::") {
+                let ident = syn::Ident::parse_any.parse_str(segment).ok()?;
+                resolved.segments.push(ident.into());
+            }
+            return Some(resolved);
         }
 
         let mut module: Vec<&str> = self.module.split("::").filter(|s| !s.is_empty()).collect();

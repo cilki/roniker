@@ -4552,6 +4552,78 @@ mod tests {
         assert_eq!(errors(r#"Rule(match: Other)"#), ["Required fields: type"]);
     }
 
+    /// A struct, enum or module declared with a raw identifier is named
+    /// without its `r#` too, and so is a field type that spells one: the
+    /// `Inner(..)` that `ron` reads for a `struct r#Inner` was reported as an
+    /// unknown type, and completion wrote `r#r#Inner(..)`.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_raw_identifier_type_named_without_prefix() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                pub struct r#Rule {
+                    pub inner: r#Inner,
+                    pub kind: self::r#Kind,
+                    pub deep: r#type::Deep,
+                    pub node: Option<r#node>,
+                }
+
+                pub struct r#Inner { pub x: u8 }
+
+                pub enum r#Kind { Fast, Slow }
+
+                #[allow(non_camel_case_types)]
+                pub struct r#node { pub next: Vec<Self> }
+
+                pub mod r#type {
+                    pub struct Deep { pub y: u8, pub more: Option<Vec<Self>> }
+                }
+                "#,
+            )
+            .unwrap();
+        assert!(analyzer.get_type_info("crate::Inner").is_some());
+        assert!(analyzer.get_type_info("crate::type::Deep").is_some());
+        let root = analyzer.get_type_info("crate::Rule").expect("Rule").clone();
+
+        let errors = |content: &str| {
+            validate_ron_with_analyzer(content, None, &root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+        };
+
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(
+            errors(
+                "Rule(inner: Inner(x: 1), kind: Fast, deep: Deep(y: 2), \
+                 node: Some(node(next: [node(next: [])])))"
+            ),
+            empty
+        );
+        assert_eq!(
+            errors("Rule(inner: Inner(x: \"a\"), kind: Fast, deep: Deep(y: 2), node: None)"),
+            ["Type mismatch: expected u8, got string"]
+        );
+        assert_eq!(
+            errors(
+                "Rule(inner: Inner(x: 1), kind: Fast, deep: Deep(y: 2), node: Some(node(next: [5])))"
+            ),
+            ["Type mismatch: expected node, got integer"]
+        );
+        // `Self` in a type named after a keyword, `crate::type::Deep`.
+        assert_eq!(
+            errors(
+                "Rule(inner: Inner(x: 1), kind: Fast, deep: Deep(y: 2, more: Some([Deep(y: \"a\")])), \
+                 node: None)"
+            ),
+            ["Type mismatch: expected u8, got string"]
+        );
+    }
+
     /// `Memory()` is refused by `ron` wherever the enum sits, so it is reported
     /// wherever the enum sits: the root's field, a `Vec` element, a map value,
     /// `Some(..)`, and a document whose root value is the variant itself.
