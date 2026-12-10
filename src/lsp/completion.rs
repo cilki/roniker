@@ -1155,10 +1155,11 @@ fn variant_completions(type_info: &TypeInfo, variants: &[EnumVariant]) -> Vec<Co
             };
             let fields = variant.effective_fields();
             let fields: Vec<_> = fields.iter().map(|(n, f)| (n, f)).collect();
-            let (insert_text, insert_text_format) = if variant.fields.is_empty() {
+            let (insert_text, insert_text_format) = if variant.is_unit() {
                 (ron_identifier(&name).into_owned(), None)
             } else if fields.is_empty() {
-                // Every field is skipped: leave the caret in the parentheses.
+                // Every field is skipped, or none is declared in the variant's
+                // `{}` or `()`: leave the caret in the parentheses.
                 (
                     format!("{}($0)", ron_identifier(&name)),
                     Some(InsertTextFormat::SNIPPET),
@@ -1781,9 +1782,16 @@ mod tests {
             ..Default::default()
         };
 
+        // Declared `EmptyVariant {}`: no fields, but written `EmptyVariant()`.
+        let variant3 = EnumVariant {
+            name: "EmptyVariant".to_string(),
+            parenthesized: true,
+            ..Default::default()
+        };
+
         let type_info = TypeInfo {
             name: "MyEnum".to_string(),
-            kind: TypeKind::Enum(vec![variant1, variant2]),
+            kind: TypeKind::Enum(vec![variant1, variant2, variant3]),
             docs: None,
             source_file: None,
             line: Some(8),
@@ -1816,6 +1824,11 @@ mod tests {
         let unit = item("UnitVariant");
         assert_eq!(unit.insert_text.as_deref(), Some("UnitVariant"));
         assert_eq!(unit.insert_text_format, None);
+        // `ron` refuses the bare name of a variant declared with an empty
+        // `{}` or `()`, so it gets its parentheses like any other.
+        let empty = item("EmptyVariant");
+        assert_eq!(empty.insert_text.as_deref(), Some("EmptyVariant($0)"));
+        assert_eq!(empty.insert_text_format, Some(InsertTextFormat::SNIPPET));
     }
 
     /// A variant carrying data is laid out the way a struct of the same shape

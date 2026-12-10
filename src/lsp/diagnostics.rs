@@ -1206,19 +1206,24 @@ fn validate_enum_node(
     // A bare name is how RON writes a unit variant, and only a unit variant:
     // `ron` wants the opening parenthesis of any variant that declares a field,
     // even when every field has a default or is skipped, so `storage: S3` for
-    // `S3(String)` fails to load however the payload is declared.
+    // `S3(String)` fails to load however the payload is declared. So does one
+    // declared with an empty `{}` or `()`, which is written `Nothing()`.
     if node.kind() != "struct" {
-        if variant.fields.is_empty() {
+        if variant.is_unit() {
             return Vec::new();
         }
-        return vec![error(
-            named.range,
-            codes::TYPE_MISMATCH,
+        let message = if variant.fields.is_empty() {
+            format!(
+                "Variant '{}' is not a unit variant and must be written with parentheses: {}()",
+                named.name, named.name
+            )
+        } else {
             format!(
                 "Variant '{}' carries data and must be written with parentheses: {}(...)",
                 named.name, named.name
-            ),
-        )];
+            )
+        };
+        return vec![error(named.range, codes::TYPE_MISMATCH, message)];
     }
 
     let payload = ts_utils::struct_values(node, content);
@@ -1229,7 +1234,7 @@ fn validate_enum_node(
     // carry, so `Memory()` fails to load whether or not anything is written
     // between the parentheses — a comment included. (A unit *struct* is
     // different, `()` being one of its spellings, but it never gets here.)
-    if variant.fields.is_empty() {
+    if variant.is_unit() {
         let message = if read_as_other {
             // serde only allows `other` on a unit variant, so this is the one
             // way a name read as it can go wrong.
@@ -4802,6 +4807,8 @@ mod tests {
                     Disk { path: String, sync: bool },
                     Tuned { #[serde(default)] level: u32 },
                     Hidden { #[serde(skip)] cache: u32 },
+                    Braced {},
+                    Parened(),
                 }
                 "#,
             )
@@ -4819,7 +4826,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        for variant in ["S3", "Disk", "Tuned", "Hidden"] {
+        // A variant declared with an empty `{}` or `()` is no unit variant
+        // either: `ron` wants `Braced()` and refuses the bare name, so it used
+        // to pass where it fails to load, and `Braced()` to be reported.
+        for variant in ["S3", "Disk", "Tuned", "Hidden", "Braced", "Parened"] {
             let content = format!("Config(\n    storage: {variant},\n)");
             assert_eq!(
                 shape_errors(&content),
@@ -4838,6 +4848,8 @@ mod tests {
             "Config(\n    storage: Disk(path: \"/x\", sync: true),\n)",
             "Config(\n    storage: Tuned(),\n)",
             "Config(\n    storage: Hidden(),\n)",
+            "Config(\n    storage: Braced(),\n)",
+            "Config(\n    storage: Parened(),\n    list: [Braced(), Parened()],\n)",
         ] {
             let diagnostics = validate_ron_with_analyzer(content, None, &root, &analyzer);
             assert!(

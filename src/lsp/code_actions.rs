@@ -1080,7 +1080,7 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
             // failing that, the first variant with its own elements supplied.
             let Some(variant) = variants
                 .iter()
-                .find(|variant| variant.fields.is_empty())
+                .find(|variant| variant.is_unit())
                 .or_else(|| variants.first())
             else {
                 // An enum with no variants has no inhabitant to name.
@@ -1090,9 +1090,10 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
             let name = ron_identifier(&serialized);
             match positional_elements(&variant.fields, analyzer, depth) {
                 Some(elements) => format!("{name}({elements})"),
-                None if variant.fields.is_empty() => name.into_owned(),
+                None if variant.is_unit() => name.into_owned(),
                 // A struct variant's named fields are reported as missing and
-                // can be added from there, as for a named struct.
+                // can be added from there, as for a named struct. One declared
+                // with an empty `{}` or `()` is complete as `Nothing()`.
                 None => format!("{name}()"),
             }
         }
@@ -1327,7 +1328,26 @@ mod tests {
             rename_all: Some("snake_case".to_string()),
             ..Default::default()
         });
+        // A variant declared `Idle {}` has no fields but is no unit variant:
+        // `ron` reads it as `Idle()` and refuses the bare name, so the unit
+        // variant after it is preferred, and on its own it gets parentheses.
+        let braced = EnumVariant {
+            parenthesized: true,
+            ..variant("Idle", vec![])
+        };
+        analyzer.add_type(TypeInfo {
+            name: "State".to_string(),
+            kind: TypeKind::Enum(vec![braced.clone(), variant("Off", vec![])]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Idle".to_string(),
+            kind: TypeKind::Enum(vec![braced]),
+            ..Default::default()
+        });
 
+        assert_eq!(generate_default_value("State", &analyzer), "Off");
+        assert_eq!(generate_default_value("Idle", &analyzer), "Idle()");
         assert_eq!(generate_default_value("Mode", &analyzer), "Prod");
         assert_eq!(generate_default_value("Delay", &analyzer), "Wait(0)");
         assert_eq!(generate_default_value("Send", &analyzer), "To()");

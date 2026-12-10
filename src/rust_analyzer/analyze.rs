@@ -403,6 +403,7 @@ fn extract_variant(
         rename: serde_attrs.rename,
         other: serde_attrs.other,
         rename_all,
+        parenthesized: !matches!(variant.fields, Fields::Unit),
     }
 }
 
@@ -1211,6 +1212,25 @@ mod tests {
             )
             .unwrap();
         let unit = |name: &str| analyzer.get_type_info(name).unwrap().unit;
+        assert!(unit("Marker"));
+        assert!(!unit("Braced"));
+        assert!(!unit("Parened"));
+        assert!(!unit("Full"));
+    }
+
+    /// The same goes for an enum's variants: `Braced {}` and `Parened()` have
+    /// no fields, but `ron` writes them `Braced()`, never as a bare name.
+    #[test]
+    fn test_unit_variant_is_told_apart_from_an_empty_one() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "",
+                "pub enum Shape { Marker, Braced {}, Parened(), Full { x: u8 } }",
+            )
+            .unwrap();
+        let shape = analyzer.get_type_info("Shape").unwrap();
+        let unit = |name: &str| shape.find_variant(name).unwrap().is_unit();
         assert!(unit("Marker"));
         assert!(!unit("Braced"));
         assert!(!unit("Parened"));

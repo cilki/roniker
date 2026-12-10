@@ -215,14 +215,17 @@ Each error is tagged with a stable code so editors can filter them:
   `#[serde(untagged)]`, which isn't written with its variant's name in front
   —, a unit variant written with parentheses (`storage: Memory()`,
   with or without data inside — `ron` reads a unit variant as its bare name
-  and nothing else), or a variant that declares fields written as a bare
-  name (`storage: S3` for an `S3(String)` variant, which `ron` refuses for
-  want of the parentheses). Structs follow the same rule: a unit struct
-  (`struct Marker;`) is written `Marker` or `()` and never `Marker()`, while
-  any other struct — one declared with empty braces included — is written
-  with its parentheses and never as a bare `Server`, even when every field
-  has a default. A type registered by hand rather than through `add_file` is
-  a unit struct only when its `TypeInfo` sets `unit: true`. A struct with
+  and nothing else), or any other variant written as a bare name
+  (`storage: S3` for an `S3(String)` variant, which `ron` refuses for want
+  of the parentheses) — one declared with an empty `{}` or `()` included,
+  which is written `Idle()` and never `Idle`. Structs follow the same rule:
+  a unit struct (`struct Marker;`) is written `Marker` or `()` and never
+  `Marker()`, while any other struct — one declared with empty braces
+  included — is written with its parentheses and never as a bare `Server`,
+  even when every field has a default. A type registered by hand rather than
+  through `add_file` is a unit struct only when its `TypeInfo` sets
+  `unit: true`, and a variant with no fields is a unit variant unless its
+  `EnumVariant` sets `parenthesized: true`. A struct with
   named fields, and a variant that declares them, takes them by name only:
   `Limits(1, 2)`, `(1, 2)` and `Basic("u", "p")` are reported as written
   with values in order, which `ron` refuses at the first value. The root value is

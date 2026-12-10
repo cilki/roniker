@@ -653,9 +653,24 @@ pub struct EnumVariant {
     /// renames its variants, not their fields, so it plays no part here.
     #[serde(default)]
     pub rename_all: Option<String>,
+    /// A variant declared with a field list, in braces or in parentheses,
+    /// rather than as a bare name. That only tells anything apart for a list
+    /// left empty, `Nothing {}` or `Tup()`: it has no fields, like a unit
+    /// variant, but RON writes it the other way round — `Nothing()`, which
+    /// `ron` refuses for a unit variant, and never the bare `Nothing`, which
+    /// `ron` refuses for this one. A variant registered by hand with no fields
+    /// is a unit variant unless this is set. See [`Self::is_unit`].
+    #[serde(default)]
+    pub parenthesized: bool,
 }
 
 impl EnumVariant {
+    /// A unit variant, which RON writes as its bare name and nothing else: no
+    /// fields, and not declared with an empty `{}` or `()` for them.
+    pub fn is_unit(&self) -> bool {
+        self.fields.is_empty() && !self.parenthesized
+    }
+
     /// The fields serde accepts for this variant as `(serialized_name, field)`
     /// pairs, with `skip` fields excluded, each named the way serde reads it:
     /// its own `rename`, else the variant's `rename_all` convention applied
