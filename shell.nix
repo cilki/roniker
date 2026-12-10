@@ -3,4 +3,4 @@
 
 with pkgs;
 
-mkShell { nativeBuildInputs = [ cargo rustc rust-analyzer rustfmt clippy ]; }
+mkShell { nativeBuildInputs = [ cargo rustc rust-analyzer rustfmt clippy age ]; }

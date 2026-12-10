@@ -61,6 +61,10 @@ required-features = ["lsp"]
 name = "analyze_lsp"
 required-features = ["analyze", "lsp"]
 
+[[example]]
+name = "secrets_lsp"
+required-features = ["analyze", "lsp"]
+
 
 [features]
 # Analyze Rust source files for type extraction

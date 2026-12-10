@@ -25,11 +25,17 @@ a language server over stdin/stdout.
   with `FromStr`, so the stock `age` CLI decrypts it to something usable as is.
   The LSP never decrypts; it checks the value's framing and flags plaintext
   (see [Secrets](#secrets)).
-- `examples/` holds two runnable servers, `analyze_lsp` (types parsed from
-  `examples/data/config_types.rs`) and `simple_lsp` (types registered by hand).
-  Each comes with its own document to open: `examples/data/example.ron` for
-  `analyze_lsp`, `examples/data/simple.ron` for `simple_lsp`. Opening one of
-  them against the other server reports its fields as unknown.
+- `examples/` holds three runnable servers, `analyze_lsp` (types parsed from
+  `examples/data/config_types.rs`), `simple_lsp` (types registered by hand) and
+  `secrets_lsp` (types with `Secret` fields parsed from
+  `examples/data/secret_types.rs`, served with a recipient so that *Encrypt
+  secret* is offered). Each comes with its own document to open:
+  `examples/data/example.ron` for `analyze_lsp`, `examples/data/simple.ron` for
+  `simple_lsp`, `examples/data/secrets.ron` for `secrets_lsp`. Opening one of
+  them against another server reports its fields as unknown. `secrets.ron`
+  holds one secret encrypted inline and one still in plaintext; the identity
+  that decrypts the first is the throwaway `examples/data/secrets.key`, whose
+  public key is the recipient `secrets_lsp` hard-codes.
 
 ## Behavior reference
 

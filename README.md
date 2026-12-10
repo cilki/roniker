@@ -142,8 +142,9 @@ language-servers = ["custom-lsp"]
 
 ## Runnable examples
 
-Two examples in this repository cover the two ways of getting types into the
-analyzer, if you'd rather read working code. Each is a complete language server
+Three examples in this repository cover the two ways of getting types into the
+analyzer, and `Secret` fields, if you'd rather read working code. Each is a
+complete language server
 speaking LSP over stdin/stdout, so point an editor at it rather than expecting
 it to print anything:
 
@@ -153,7 +154,21 @@ cargo run --example analyze_lsp --features "analyze,lsp"
 
 # Root type Config, registered by hand without the analyze feature
 cargo run --example simple_lsp --features "lsp"
+
+# Root type SecretsConfig, parsed out of examples/data/secret_types.rs, with a
+# recipient for the Encrypt secret quick-fix
+cargo run --example secrets_lsp --features "analyze,lsp"
 ```
 
-Open `examples/data/example.ron` with `analyze_lsp`, or
-`examples/data/simple.ron` with `simple_lsp`.
+Open `examples/data/example.ron` with `analyze_lsp`,
+`examples/data/simple.ron` with `simple_lsp`, or `examples/data/secrets.ron`
+with `secrets_lsp`.
+
+`secrets.ron` holds one secret that is already encrypted inline and one that is
+still plaintext, which gets a warning and the *Encrypt secret* quick-fix. The
+identity that decrypts them is the throwaway one in
+`examples/data/secrets.key`: an application reading that file would be run
+with `RONIKER_IDENTITY_FILE=examples/data/secrets.key`, and the stock `age` CLI
+decrypts the armor between the quotes with
+`age --decrypt -i examples/data/secrets.key`. `shell.nix` provides `age` and
+`age-keygen` if you don't have them.
