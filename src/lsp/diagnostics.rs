@@ -205,9 +205,11 @@ fn validate_struct_node(
         return diagnostics;
     }
     // Tuple/newtype structs and variants have positional fields ("0", "1", ...)
-    // and are checked by [`validate_positional_values`] instead; what is left
-    // here is a struct that declares no fields at all, with nothing to check.
-    if expected.fields.iter().all(|(_, f)| f.is_positional()) {
+    // and are checked by [`validate_positional_values`] instead. A struct that reads no field by name at all — `struct Empty {}`, or one
+    // whose every field is `#[serde(skip)]` — is still walked, so each name
+    // written in it is reported as the unknown field it is, as it would be
+    // next to any field the struct does read.
+    if is_positional(&expected.fields) {
         return diagnostics;
     }
 
@@ -5330,6 +5332,91 @@ mod tests {
             "Skipped field should be unknown. Got: {:?}",
             diagnostics
         );
+    }
+
+    /// A struct or struct variant that reads no field by name — declared with
+    /// empty braces, or with every field skipped — still has no field by any
+    /// name a document writes in it. Each one used to pass unreported, since
+    /// there were no fields to walk, where next to a single field the struct
+    /// does read the very same name came back as `unknown-field`.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_unknown_field_in_struct_that_reads_no_field() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                #[derive(Deserialize)]
+                pub struct Config {
+                    #[serde(default)]
+                    pub empty: Option<Empty>,
+                    #[serde(default)]
+                    pub skipped: Option<Skipped>,
+                    #[serde(default)]
+                    pub mode: Option<Mode>,
+                }
+
+                #[derive(Deserialize)]
+                pub struct Empty {}
+
+                #[derive(Deserialize)]
+                pub struct Skipped {
+                    #[serde(skip)]
+                    pub cache: u8,
+                }
+
+                #[derive(Deserialize)]
+                pub enum Mode {
+                    Idle {},
+                    Busy {
+                        #[serde(skip)]
+                        cache: u8,
+                    },
+                }
+                "#,
+            )
+            .unwrap();
+        let root = analyzer.get_type_info("crate::Config").expect("Config");
+        let unknown = |content: &str| {
+            validate_ron_with_analyzer(content, None, root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| (d.code, d.message))
+                .collect::<Vec<_>>()
+        };
+        let unknown_field = |name: &str, place: &str| {
+            vec![(
+                code(codes::UNKNOWN_FIELD),
+                format!("Unknown field '{name}'{place}"),
+            )]
+        };
+
+        assert_eq!(unknown("(empty: Some(Empty(x: 1)))"), unknown_field("x", ""));
+        assert_eq!(unknown("(empty: Some((x: 1)))"), unknown_field("x", ""));
+        assert_eq!(
+            unknown("(skipped: Some(Skipped(cache: 1)))"),
+            unknown_field("cache", "")
+        );
+        assert_eq!(
+            unknown("(mode: Some(Idle(x: 1)))"),
+            unknown_field("x", " in variant 'Idle'")
+        );
+        assert_eq!(
+            unknown("(mode: Some(Busy(cache: 1)))"),
+            unknown_field("cache", " in variant 'Busy'")
+        );
+
+        // Written empty, each is what serde reads.
+        for clean in [
+            "(empty: Some(Empty()))",
+            "(empty: Some(()))",
+            "(skipped: Some(Skipped()))",
+            "(mode: Some(Idle()))",
+            "(mode: Some(Busy()))",
+        ] {
+            assert_eq!(unknown(clean), Vec::new(), "{clean}");
+        }
     }
 
     #[test]
