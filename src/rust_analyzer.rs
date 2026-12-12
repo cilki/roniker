@@ -780,6 +780,17 @@ pub struct TypeInfo {
     /// struct or map that carries its tag.
     #[serde(default)]
     pub untagged: bool,
+    /// The type isn't read by the `Deserialize` serde derives from its
+    /// declaration: it implements the trait by hand, is converted from another
+    /// type (`#[serde(from = "...")]`, `#[serde(try_from = "...")]`), or
+    /// derives a `Deserialize` of another shape (serde_repr's
+    /// `Deserialize_repr`, serde_with's `DeserializeFromStr`). What a document
+    /// writes for it is that code's business — a `Size` parsed from `"10k"`, a
+    /// `#[repr(u8)]` enum read from `1` — and the fields or variants it
+    /// declares say nothing about it, so no value written for one is held to
+    /// them.
+    #[serde(default)]
+    pub custom_deserialize: bool,
 }
 
 impl TypeInfo {
@@ -1171,7 +1182,9 @@ impl RustAnalyzer {
     ///
     /// A field read through `#[serde(with = "...")]` or
     /// `#[serde(deserialize_with = "...")]` is not asked: its value is never
-    /// held to its declared type, so the type has no need to be known.
+    /// held to its declared type, so the type has no need to be known. Nor
+    /// are the fields of a type with a `Deserialize` of its own
+    /// ([`TypeInfo::custom_deserialize`]), which no document writes.
     ///
     /// # Returns
     /// A list of (type_name, field_name, unknown_type) tuples for any unknown types found.
@@ -1179,6 +1192,9 @@ impl RustAnalyzer {
         let mut errors = Vec::new();
 
         for type_info in self.type_cache.values() {
+            if type_info.custom_deserialize {
+                continue;
+            }
             for field in type_info.all_fields() {
                 if field.deserialize_with {
                     continue;
@@ -1717,6 +1733,35 @@ mod tests {
                 "crate::Config".to_string(),
                 "stopped".to_string(),
                 "OffsetDateTime".to_string()
+            )]
+        );
+    }
+
+    /// Nor are the fields of a type with a `Deserialize` of its own, which no
+    /// document writes: the `Regex` inside a pattern parsed from a string is
+    /// not a source file the build script forgot.
+    #[test]
+    fn test_validate_field_types_skips_a_custom_deserialized_type() {
+        let pattern = |name: &str, custom_deserialize| TypeInfo {
+            name: name.to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "regex".to_string(),
+                type_name: "Regex".to_string(),
+                ..Default::default()
+            }]),
+            custom_deserialize,
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(pattern("crate::Pattern", true));
+        analyzer.add_type(pattern("crate::Derived", false));
+
+        assert_eq!(
+            analyzer.validate_field_types(),
+            vec![(
+                "crate::Derived".to_string(),
+                "regex".to_string(),
+                "Regex".to_string()
             )]
         );
     }

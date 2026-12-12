@@ -584,6 +584,23 @@ the application will deserialize:
   not reported. Like the `#[serde_as]` macro, an `Option<T>` field read
   `as = "Option<...>"` is given a default and may be left out, unless the
   attribute also says `no_default`.
+- A type with a `Deserialize` of its own is written the way that code reads
+  it, which its declaration says nothing about: a `Size { bytes: u64 }` whose
+  hand-written `impl<'de> Deserialize<'de> for Size` parses a string is
+  written `"10k"`. A type is read as one when the module that declares it
+  holds such an impl for it, when it carries `#[serde(from = "...")]` or
+  `#[serde(try_from = "...")]`, or when it derives serde_repr's
+  `Deserialize_repr` (a `#[repr(u8)]` enum written `1`) or serde_with's
+  `DeserializeFromStr`. Nothing is reported for a value written for one,
+  whatever it is and wherever it sits — a field, an `Option`, a `Vec` element,
+  a map key or value, a tuple position or a variant's payload — and the types
+  of its own fields need not be registered; what sits next to it is checked
+  as usual. Completion, hover and the quick-fixes still go by the declaration,
+  as they do for a `with` field: completion offers `Size(bytes: )` and *Add N
+  required fields* writes `size: Size()`, neither of which that `Size` reads.
+  The type a `from` or `try_from` names is not looked at, so the value is not
+  checked against it either
+  ([#233](https://git.cilki.net/cilki/roniker/issues/233)).
 
 A raw identifier in the document (`r#type: 1`, `mode: r#struct`) is read as
 the name `ron` reads, without its `r#`, so it is checked, completed around,

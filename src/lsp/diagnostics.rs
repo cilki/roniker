@@ -1002,6 +1002,7 @@ fn unwrapped_newtype_struct<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> 
     }
     match analyzer.get_type_info(&clean) {
         None => Unwrapped::Unknown,
+        Some(inner) if inner.custom_deserialize => Unwrapped::Unknown,
         Some(inner) => match inner.kind {
             TypeKind::Struct(_)
                 if !inner.unit && !is_positional(&analyzer.effective_fields(inner)) =>
@@ -1059,6 +1060,14 @@ fn validate_node_with_type_info<'a>(
     analyzer: &RustAnalyzer,
     at_root: bool,
 ) -> Vec<Diagnostic> {
+    // A type with a `Deserialize` of its own is read by code the analyzer
+    // can't see into, and the declaration says nothing about what that code
+    // takes: a `Size { bytes: u64 }` parsed from `"10k"` is a string in the
+    // document. Held to its declaration, the spelling the application loads
+    // was `expected Size, got string`.
+    if type_info.custom_deserialize {
+        return Vec::new();
+    }
     if let Some(tail) = value_kind_mismatch(node, content, type_info, analyzer) {
         return vec![type_mismatch(node, content, &tail)];
     }
@@ -6775,6 +6784,124 @@ mod tests {
             vec![
                 "Type mismatch: expected 1 element for Grace, got 2".to_string(),
                 "Type mismatch: expected 2 elements for variant 'After', got 1".to_string(),
+            ]
+        );
+    }
+
+    /// End to end from Rust source: a type with a `Deserialize` of its own is
+    /// written the way that code reads it, which its declaration says nothing
+    /// about. A byte size parsed from `"10k"` is the usual one, and every
+    /// value written for it came back `expected Size, got string` on a file
+    /// the application loads — as a field, and inside every wrapper,
+    /// collection and variant that holds one.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_custom_deserialized_type_is_not_held_to_its_declaration() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                pub struct Size { pub bytes: u64 }
+                impl<'de> Deserialize<'de> for Size {
+                    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                        String::deserialize(d)?.parse().map_err(D::Error::custom)
+                    }
+                }
+
+                #[derive(Deserialize)]
+                #[serde(try_from = "String")]
+                pub struct Pattern { regex: Regex }
+
+                #[derive(Deserialize_repr)]
+                #[repr(u8)]
+                pub enum Priority { Low = 1, High = 2 }
+
+                #[derive(Deserialize)]
+                pub enum Limit {
+                    Unlimited,
+                    Upto(Size),
+                    Between { low: Size, high: Size },
+                }
+
+                #[derive(Deserialize)]
+                pub struct Config {
+                    pub size: Size,
+                    pub pattern: Pattern,
+                    pub priority: Priority,
+                    pub limit: Limit,
+                    pub port: u16,
+                    #[serde(default)]
+                    pub cache: Option<Size>,
+                    #[serde(default)]
+                    pub quotas: HashMap<String, Size>,
+                    #[serde(default)]
+                    pub steps: Vec<(Size, u8)>,
+                }
+                "#,
+            )
+            .unwrap();
+        let root = analyzer.get_type_info("crate::Config").expect("Config");
+
+        let errors = |content: &str| {
+            validate_ron_with_analyzer(content, None, root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+        };
+        let document = |limit: &str, port: &str, rest: &str| {
+            format!(
+                "Config(\n    size: \"10k\",\n    pattern: \"^a+$\",\n    priority: 2,\n    \
+                 limit: {limit},\n    port: {port},\n    {rest}\n)"
+            )
+        };
+
+        // Every spelling of a `Size` here is one its declaration would refuse.
+        for limit in [
+            "Upto(\"1k\")",
+            "Between(low: \"1k\", high: \"2k\")",
+            "Unlimited",
+        ] {
+            let content = document(limit, "80", "");
+            assert_eq!(errors(&content), Vec::<String>::new(), "{content}");
+        }
+        for rest in [
+            "cache: Some(\"1k\"),",
+            "quotas: {\"a\": \"1k\", \"b\": 2048},",
+            "steps: [(\"1k\", 1), (Size(bytes: 2), 2)],",
+        ] {
+            let content = document("Unlimited", "80", rest);
+            assert_eq!(errors(&content), Vec::<String>::new(), "{content}");
+        }
+        // The fields of a newtype variant's payload, which
+        // `unwrap_variant_newtypes` lets a document write in the variant's
+        // own parentheses, are that code's to read as well.
+        let content = format!(
+            "#![enable(unwrap_variant_newtypes)]\n{}",
+            document("Upto(octets: 1024)", "80", "")
+        );
+        assert_eq!(errors(&content), Vec::<String>::new(), "{content}");
+
+        // What sits next to such a value is checked as before: a plain field,
+        // the variant holding one, the key and the position beside one.
+        assert_eq!(
+            errors(&document("Upto(\"1k\", \"2k\")", "\"80\"", "")),
+            vec![
+                "Type mismatch: expected 1 element for variant 'Upto', got 2".to_string(),
+                "Type mismatch: expected u16, got string".to_string(),
+            ]
+        );
+        assert_eq!(
+            errors(&document(
+                "Between(low: \"1k\")",
+                "80",
+                "quotas: {1: \"1k\"}, steps: [(\"1k\", 300)],"
+            )),
+            vec![
+                "Required fields in variant 'Between': high".to_string(),
+                "Type mismatch: expected String, got number".to_string(),
+                "Type mismatch: 300 is out of range for u8".to_string(),
             ]
         );
     }

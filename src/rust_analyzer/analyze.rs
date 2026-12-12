@@ -114,6 +114,7 @@ impl RustAnalyzer {
         cfg: &BuildCfg,
     ) {
         let names = ModuleNames::new(items, module_prefix, cfg);
+        let hand_written = hand_written_deserialize(items, cfg);
         for item in items {
             match item {
                 Item::Struct(item) if cfg.keeps(&item.attrs) => {
@@ -127,6 +128,7 @@ impl RustAnalyzer {
                             TypeKind::Struct(extract_fields(&item.fields, scope, cfg)),
                             module_prefix,
                             file_path,
+                            &hand_written,
                         )
                     })
                 }
@@ -154,6 +156,7 @@ impl RustAnalyzer {
                         ),
                         module_prefix,
                         file_path,
+                        &hand_written,
                     ))
                 }
                 Item::Type(item) if cfg.keeps(&item.attrs) => self.add_type_alias(
@@ -326,13 +329,69 @@ fn file_path_to_module_path(file_path: &Path) -> String {
         .join("::")
 }
 
-/// The [`TypeInfo`] for a struct or enum named `ident`, declared with `attrs`.
+/// The types among a module's `items` that implement serde's `Deserialize` by
+/// hand (`impl<'de> Deserialize<'de> for Size`), by the name the module
+/// declares each under.
+///
+/// The trait is told from another crate's `Deserialize` by the single lifetime
+/// serde's takes. Only an impl written in the module that declares the type,
+/// naming it by its bare name, is found: that is where one is written, and an
+/// impl anywhere else would have to be matched against a type that may not
+/// have been read yet.
+fn hand_written_deserialize(items: &[Item], cfg: &BuildCfg) -> HashSet<String> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let Item::Impl(item) = item else {
+                return None;
+            };
+            let (trait_path, _) = item.trait_.as_ref()?;
+            let deserialize = trait_path.segments.last()?;
+            let syn::PathArguments::AngleBracketed(arguments) = &deserialize.arguments else {
+                return None;
+            };
+            let syn::Type::Path(syn::TypePath {
+                qself: None, path, ..
+            }) = &*item.self_ty
+            else {
+                return None;
+            };
+            (cfg.keeps(&item.attrs)
+                && deserialize.ident == "Deserialize"
+                && arguments.args.len() == 1
+                && matches!(arguments.args[0], syn::GenericArgument::Lifetime(_))
+                && path.segments.len() == 1)
+                .then(|| path.segments[0].ident.unraw().to_string())
+        })
+        .collect()
+}
+
+/// Whether `attrs` derive a `Deserialize` that reads something other than the
+/// declaration it is put on: serde_repr's `Deserialize_repr`, which reads an
+/// enum from its discriminant, or serde_with's `DeserializeFromStr`, which
+/// reads a type from the string its `FromStr` parses.
+fn derives_other_deserialize(attrs: &[Attribute]) -> bool {
+    let mut found = false;
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("derive")) {
+        let _ = attr.parse_nested_meta(|meta| {
+            found |= meta.path.segments.last().is_some_and(|derive| {
+                derive.ident == "Deserialize_repr" || derive.ident == "DeserializeFromStr"
+            });
+            Ok(())
+        });
+    }
+    found
+}
+
+/// The [`TypeInfo`] for a struct or enum named `ident`, declared with `attrs`
+/// in a module whose types in `hand_written` implement `Deserialize` by hand.
 fn type_info(
     ident: &syn::Ident,
     attrs: &[Attribute],
     kind: TypeKind,
     module_prefix: &str,
     file_path: Option<&Path>,
+    hand_written: &HashSet<String>,
 ) -> TypeInfo {
     let start = ident.span().start();
     let serde_attrs = serde_attributes::extract_serde_attributes(attrs);
@@ -373,6 +432,9 @@ fn type_info(
         rename,
         not_externally_tagged,
         untagged,
+        custom_deserialize: serde_attrs.from
+            || derives_other_deserialize(attrs)
+            || hand_written.contains(&ident.unraw().to_string()),
     }
 }
 
@@ -854,7 +916,9 @@ fn normalize_type_tokens(s: &str) -> String {
 /// `extract_serde_as` reads serde_with's `serde_as(as = ...)`, which comes to
 /// the same as a `with`. `tag` and `untagged` are only noted, so that a value
 /// naming no variant isn't reported as the wrong shape (for `untagged`, no
-/// value at all). Every other serde attribute is
+/// value at all), and so are `from` and `try_from`, so that a value written
+/// as the type they name isn't held to the declaration. Every other serde
+/// attribute is
 /// silently ignored, which is harmless for the ones that only affect
 /// serialization but not for these three, each of which changes the shape a
 /// config file must use:
@@ -891,6 +955,9 @@ mod serde_attributes {
         pub untagged: bool,
         /// `other`: the variant every undeclared variant name is read as.
         pub other: bool,
+        /// `from = "..."` or `try_from = "..."` on a container: it is read as
+        /// the type named and converted, not as what it declares.
+        pub from: bool,
     }
 
     /// Extract serde attributes from a field, variant, or container attribute list.
@@ -937,6 +1004,10 @@ mod serde_attributes {
                     out.untagged = true;
                 } else if meta.path.is_ident("other") {
                     out.other = true;
+                } else if meta.path.is_ident("from") || meta.path.is_ident("try_from") {
+                    // #[serde(from = "String")], #[serde(try_from = "u8")]
+                    let _: LitStr = meta.value()?.parse()?;
+                    out.from = true;
                 } else if meta.input.peek(Token![=]) {
                     // Consume values of other attributes so parsing continues
                     let _: syn::Lit = meta.value()?.parse()?;
@@ -2260,6 +2331,79 @@ mod tests {
         let level = level.find_field("level").unwrap();
         assert_eq!(level.rename.as_deref(), Some("lvl"));
         assert!(level.has_default);
+    }
+
+    /// A type that isn't read by serde's derive of its declaration is marked:
+    /// one that implements `Deserialize` by hand, one converted `from` or
+    /// `try_from` another type, and one deriving serde_repr's or serde_with's
+    /// `Deserialize`. Nothing else is: not a type that only implements
+    /// `Serialize` by hand, another crate's `Deserialize` trait, or the type a
+    /// module's hand-written impl is not for.
+    #[test]
+    fn test_extract_custom_deserialize() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                pub struct Size { pub bytes: u64 }
+                impl<'de> Deserialize<'de> for Size {
+                    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                        String::deserialize(d)?.parse().map_err(D::Error::custom)
+                    }
+                }
+
+                pub enum Level { Low, High }
+                impl<'de> serde::Deserialize<'de> for Level {}
+
+                pub struct Wrapper<T>(pub T);
+                impl<'de, T: FromStr> Deserialize<'de> for Wrapper<T> {}
+
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", try_from = "String")]
+                pub struct Port { pub number: u16 }
+
+                #[derive(Deserialize)]
+                #[serde(from = "u16")]
+                pub enum Scale { Small, Big }
+
+                #[derive(Debug, serde_repr::Deserialize_repr)]
+                #[repr(u8)]
+                pub enum Priority { Low = 1, High = 2 }
+
+                #[derive(Debug, DeserializeFromStr, Clone)]
+                pub struct Pattern { regex: Regex }
+
+                #[derive(Debug, Deserialize)]
+                #[serde(into = "String")]
+                pub struct Plain { pub size: Size }
+                impl Serialize for Plain {}
+                impl<'a> From<&'a str> for Plain {}
+
+                pub struct Archived { pub n: u8 }
+                impl<D: Fallible> rkyv::Deserialize<Archived, D> for Archived {}
+
+                pub mod inner {
+                    #[derive(Deserialize)]
+                    pub struct Size { pub bytes: u64 }
+                }
+                "#,
+            )
+            .unwrap();
+
+        let custom = |name: &str| analyzer.get_type_info(name).unwrap().custom_deserialize;
+        for name in [
+            "Size", "Level", "Wrapper", "Port", "Scale", "Priority", "Pattern",
+        ] {
+            assert!(custom(&format!("crate::{name}")), "{name}");
+        }
+        for name in ["Plain", "Archived", "inner::Size"] {
+            assert!(!custom(&format!("crate::{name}")), "{name}");
+        }
+
+        // The attribute sharing a list with `try_from` is still read.
+        let port = analyzer.get_type_info("crate::Port").unwrap();
+        assert_eq!(port.rename_all.as_deref(), Some("camelCase"));
     }
 
     /// serde_with's `#[serde_as(as = "...")]` and `deserialize_as` are a
