@@ -429,84 +429,26 @@ fn is_line_comment(comment: &Node, content: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// A comment written ahead of an item goes on a line of its own above it,
+    /// whichever kind of comment it is and whatever holds the item: a block
+    /// comment above the root value, one sharing the opening line with a
+    /// struct's first field, a line comment above each element of an array.
     #[test]
-    fn test_simple_struct() {
-        let input = "User(id: 1, name: \"Alice\")";
-        let formatted = format_ron(input);
-        println!("Formatted:\n{}", formatted);
-        assert!(formatted.contains("User("));
-        assert!(formatted.contains("    id: 1,"));
-        assert!(formatted.contains("    name: \"Alice\","));
-        assert!(formatted.contains(")"));
-    }
-
-    #[test]
-    fn test_empty_parens() {
-        let input = "Unit()";
-        let formatted = format_ron(input);
-        println!("Formatted: '{}'", formatted);
-        assert_eq!(formatted, "Unit()");
-    }
-
-    #[test]
-    fn test_nested_struct() {
-        let input = "Post(author: User(id: 1))";
-        let formatted = format_ron(input);
-        println!("Formatted:\n{}", formatted);
-        assert!(formatted.contains("Post("));
-        assert!(formatted.contains("    author: User("));
-        assert!(formatted.contains("        id: 1,"));
-        assert!(formatted.contains("    )"));
-        assert!(formatted.trim().ends_with(")"));
-    }
-
-    #[test]
-    fn test_array() {
-        let input = r#"Config(roles: ["admin", "user"])"#;
-        let formatted = format_ron(input);
-        println!("Formatted:\n{}", formatted);
-        assert!(formatted.contains("roles: ["));
-        assert!(formatted.contains(r#"        "admin","#));
-        assert!(formatted.contains(r#"        "user","#));
-        assert!(formatted.contains("    ],") || formatted.contains("    ]\n)"));
-    }
-
-    // Comment preservation tests
-
-    #[test]
-    fn test_top_level_line_comment() {
-        let input = "// This is a config file\nUser(id: 1)";
-        let formatted = format_ron(input);
-        println!("Formatted:\n{}", formatted);
-        assert!(formatted.contains("// This is a config file"));
-        assert!(formatted.contains("User("));
-        assert!(formatted.contains("    id: 1,"));
-    }
-
-    #[test]
-    fn test_top_level_block_comment() {
-        let input = "/* Config for user */\nUser(id: 1)";
-        let formatted = format_ron(input);
-        println!("Formatted:\n{}", formatted);
-        assert!(formatted.contains("/* Config for user */"));
-        assert!(formatted.contains("User("));
-    }
-
-    #[test]
-    fn test_comment_before_field() {
-        let input = "User(\n    // The user's ID\n    id: 1,\n)";
-        let formatted = format_ron(input);
-        println!("Formatted:\n{}", formatted);
-        assert!(formatted.contains("    // The user's ID"));
-        assert!(formatted.contains("    id: 1,"));
-    }
-
-    #[test]
-    fn test_inline_comment_after_field() {
-        let input = "User(\n    id: 1, // User identifier\n)";
-        let formatted = format_ron(input);
-        println!("Formatted:\n{}", formatted);
-        assert!(formatted.contains("id: 1, // User identifier"));
+    fn test_comment_ahead_of_an_item_gets_its_own_line() {
+        let array = "[\n    // Admin role\n    \"admin\",\n    // User role\n    \"user\",\n]";
+        for (input, expected) in [
+            (
+                "/* Config for user */\nUser(id: 1)",
+                "/* Config for user */\nUser(\n    id: 1,\n)",
+            ),
+            (
+                "User(/* user id */ id: 1)",
+                "User(\n    /* user id */\n    id: 1,\n)",
+            ),
+            (array, array),
+        ] {
+            assert_eq!(format_ron(input), expected, "{input}");
+        }
     }
 
     /// A bare identifier written as a value — an enum variant — anchors the
@@ -553,51 +495,6 @@ mod tests {
             // Laying the result out again changes nothing.
             assert_eq!(format_ron(expected), expected, "{expected}");
         }
-    }
-
-    #[test]
-    fn test_multiple_comments() {
-        let input = r#"// Top comment
-User(
-    // Comment for id
-    id: 1, // ID value
-    // Comment for name
-    name: "Alice", // Name value
-)"#;
-        let formatted = format_ron(input);
-        println!("Formatted:\n{}", formatted);
-        assert!(formatted.contains("// Top comment"));
-        assert!(formatted.contains("    // Comment for id"));
-        assert!(formatted.contains("id: 1, // ID value"));
-        assert!(formatted.contains("    // Comment for name"));
-        assert!(formatted.contains("name: \"Alice\", // Name value"));
-    }
-
-    #[test]
-    fn test_comment_in_array() {
-        let input = r#"Config(
-    roles: [
-        // Admin role
-        "admin",
-        // User role
-        "user",
-    ],
-)"#;
-        let formatted = format_ron(input);
-        println!("Formatted:\n{}", formatted);
-        assert!(formatted.contains("        // Admin role"));
-        assert!(formatted.contains("        \"admin\","));
-        assert!(formatted.contains("        // User role"));
-        assert!(formatted.contains("        \"user\","));
-    }
-
-    #[test]
-    fn test_block_comment_inside_struct() {
-        let input = "User(/* user id */ id: 1)";
-        let formatted = format_ron(input);
-        println!("Formatted:\n{}", formatted);
-        assert!(formatted.contains("/* user id */"));
-        assert!(formatted.contains("id: 1,"));
     }
 
     #[test]
@@ -827,23 +724,6 @@ User(
                 "reformatting {formatted:?}"
             );
         }
-    }
-
-    #[test]
-    fn test_nested_struct_with_comments() {
-        let input = r#"// Post configuration
-Post(
-    // Author information
-    author: User(
-        // The author's ID
-        id: 1,
-    ),
-)"#;
-        let formatted = format_ron(input);
-        println!("Formatted:\n{}", formatted);
-        assert!(formatted.contains("// Post configuration"));
-        assert!(formatted.contains("    // Author information"));
-        assert!(formatted.contains("        // The author's ID"));
     }
 
     /// RON's extension header is a node of the document rather than a comment
