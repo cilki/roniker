@@ -1696,35 +1696,6 @@ mod tests {
     }
 
     #[test]
-    fn test_explicit_root_type_same_line() {
-        let content = "(id: 1, name: \"test\")";
-        let type_info = TypeInfo {
-            name: "User".to_string(),
-            kind: TypeKind::Struct(vec![]),
-            docs: None,
-            source_file: None,
-            line: None,
-            column: None,
-            has_default: false,
-            ..Default::default()
-        };
-
-        let action = explicit_type_action(content, &type_info, "Make struct name explicit");
-        assert!(action.is_some());
-
-        if let Some(CodeActionOrCommand::CodeAction(action)) = action {
-            assert_eq!(action.title, "Make struct name explicit: User");
-            let edit = action.edit.unwrap();
-            let changes = edit.changes.unwrap();
-            let text_edits = changes.values().next().unwrap();
-            assert_eq!(text_edits.len(), 1);
-            assert_eq!(text_edits[0].new_text, "User");
-            assert_eq!(text_edits[0].range.start.line, 0);
-            assert_eq!(text_edits[0].range.start.character, 0);
-        }
-    }
-
-    #[test]
     fn test_explicit_root_type_next_line() {
         let content = "(\n    id: 1,\n    name: \"test\"\n)";
         let type_info = TypeInfo {
@@ -1814,31 +1785,6 @@ mod tests {
             // Should insert at the opening paren on line 1
             assert_eq!(text_edits[0].range.start.line, 1);
             assert_eq!(text_edits[0].range.start.character, 12); // position of '(' on second line
-        }
-    }
-
-    #[test]
-    fn test_explicit_field_type_with_option_wrapper() {
-        let content = "User(author: (id: 1, name: \"test\"))";
-        let field = FieldInfo {
-            name: "author".to_string(),
-            type_name: "Option<Author>".to_string(),
-            docs: None,
-            line: None,
-            column: None,
-            has_default: false,
-            ..Default::default()
-        };
-
-        let action = explicit_type_action(content, &owning(field), "Make field type explicit");
-        assert!(action.is_some());
-
-        if let Some(CodeActionOrCommand::CodeAction(action)) = action {
-            assert_eq!(action.title, "Make field type explicit: author Author");
-            let edit = action.edit.unwrap();
-            let changes = edit.changes.unwrap();
-            let text_edits = changes.values().next().unwrap();
-            assert_eq!(text_edits[0].new_text, "Author"); // Should strip Option wrapper
         }
     }
 

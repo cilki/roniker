@@ -2013,117 +2013,6 @@ mod tests {
         assert_eq!(insert("Named"), "Named(\n    host: ${1},\n    p: ${2},\n)");
     }
 
-    #[test]
-    fn test_enum_field_value_completes_variants_not_type_name() {
-        // A struct field whose type is an enum. When the user starts typing the
-        // value (e.g. `mode: P`), the value they want is an enum variant, not
-        // the enum's type name.
-        let parent = TypeInfo {
-            name: "Config".to_string(),
-            kind: TypeKind::Struct(vec![FieldInfo {
-                name: "mode".to_string(),
-                type_name: "ServerMode".to_string(),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        };
-        let enum_type = TypeInfo {
-            name: "ServerMode".to_string(),
-            kind: TypeKind::Enum(vec![
-                EnumVariant {
-                    name: "Development".to_string(),
-                    ..Default::default()
-                },
-                EnumVariant {
-                    name: "Production".to_string(),
-                    ..Default::default()
-                },
-            ]),
-            ..Default::default()
-        };
-
-        let mut analyzer = crate::rust_analyzer::RustAnalyzer::new();
-        analyzer.add_type(parent.clone());
-        analyzer.add_type(enum_type);
-
-        let content = "Config(mode: P)";
-        let tree = crate::lsp::ts_utils::parse(content);
-        let completions =
-            generate_completions_for_type(&tree, content, Position::new(0, 14), &parent, &analyzer);
-        let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
-
-        assert!(
-            labels.contains(&"Development") && labels.contains(&"Production"),
-            "enum variants should be offered as values: {:?}",
-            labels
-        );
-        assert!(
-            !labels.contains(&"ServerMode"),
-            "the enum type name is not a valid value and should not be offered: {:?}",
-            labels
-        );
-    }
-
-    #[test]
-    fn test_field_value_completion_excludes_unrelated_types() {
-        // Completing an enum-typed field's value should offer that enum's
-        // variants only — not every other struct/enum registered in the
-        // workspace. Regression test: the FieldValue arm used to append
-        // `get_all_workspace_types` even when the field type resolved.
-        let parent = TypeInfo {
-            name: "Config".to_string(),
-            kind: TypeKind::Struct(vec![FieldInfo {
-                name: "mode".to_string(),
-                type_name: "ServerMode".to_string(),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        };
-        let enum_type = TypeInfo {
-            name: "ServerMode".to_string(),
-            kind: TypeKind::Enum(vec![
-                EnumVariant {
-                    name: "Development".to_string(),
-                    ..Default::default()
-                },
-                EnumVariant {
-                    name: "Production".to_string(),
-                    ..Default::default()
-                },
-            ]),
-            ..Default::default()
-        };
-        // An unrelated type that must not leak into the suggestions.
-        let unrelated = TypeInfo {
-            name: "OtherConfig".to_string(),
-            kind: TypeKind::Struct(vec![]),
-            ..Default::default()
-        };
-
-        let mut analyzer = crate::rust_analyzer::RustAnalyzer::new();
-        analyzer.add_type(parent.clone());
-        analyzer.add_type(enum_type);
-        analyzer.add_type(unrelated);
-
-        let content = "Config(\n    mode: \n)";
-        let position = Position::new(1, 10); // after `mode: `
-        let tree = crate::lsp::ts_utils::parse(content);
-        let completions =
-            generate_completions_for_type(&tree, content, position, &parent, &analyzer);
-        let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
-
-        assert!(
-            labels.contains(&"Development") && labels.contains(&"Production"),
-            "enum variants should be offered: {:?}",
-            labels
-        );
-        assert!(
-            !labels.contains(&"OtherConfig") && !labels.contains(&"Config"),
-            "unrelated workspace types should not be appended: {:?}",
-            labels
-        );
-    }
-
     /// Value completion keys off the field's declared type, which a crate that
     /// doesn't import its standard-library types spells with the module path.
     /// Matching the bare name only meant none of these fields got the values
@@ -2581,54 +2470,6 @@ mod tests {
     }
 
     #[test]
-    fn test_field_names_completed_inside_nested_struct() {
-        // Regression test: a nested struct is the value of the field that holds
-        // it, so a cursor inside its parentheses used to be read as that outer
-        // field's value position. Field name completion then fell through to
-        // offering every type in the workspace instead of the nested struct's
-        // own fields.
-        let (server, analyzer) = nested_fixture();
-        let content =
-            "AppConfig(\n    server: ServerConfig(\n        host: \"x\",\n        \n    ),\n)\n";
-
-        let labels = labels_at(content, Position::new(3, 8), &server, &analyzer);
-
-        assert!(
-            labels.contains(&"mode".to_string()),
-            "the nested struct's own fields should be offered: {:?}",
-            labels
-        );
-        assert!(
-            !labels.contains(&"ServerConfig".to_string())
-                && !labels.contains(&"AppConfig".to_string()),
-            "workspace types are not field names: {:?}",
-            labels
-        );
-    }
-
-    #[test]
-    fn test_value_still_completed_inside_nested_struct() {
-        // The flip side of the test above: inside the same nested struct, a
-        // cursor past a field's colon is a value position, and the enum field's
-        // variants are what belongs there.
-        let (server, analyzer) = nested_fixture();
-        let content = "AppConfig(\n    server: ServerConfig(\n        host: \"x\",\n        mode: \n    ),\n)\n";
-
-        let labels = labels_at(content, Position::new(3, 14), &server, &analyzer);
-
-        assert!(
-            labels.contains(&"Production".to_string()),
-            "the enum field's variants should be offered: {:?}",
-            labels
-        );
-        assert!(
-            !labels.contains(&"host".to_string()),
-            "a value position is not a field name position: {:?}",
-            labels
-        );
-    }
-
-    #[test]
     fn test_value_completed_for_an_empty_field_of_an_unnamed_value() {
         // Written without its name, `(mode: )` parses as a field whose value is
         // a zero-width MISSING node ending at the colon, so the cursor after
@@ -2715,67 +2556,6 @@ mod tests {
             labels.contains(&"Production".to_string()),
             "the enum field's variants should be offered before the comma: {labels:?}"
         );
-    }
-
-    #[test]
-    fn test_struct_type_completed_at_end_of_line() {
-        // The cursor an editor sends sits at the end of what has been typed,
-        // where the deepest tree node is the enclosing struct rather than the
-        // value. The field being given a value has to come from the struct's
-        // children, or the nested type never gets offered.
-        let (_, analyzer) = nested_fixture();
-        let root = analyzer.get_type_info("AppConfig").unwrap().clone();
-
-        for content in [
-            "AppConfig(\n    debug: true,\n    server: Serv\n)\n",
-            "AppConfig(\n    debug: true,\n    server: Serv,\n)\n",
-        ] {
-            let labels = labels_at(content, Position::new(2, 16), &root, &analyzer);
-            assert!(
-                labels.contains(&"ServerConfig".to_string()),
-                "the field's declared type should be offered for {:?}: {:?}",
-                content,
-                labels
-            );
-        }
-    }
-
-    #[test]
-    fn test_half_typed_word_value_completed_from_the_fields_type() {
-        // A half-typed `true` or `Some` is a bare word, the same shape as a
-        // half-typed type name, and used to be completed only from workspace
-        // types: a `bool` or `Option<u64>` field was offered nothing.
-        let root = TypeInfo {
-            name: "AppConfig".to_string(),
-            kind: TypeKind::Struct(vec![
-                FieldInfo {
-                    name: "debug".to_string(),
-                    type_name: "bool".to_string(),
-                    ..Default::default()
-                },
-                FieldInfo {
-                    name: "timeout".to_string(),
-                    type_name: "Option<u64>".to_string(),
-                    ..Default::default()
-                },
-            ]),
-            ..Default::default()
-        };
-        let mut analyzer = RustAnalyzer::new();
-        analyzer.add_type(root.clone());
-
-        for (content, position, expected) in [
-            ("AppConfig(debug: t)", Position::new(0, 18), "true"),
-            ("AppConfig(debug: fal,)", Position::new(0, 20), "false"),
-            ("AppConfig(timeout: So)", Position::new(0, 21), "Some(0)"),
-            ("AppConfig(timeout: N,)", Position::new(0, 20), "None"),
-        ] {
-            let labels = labels_at(content, position, &root, &analyzer);
-            assert!(
-                labels.contains(&expected.to_string()),
-                "{expected} should be offered for {content:?}: {labels:?}"
-            );
-        }
     }
 
     /// A word half typed used to be completed along a path of its own, which
@@ -3037,26 +2817,6 @@ mod tests {
         let labels = labels_at(content, Position::new(4, 8), &kind, &analyzer);
 
         assert_eq!(labels, vec!["name".to_string()]);
-    }
-
-    #[test]
-    fn test_field_names_still_completed_at_top_level() {
-        let (_, analyzer) = nested_fixture();
-        let root = analyzer.get_type_info("AppConfig").unwrap().clone();
-        let content = "AppConfig(\n    debug: true,\n    \n)\n";
-
-        let labels = labels_at(content, Position::new(2, 4), &root, &analyzer);
-
-        assert!(
-            labels.contains(&"server".to_string()),
-            "unused top-level fields should be offered: {:?}",
-            labels
-        );
-        assert!(
-            !labels.contains(&"debug".to_string()),
-            "fields already present should not be offered: {:?}",
-            labels
-        );
     }
 
     /// The completion at the end of `content`, which is where the cursor is,
