@@ -1,22 +1,34 @@
-//! An example demonstrating `Secret` fields and the *Encrypt secret* quick-fix.
+//! An example demonstrating `Secret` fields and the `edit` subcommand an
+//! application gives them.
 //!
-//! This example parses a configuration type with two `Secret<String>` fields
-//! and serves an LSP server that knows the recipient to encrypt them to. Open
+//! This example parses a configuration type with two `Secret<String>` fields.
+//! Without arguments it serves an LSP server for it. Open
 //! `examples/data/secrets.ron` with it: one secret is already encrypted, the
-//! other is still plaintext and gets a warning with a quick-fix.
+//! other is still plaintext and gets a warning.
 //!
 //! Run with: `cargo run --example secrets_lsp --features "analyze,lsp"`
+//!
+//! With `edit <file>` it opens the file in `$EDITOR` with every secret in
+//! plaintext, and writes it back with every secret encrypted. The passphrase
+//! of `examples/data/secrets.ron` is `roniker-demo`.
+//!
+//! Run with: `cargo run --example secrets_lsp --features "analyze,lsp" -- edit examples/data/secrets.ron`
 
-use roniker::RustAnalyzer;
+use roniker::{RustAnalyzer, secret};
+use std::io::{BufRead, Write};
 use std::path::Path;
 
-/// The public key of the demo identity in `examples/data/secrets.key`.
-///
-/// An application lists the public keys of whoever has to decrypt its config
-/// here. The server only ever encrypts, so it needs no private key.
-const RECIPIENT: &str = "age1rylflmgy2znqtlf249dmshuh9kryfzx82m6pj0j0wrz3shavryhs88c9qr";
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => serve(),
+        ["edit", path] => edit(Path::new(path))?,
+        _ => anyhow::bail!("usage: secrets_lsp [edit <file>]"),
+    }
+    Ok(())
+}
 
-fn main() {
+fn serve() {
     // Create a RustAnalyzer with the root configuration type path
     let mut analyzer = RustAnalyzer::with_root_type("SecretsConfig");
 
@@ -31,9 +43,85 @@ fn main() {
     eprintln!("Starting LSP server on stdin/stdout...");
     eprintln!("Configure your editor to use this as a language server for .ron files.");
 
-    // Start the LSP server. The recipients are what turns the *Encrypt secret*
-    // quick-fix on; with an empty list a plaintext secret only gets the warning.
+    // Start the LSP server. It needs no passphrase: it never decrypts, and
+    // only warns about a secret that is still in plaintext.
     tokio::runtime::Runtime::new()
         .expect("Failed to create Tokio runtime")
-        .block_on(roniker::serve(analyzer, true, vec![RECIPIENT.to_string()]));
+        .block_on(roniker::serve(analyzer, true));
+}
+
+/// Open `path` in `$EDITOR` with its secrets decrypted, and encrypt them all
+/// when the editor is done.
+fn edit(path: &Path) -> anyhow::Result<()> {
+    let original = std::fs::read_to_string(path)?;
+
+    // The passphrase is only needed, and can only be checked, when there is
+    // something to decrypt.
+    let opened = match secret::has_encrypted(&original) {
+        true => Some(secret::decrypt(&original, &ask("Passphrase")?)?),
+        false => None,
+    };
+    let plaintext = opened.as_ref().map_or(original.as_str(), |o| o.document());
+
+    let edited = in_editor(path, plaintext)?;
+
+    let saved = match &opened {
+        // Secrets that weren't touched keep the ciphertext they had.
+        Some(opened) => opened.reencrypt(&edited)?,
+        None if secret::has_plaintext(&edited) => {
+            let passphrase = ask("New passphrase")?;
+            if passphrase != ask("Repeat passphrase")? {
+                anyhow::bail!("the passphrases don't match");
+            }
+            secret::encrypt(&edited, &passphrase)?
+        }
+        None => edited,
+    };
+    if saved != original {
+        std::fs::write(path, saved)?;
+    }
+    Ok(())
+}
+
+/// Let the user edit `document` in a copy of `path` that only they can read.
+/// The copy keeps the file's name, which is what an editor picks the language
+/// server by.
+fn in_editor(path: &Path, document: &str) -> anyhow::Result<String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("{} is not a file", path.display()))?;
+    let dir = std::env::temp_dir().join(format!("secrets_lsp-{}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir)?;
+
+    let copy = dir.join(name);
+    let edited = (|| {
+        std::fs::write(&copy, document)?;
+        let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
+        // Through the shell, so that `EDITOR="code --wait"` works.
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{editor} \"$1\""))
+            .arg("sh")
+            .arg(&copy)
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("{editor} failed: {status}");
+        }
+        Ok(std::fs::read_to_string(&copy)?)
+    })();
+    std::fs::remove_dir_all(&dir)?;
+    edited
+}
+
+/// Read a passphrase from the terminal. An application would do this without
+/// echoing it, or take it from wherever else it keeps one.
+fn ask(prompt: &str) -> anyhow::Result<String> {
+    eprint!("{prompt}: ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }

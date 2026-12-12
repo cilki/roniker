@@ -34,5 +34,5 @@ fn main() {
     // Start the LSP server
     tokio::runtime::Runtime::new()
         .expect("Failed to create Tokio runtime")
-        .block_on(roniker::serve(analyzer, true, Vec::new()));
+        .block_on(roniker::serve(analyzer, true));
 }

@@ -7,8 +7,9 @@
 //!
 //! - `analyze` - Parse Rust source files to extract type definitions
 //! - `lsp` - Serve an LSP server with hover, completions, diagnostics, and more.
-//!   Enables `secrets`, which its *Encrypt secret* code action needs
-//! - `secrets` - Deserialize age-encrypted values with `Secret`
+//!   Enables `secrets`, which it checks an encrypted `Secret` with
+//! - `secrets` - `Secret` fields, encrypted in the document with a passphrase.
+//!   See [`secret`] for the `edit` subcommand an application gives them
 //!
 //! ## Usage
 //!

@@ -41,10 +41,10 @@ syn = { version = "3", features = [
 quote = { version = "1", optional = true }
 proc-macro2 = { version = "1", features = ["span-locations"], optional = true }
 
-# For `Secret<T>`: values are age-encrypted, armored, so the stock `age`/`rage`
-# CLI (and agenix) can decrypt them without roniker. `ssh` lets an SSH key be
-# the identity or a recipient.
-age = { version = "0.13", features = ["armor", "ssh"], optional = true }
+# For `Secret<T>`: a value is encrypted with a passphrase as an age file, in
+# base64, so the stock `age`/`rage` CLI can decrypt it without roniker.
+age = { version = "0.13", optional = true }
+base64 = { version = "0.23", optional = true }
 
 [dev-dependencies]
 serde_json = "1"
@@ -72,7 +72,7 @@ analyze = ["dep:syn", "dep:quote", "dep:proc-macro2"]
 
 # Serve LSP
 lsp = [
-  # The *Encrypt secret* code action encrypts with `secret::encrypt`.
+  # An encrypted `Secret` is checked the way `secret::decrypt` reads it.
   "secrets",
   "dep:tower-lsp-server",
   "dep:tower-service",
@@ -82,5 +82,5 @@ lsp = [
   "dep:strsim",
 ]
 
-# Decrypt `Secret<T>` values at runtime
-secrets = ["dep:age"]
+# `Secret<T>` fields, and encrypting and decrypting them in a document
+secrets = ["dep:age", "dep:base64"]

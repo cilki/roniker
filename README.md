@@ -100,17 +100,13 @@ pub async fn run_lsp() -> Result<()> {
         "/rust_analyzer.json"
     )))?;
 
-    roniker::serve(rust_analyzer, true, Vec::new()).await;
+    roniker::serve(rust_analyzer, true).await;
     Ok(())
 }
 ```
 
 The second argument to `serve` turns on inline type annotations for the root
 value's fields. Pass `false` to publish only real problems.
-
-The third is the list of age recipients (public keys) that the *Encrypt secret*
-quick-fix encrypts a plaintext `Secret` field to. Leave it empty to turn the
-action off.
 
 Now you should be able to run `<app> lsp` and it will start reading stdin and
 writing LSP messages to stdout.
@@ -140,6 +136,85 @@ roots = ["Cargo.toml"]
 language-servers = ["custom-lsp"]
 ```
 
+## Secrets
+
+A field declared as `roniker::Secret<T>` (feature `secrets`, which `lsp` turns
+on) holds a value that is kept encrypted in the config file. It starts out as
+plaintext and ends up encrypted with a passphrase, on one line:
+
+```ron
+db_password: Plaintext("hunter2"),
+api_token: Encrypted("YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdCB..."),
+```
+
+The plaintext is always written as a string and parsed into `T` with `FromStr`.
+The ciphertext is a regular [age](https://age-encryption.org) file in base64,
+so `base64 -d | age --decrypt` reads it too. The language server warns about a
+secret that is still in plaintext, and never needs the passphrase.
+
+roniker doesn't go looking for a passphrase. Your application asks for it
+however suits it (a prompt, a file, a variable of its own) and hands it over.
+
+### Reading the config
+
+`Secret` only deserializes from `Plaintext(..)`, so decrypt the document before
+you deserialize it:
+
+```rs
+let mut document = std::fs::read_to_string(path)?;
+if roniker::secret::has_encrypted(&document) {
+    document = roniker::secret::decrypt(&document, &passphrase()?)?.into_document();
+}
+let config: Configuration = ron::from_str(&document)?;
+```
+
+`config.db_password.expose()` is the value. `Secret` prints as
+`Secret(<redacted>)` and serializes as a placeholder, so it doesn't leak into
+logs or get written back out.
+
+### An `edit` subcommand
+
+By convention, an application with secrets in its config has an `edit`
+subcommand next to `lsp`. It is how secrets get encrypted, and how encrypted
+ones are changed:
+
+```sh
+custom edit custom.ron
+```
+
+It opens the config in `$EDITOR` with every secret in plaintext, and writes it
+back with every secret encrypted:
+
+```rs
+let original = std::fs::read_to_string(path)?;
+
+// Only a file that already holds encrypted secrets has a passphrase
+let opened = match secret::has_encrypted(&original) {
+    true => Some(secret::decrypt(&original, &ask_passphrase()?)?),
+    false => None,
+};
+let plaintext = opened.as_ref().map_or(original.as_str(), |o| o.document());
+
+// Write `plaintext` to a private temporary file, run $EDITOR on it, read it back
+let edited = run_editor(plaintext)?;
+
+let saved = match &opened {
+    // Secrets that weren't changed keep their ciphertext
+    Some(opened) => opened.reencrypt(&edited)?,
+    None if secret::has_plaintext(&edited) => {
+        secret::encrypt(&edited, &ask_new_passphrase()?)?
+    }
+    None => edited,
+};
+std::fs::write(path, saved)?;
+```
+
+Every secret in a file shares one passphrase: `encrypt` and `reencrypt` fail if
+the passphrase doesn't decrypt the secrets already there.
+
+Secrets are found by name, wherever they are in the file, so don't name a tuple
+struct or enum variant of your own `Plaintext` or `Encrypted`.
+
 ## Runnable examples
 
 Three examples in this repository cover the two ways of getting types into the
@@ -155,8 +230,7 @@ cargo run --example analyze_lsp --features "analyze,lsp"
 # Root type Config, registered by hand without the analyze feature
 cargo run --example simple_lsp --features "lsp"
 
-# Root type SecretsConfig, parsed out of examples/data/secret_types.rs, with a
-# recipient for the Encrypt secret quick-fix
+# Root type SecretsConfig, parsed out of examples/data/secret_types.rs
 cargo run --example secrets_lsp --features "analyze,lsp"
 ```
 
@@ -164,11 +238,13 @@ Open `examples/data/example.ron` with `analyze_lsp`,
 `examples/data/simple.ron` with `simple_lsp`, or `examples/data/secrets.ron`
 with `secrets_lsp`.
 
-`secrets.ron` holds one secret that is already encrypted inline and one that is
-still plaintext, which gets a warning and the *Encrypt secret* quick-fix. The
-identity that decrypts them is the throwaway one in
-`examples/data/secrets.key`: an application reading that file would be run
-with `RONIKER_IDENTITY_FILE=examples/data/secrets.key`, and the stock `age` CLI
-decrypts the armor between the quotes with
-`age --decrypt -i examples/data/secrets.key`. `shell.nix` provides `age` and
-`age-keygen` if you don't have them.
+`secrets.ron` holds one secret that is already encrypted and one that is still
+plaintext, which gets a warning. The same example has the `edit` subcommand
+described under [Secrets](#secrets); the passphrase of `secrets.ron` is
+`roniker-demo`:
+
+```sh
+cargo run --example secrets_lsp --features "analyze,lsp" -- edit examples/data/secrets.ron
+```
+
+`shell.nix` provides `age` if you want to decrypt a value by hand.

@@ -17,25 +17,25 @@ a language server over stdin/stdout.
   `symbols.rs`, with tree-sitter helpers in `tree_sitter_parser.rs`,
   `ts_utils.rs` and `type_utils.rs`.
 - `src/secret.rs` (`secrets` feature) is the one piece the application itself
-  links against at runtime: `Secret<T>`, a field type whose RON value is an
-  age-encrypted, ASCII-armored string (`Secret(r"-----BEGIN AGE ...")`),
-  decrypted on deserialization with the identities of an `Identities::scope`,
-  `RONIKER_IDENTITY` (the identities themselves) or `RONIKER_IDENTITY_FILE`
-  (their path), in that order. The plaintext is the bare value, parsed into `T`
-  with `FromStr`, so the stock `age` CLI decrypts it to something usable as is.
-  The LSP never decrypts; it checks the value's framing and flags plaintext
-  (see [Secrets](#secrets)).
+  links against at runtime: `Secret<T>`, a field type written in the document
+  as `Plaintext("...")` or, encrypted with a passphrase, as `Encrypted("...")`
+  (an age file in base64, on one line), and `encrypt`/`decrypt`, which rewrite
+  a whole document from one form to the other. It reads no environment
+  variable and asks for nothing: the application supplies the passphrase.
+  `Secret` deserializes from the plaintext form only, so the application
+  decrypts the document before deserializing it. The plaintext is always a
+  string, parsed into `T` with `FromStr`. The LSP never decrypts; it checks
+  the value's framing and flags plaintext (see [Secrets](#secrets)).
 - `examples/` holds three runnable servers, `analyze_lsp` (types parsed from
   `examples/data/config_types.rs`), `simple_lsp` (types registered by hand) and
   `secrets_lsp` (types with `Secret` fields parsed from
-  `examples/data/secret_types.rs`, served with a recipient so that *Encrypt
-  secret* is offered). Each comes with its own document to open:
+  `examples/data/secret_types.rs`, which also has the `edit` subcommand of
+  [Secrets](#secrets)). Each comes with its own document to open:
   `examples/data/example.ron` for `analyze_lsp`, `examples/data/simple.ron` for
   `simple_lsp`, `examples/data/secrets.ron` for `secrets_lsp`. Opening one of
   them against another server reports its fields as unknown. `secrets.ron`
-  holds one secret encrypted inline and one still in plaintext; the identity
-  that decrypts the first is the throwaway `examples/data/secrets.key`, whose
-  public key is the recipient `secrets_lsp` hard-codes.
+  holds one secret encrypted with the passphrase `roniker-demo` and one still
+  in plaintext.
 
 ## Behavior reference
 
@@ -255,8 +255,9 @@ Each error is tagged with a stable code so editors can filter them:
   that are understood without being registered — and neither is roniker's own
   `Secret<T>`, nor `ron::Value`, `serde_json::Value` or `ron::Map` (see
   [Free-form values](#free-form-values)).
-- `plaintext-secret` - a *warning*, not an error: a `Secret<T>` field still
-  holds the plaintext it was typed as. See [Secrets](#secrets).
+- `plaintext-secret` - a *warning*, not an error: a `Secret<T>` field is
+  written as `Plaintext("...")`, waiting to be encrypted. See
+  [Secrets](#secrets).
 
 Where a mismatch inside a `Vec` is reported depends on the element type. A
 `Vec` of structs, enums or tuples is walked element by element, so each bad
@@ -303,9 +304,6 @@ and without a word about what is inside, which `ron` never reads.
   the raw identifier `ron` requires (`r#max-retries`)
 - *Remove field '...'*, offered as a quick-fix on `unknown-field` and
   `duplicate-field`, at whatever depth the diagnostic was reported
-- *Encrypt secret*, offered as the preferred quick-fix on a
-  `plaintext-secret` warning when `serve` was given recipients. See
-  [Secrets](#secrets)
 - *Make struct name explicit: Configuration* and *Make field type explicit:
   server ServerConfig*, which turn `server: (host: "localhost")` into
   `server: ServerConfig(host: "localhost")`. Each title spells out what it
@@ -396,54 +394,85 @@ every registered type, any of which it reads.
 
 roniker's own `Secret<T>` (see `src/secret.rs`) is understood without being
 registered, like the standard-library types above, under any path the crate
-names it by (`Secret`, `roniker::Secret<u16>`). Its value is an armored age
-ciphertext, written `Secret(r"-----BEGIN AGE ENCRYPTED FILE-----...")` or as
-the bare string `r"-----BEGIN AGE ..."`, whatever `T` is: `T` is what the
-decrypted plaintext is parsed into, and says nothing about how the document
-writes it. `Secret` reads both spellings in any document, unlike a newtype of
-the consumer's own, which `ron` takes in only one of them depending on whether
-the document enables `unwrap_newtypes`.
+names it by (`Secret`, `roniker::Secret<u16>`). Its value is written
+`Plaintext("...")` or `Encrypted("...")`, whatever `T` is: `T` is what the
+plaintext is parsed into with `FromStr`, and says nothing about how the
+document writes it, so the plaintext of a `Secret<u16>` is `Plaintext("8080")`.
 
-The server never decrypts and holds no identity, so it checks only what age's
-reader checks before it needs a key:
+An `Encrypted` holds an age file encrypted to a passphrase (age's scrypt
+recipient), in padded base64 on one line, which
+`base64 -d | age --decrypt` reads as well.
 
-- A string that opens with `-----BEGIN AGE ENCRYPTED FILE-----` is read by
-  age's own reader, as far as it goes without a key: the armor to its
-  `-----END AGE ENCRYPTED FILE-----` line, and the age header inside it.
-  Whitespace around a line is not counted, since `Secret` strips it before
-  decrypting, so an armor indented to line up with the document is accepted.
-  Whatever age refuses is a `type-mismatch` carrying age's own reason, the
-  one the application fails with (`invalid Secret<String>: invalid armor
-  (short line in middle of encoding)`). A well-formed ciphertext that no
-  identity at hand decrypts is not something the server can tell.
-- Any other string, and a number, `bool` or `char` (`port: 8080` for a
-  `Secret<u16>`), is the plaintext the user typed, which the application
-  refuses. It gets a `plaintext-secret` *warning* on the value, since this is
-  the state a secret starts out in before it is encrypted.
-- Anything else — an array, a map, `()`, a bare name, another struct's name,
-  `Secret` with named fields or more than one value — is a `type-mismatch`.
+The server never decrypts and holds no passphrase, so it checks only what
+age's reader checks before it needs one:
 
-Completion after the colon offers `""` for the plaintext, and *Add N required
-fields* fills a missing secret in the same way.
+- `Encrypted("...")` is decoded and read by age's own reader as far as its
+  header. A string that isn't base64, isn't an age file, or is one encrypted to
+  a key rather than a passphrase is a `type-mismatch` carrying the reason
+  (`invalid Secret<String>: not base64 (...)`). A well-formed ciphertext that
+  the passphrase at hand doesn't decrypt is not something the server can tell.
+- `Plaintext("...")` is what the application reads as it is, and the state a
+  secret starts out in before it is encrypted. It gets a `plaintext-secret`
+  *warning* on the value.
+- Anything else is a `type-mismatch`: a bare string or number
+  (`expected Secret<String>, got string`), an array, a map, `()`, a bare name,
+  another name in front of the parentheses, and a `Plaintext` or `Encrypted`
+  holding named fields, more or fewer than one value, or a value that isn't a
+  string (`Plaintext holds the secret as a string, got integer`). None of
+  these messages quotes a string or number written there, which may well be
+  the secret.
 
-The third argument to `serve` is a list of age recipients: `age1...` and
-`age1pq1...` keys and SSH public keys, the public halves of the identities the
-application decrypts with. When the list isn't empty, every `plaintext-secret`
-warning gets an *Encrypt secret* quick-fix that encrypts the value to all of
-them and replaces it in place with the armored ciphertext as a raw string
-(`r"-----BEGIN AGE ..."`). The wrapper is kept as written, so `Secret("x")`
-stays `Secret(r"...")` and a bare `"x"` becomes a bare `r"..."`. The plaintext
-encrypted is what the application parses into `T`: a string's contents, a
-`char` on its own, a `bool` as it is written, an integer in its decimal
-spelling (`0x1F` is encrypted as `31`, which `u16::from_str` reads), and a
-float as written less the digit separators `f64::from_str` refuses (`1_000.5`
-is encrypted as `1000.5`).
-age refuses to mix post-quantum and classic recipients in one file, and a
-recipient that doesn't parse fails the whole encryption. Either way the action
-is quietly not offered, because the server has nowhere else to say so. There
-is no *Decrypt* counterpart.
+Completion after the colon offers `Plaintext("")`, and *Add N required fields*
+fills a missing secret in the same way. There is no code action that encrypts:
+the server has no passphrase to encrypt with.
 
 A `Secret` of the consumer's own keeps its own meaning, as above.
+
+#### Encrypting and decrypting
+
+`secret::encrypt(document, passphrase)` and `secret::decrypt(document,
+passphrase)` rewrite a document's text, replacing each `Plaintext("...")` with
+an `Encrypted("...")` or the other way around and leaving every other byte
+alone. They take the passphrase as an argument; roniker reads no environment
+variable and prompts for nothing.
+
+They find secrets by name rather than by the declared type, so they need no
+analyzer and work on a document of any shape: one of the two names, followed
+by parentheses holding a single string (plain or raw, with an optional
+trailing comma and any comments). Comments, strings and chars are skipped the
+way RON lexes them, so a secret spelled out inside one is not found. Anything
+else under these names (`Plaintext(8080)`, `Plaintext(a: "x")`, `plaintext("x")`)
+is left as it is. The cost is that both names are reserved: a tuple struct or
+variant of the consumer's own named `Plaintext` or `Encrypted` that holds one
+string is taken for a secret.
+
+Every secret in a document is encrypted with the same passphrase. `encrypt`
+first decrypts every `Encrypted` the document already holds and fails, having
+changed nothing, if the passphrase doesn't decrypt one of them, naming its
+line. A document with no encrypted secret takes any passphrase but an empty
+one. `decrypt` is all or nothing in the same way.
+
+`decrypt` returns a `Decrypted`, which remembers the passphrase and the
+ciphertext each plaintext came from. `Decrypted::reencrypt(edited)` encrypts
+an edited copy of the document, writing a secret whose plaintext is unchanged
+as the ciphertext it was decrypted from (each one used once), so that only the
+secrets that were edited change in the file.
+
+Each encryption or decryption of one secret costs what age's scrypt work
+factor costs, about a second on the machine that encrypted it. Under
+`cfg(test)` the work factor is 1.
+
+`Secret` itself deserializes `Plaintext("...")` and refuses `Encrypted("...")`
+with an error that says to decrypt the document first. Its errors never quote
+the value. It serializes as `Encrypted("<redacted>")`, which doesn't load.
+
+The convention for an application with secrets is an `edit` subcommand, next
+to `lsp`: decrypt the file if it `has_encrypted` secrets (asking for the
+passphrase), open the plaintext in `$EDITOR` from a private temporary file,
+then `reencrypt` what was saved — or, for a file that had no encrypted secret
+and now `has_plaintext` ones, ask for a new passphrase and `encrypt`. The
+README and the module documentation describe it, and `examples/secrets_lsp.rs`
+implements it.
 
 ### Tuples and arrays
 
