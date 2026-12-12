@@ -1,7 +1,8 @@
 use super::type_utils::{
-    MAP_WRAPPERS, TRANSPARENT_WRAPPERS, array_element_type, closest_name, extract_inner_type,
-    is_custom_type, is_identifier, is_wrapped_by, map_entry_types, missing_required_fields,
-    normalize_type, single_value_wrapped_type, tuple_element_types, wrapped_type,
+    MAP_WRAPPERS, NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, closest_name,
+    extract_inner_type, is_custom_type, is_identifier, is_option_through_wrappers, is_wrapped_by,
+    map_entry_types, missing_required_fields, newtype_payload, normalize_type, short_name,
+    single_value_wrapped_type, tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{
     FieldInfo, IntegerBounds, RustAnalyzer, StdShape, TypeInfo, TypeKind, integer_bounds,
@@ -27,7 +28,20 @@ pub mod codes {
     /// A warning rather than an error: a `Secret` written as `Plaintext(..)`,
     /// waiting to be encrypted.
     pub const PLAINTEXT_SECRET: &str = "plaintext-secret";
+    /// An `#![enable(..)]` header turning on an extension that documents are
+    /// never read with: `explicit_struct_names`.
+    pub const UNSUPPORTED_EXTENSION: &str = "unsupported-extension";
+    /// A hint rather than an error: an `#![enable(..)]` header listing an
+    /// extension that is always on anyway.
+    pub const REDUNDANT_EXTENSION: &str = "redundant-extension";
 }
+
+/// The RON extensions [`crate::ron_options`] turns on for every document.
+const DEFAULT_EXTENSIONS: [&str; 3] = [
+    "unwrap_newtypes",
+    "implicit_some",
+    "unwrap_variant_newtypes",
+];
 
 fn code(code: &str) -> Option<NumberOrString> {
     Some(NumberOrString::String(code.to_string()))
@@ -35,7 +49,8 @@ fn code(code: &str) -> Option<NumberOrString> {
 
 /// An error diagnostic: every problem the validator reports is one of these,
 /// told apart by its stable `code`, but for the one warning,
-/// [`codes::PLAINTEXT_SECRET`].
+/// [`codes::PLAINTEXT_SECRET`], and the one hint,
+/// [`codes::REDUNDANT_EXTENSION`].
 fn error(range: Range, error_code: &str, message: String) -> Diagnostic {
     Diagnostic {
         range,
@@ -151,7 +166,11 @@ pub fn validate_ron_with_analyzer(
     // into a `Value` instead would build a copy of the entire document as an
     // owned tree, which on a large file costs more than the rest of validation
     // put together.
-    if let Err(e) = ron::from_str::<serde::de::IgnoredAny>(content) {
+    //
+    // The header is judged first, and whether or not the rest parses: it is
+    // complete long before the value under it is.
+    diagnostics.extend(extension_diagnostics(tree, content));
+    if let Err(e) = crate::ron_options().from_str::<serde::de::IgnoredAny>(content) {
         // `e.code` is the message without the span prefix that `e` itself
         // would print; the span is already carried by the range.
         diagnostics.push(error(
@@ -175,6 +194,68 @@ pub fn validate_ron_with_analyzer(
         ));
     }
 
+    diagnostics
+}
+
+/// What the document's `#![enable(..)]` header asks for, against the
+/// extensions every document is read with (see [`crate::ron_options`]).
+///
+/// Listing one of the three that are always on changes nothing, which is
+/// worth a hint, tagged unnecessary so that editors fade it out.
+/// `explicit_struct_names` is an error: a header can turn an extension on but
+/// never off, so `ron` would honor it and refuse every struct written without
+/// its name — while the server, which always reads names as optional, would
+/// report nothing. A name `ron` doesn't know at all is its syntax error.
+fn extension_diagnostics(tree: &Tree, content: &str) -> Vec<Diagnostic> {
+    use super::ts_utils;
+    use tower_lsp_server::ls_types::DiagnosticTag;
+
+    let root = tree.root_node();
+    let mut walk = root.walk();
+    let headers: Vec<_> = root
+        .children(&mut walk)
+        .flat_map(|child| match child.kind() {
+            "extensions" => ts_utils::children_by_kind(&child, "extension"),
+            "extension" => vec![child],
+            _ => Vec::new(),
+        })
+        .collect();
+
+    let mut diagnostics = Vec::new();
+    for header in headers {
+        let mut walk = header.walk();
+        // The first identifier is the `enable` itself.
+        let names = header
+            .named_children(&mut walk)
+            .filter(|child| child.kind() == "identifier")
+            .skip(1);
+        for name in names {
+            let Some(text) = ts_utils::node_text(&name, content) else {
+                continue;
+            };
+            let range = ts_utils::node_to_lsp_range(&name, content);
+            if DEFAULT_EXTENSIONS.contains(&text) {
+                diagnostics.push(Diagnostic {
+                    range,
+                    severity: Some(DiagnosticSeverity::HINT),
+                    code: code(codes::REDUNDANT_EXTENSION),
+                    message: format!(
+                        "'{text}' is always enabled, so it doesn't need to be listed here"
+                    ),
+                    tags: Some(vec![DiagnosticTag::UNNECESSARY]),
+                    ..Default::default()
+                });
+            } else if text == "explicit_struct_names" {
+                diagnostics.push(error(
+                    range,
+                    codes::UNSUPPORTED_EXTENSION,
+                    format!(
+                        "'{text}' is not supported: struct names are always optional in this file"
+                    ),
+                ));
+            }
+        }
+    }
     diagnostics
 }
 
@@ -398,7 +479,7 @@ fn validate_typed_value(
     let Some(text) = super::ts_utils::node_text(value_node, content) else {
         return Vec::new();
     };
-    let Ok(value) = ron::from_str::<Value>(text) else {
+    let Ok(value) = crate::ron_options().from_str::<Value>(text) else {
         return Vec::new();
     };
     check_declared_type(&value, declared_type, text)
@@ -676,16 +757,29 @@ fn validate_nested_value<'a>(
         // as `expected Mode, got ()`.
         //
         // An `Option`'s `None` is the one spelling with nothing wrapped to look
-        // at.
+        // at. Its `Some(..)` is filled in the way a newtype variant is (see
+        // [`validate_newtype_payload`]): `Some(a: 1)` for an `Option<Inner>`.
+        // Only an `Option` has one: a `Some(..)` written for a `Box` is held to
+        // the type inside like any other value, and `ron` refuses it.
         if unregistered(inner_type) {
             diagnostics.push(unknown_type_diag(inner_type));
         } else {
-            let is_none = field_type_normalized.starts_with("Option<")
-                && super::ts_utils::node_text(value_node, content) == Some("None");
-            if !is_none {
-                let inner =
-                    super::ts_utils::unwrap_some(value_node, content).unwrap_or(*value_node);
-                diagnostics.extend(validate_typed_value(&inner, content, inner_type, analyzer));
+            let is_option = field_type_normalized.starts_with("Option<");
+            if is_option && super::ts_utils::is_some(value_node, content) {
+                let held = FieldInfo {
+                    name: "0".to_string(),
+                    type_name: inner_type.to_string(),
+                    ..Default::default()
+                };
+                diagnostics.extend(validate_newtype_payload(
+                    value_node, content, "Some", &held, analyzer,
+                ));
+            } else if !(is_option
+                && super::ts_utils::node_text(value_node, content) == Some("None"))
+            {
+                diagnostics.extend(validate_typed_value(
+                    value_node, content, inner_type, analyzer,
+                ));
             }
             settled = true;
         }
@@ -880,7 +974,9 @@ fn is_positional(fields: &[(String, FieldInfo)]) -> bool {
 
 /// Check the value written for a tuple struct (`Route("a", 80)`, `("a", 80)`)
 /// or a tuple variant's payload (`Rect(1, 2)`) against the positional `fields`
-/// it declares, through [`validate_elements`] like a Rust tuple.
+/// it declares, through [`validate_elements`] like a Rust tuple. A newtype
+/// struct or variant, with a single position, is not one of these: see
+/// [`validate_node_with_type_info`] and [`validate_newtype_payload`].
 ///
 /// `ron` refuses a value with more elements than the type declares ("Expected
 /// closing `)`") and one with fewer ("Expected tuple struct Route with 2
@@ -889,18 +985,13 @@ fn is_positional(fields: &[(String, FieldInfo)]) -> bool {
 /// `#[serde(default)]`, or a `#[serde(default)]` on each position left out.
 /// `label` names the type or variant in the message.
 ///
-/// Values written as named fields are refused, the way `ron` refuses them,
-/// with one exception: `#![enable(unwrap_variant_newtypes)]` lets a newtype
-/// *variant* holding a struct (`V(Inner)`) be written `V(a: 1)` for
-/// `V(Inner(a: 1))`, so `is_variant` asks for that spelling to be accepted —
-/// and checked against the fields of the struct it stands for. A payload the
-/// grammar could not parse (see #203) is left alone, since the values it
-/// would count are not the ones written.
+/// Values written as named fields are refused, the way `ron` refuses them. A
+/// payload the grammar could not parse (see #203) is left alone, since the
+/// values it would count are not the ones written.
 fn validate_positional_values(
     node: &tree_sitter::Node,
     content: &str,
     label: &str,
-    is_variant: bool,
     fields: &[(String, FieldInfo)],
     has_default: bool,
     analyzer: &RustAnalyzer,
@@ -910,29 +1001,6 @@ fn validate_positional_values(
     let values = match node.kind() {
         "struct" => {
             if !ts_utils::struct_fields(node).is_empty() {
-                if is_variant && let [(_, field)] = fields {
-                    // Whether a payload read by the consumer's own function
-                    // takes named fields is that function's business.
-                    if field.deserialize_with {
-                        return Vec::new();
-                    }
-                    match unwrapped_newtype_struct(&field.type_name, analyzer) {
-                        Unwrapped::Struct(inner) => {
-                            let expected = ExpectedStruct {
-                                fields: analyzer.effective_fields(inner),
-                                allow_unknown_fields: inner.has_unresolved_flatten(analyzer),
-                                has_default: inner.has_default,
-                                variant: None,
-                                at_root: false,
-                            };
-                            return validate_struct_node(node, content, &expected, analyzer);
-                        }
-                        // Not something this analyzer can look inside, so
-                        // there is nothing to hold the fields to.
-                        Unwrapped::Unknown => return Vec::new(),
-                        Unwrapped::NotAStruct => {}
-                    }
-                }
                 let how = if fields.len() == 1 {
                     "its value alone"
                 } else {
@@ -951,66 +1019,183 @@ fn validate_positional_values(
         // A literal, an array or a map: the surface check reports it by shape.
         _ => return Vec::new(),
     };
-    let mut cursor = node.walk();
-    if node.children(&mut cursor).any(|child| child.is_error()) {
+    if has_parse_error(node) {
         return Vec::new();
     }
 
-    // The fewest values serde accepts: up to the last position it has no
-    // default for.
-    let required = if has_default {
-        0
-    } else {
-        fields
-            .iter()
-            .rposition(|(_, f)| !f.has_default)
-            .map_or(0, |last| last + 1)
-    };
     validate_elements(
         node,
         content,
         label,
         &values,
         fields,
-        required,
+        required_positions(fields.iter().map(|(_, f)| f), has_default),
         |value, (_, field)| validate_field_value(value, content, field, analyzer),
     )
 }
 
-/// What a newtype variant's single position holds, as far as writing its
-/// payload with named fields is concerned.
-enum Unwrapped<'a> {
-    /// A struct with named fields, whose fields the payload may spell out.
-    Struct(&'a TypeInfo),
-    /// A type the analyzer has no definition of.
-    Unknown,
-    /// Anything else: a primitive, a collection, an enum, a tuple struct.
-    NotAStruct,
+/// The fewest values serde accepts for `positions`: up to the last one it has
+/// no default for, or none at all under a container-level `#[serde(default)]`.
+fn required_positions<'f>(
+    mut positions: impl DoubleEndedIterator<Item = &'f FieldInfo> + ExactSizeIterator,
+    has_default: bool,
+) -> usize {
+    if has_default {
+        return 0;
+    }
+    positions
+        .rposition(|f| !f.has_default)
+        .map_or(0, |last| last + 1)
 }
 
-/// The struct `type_name` holds once any `Option` and transparent wrappers
-/// (`Box`, `Rc`, ...) are looked through — `ron` sees through both when it
-/// unwraps a variant's newtype — for [`validate_positional_values`].
-fn unwrapped_newtype_struct<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> Unwrapped<'a> {
-    let mut clean = normalize_type(type_name).into_owned();
-    while let Some(inner) = single_value_wrapped_type(&clean) {
-        // A type argument keeps the module path the source wrote it with.
-        clean = normalize_type(inner).into_owned();
+/// Whether the grammar gave up somewhere directly inside `node` (see #203).
+fn has_parse_error(node: &tree_sitter::Node) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|child| child.is_error())
+}
+
+/// Check what is written in the parentheses of `node` — a newtype variant's,
+/// `Run(..)`, or an `Option`'s explicit `Some(..)` — against `held`, the one
+/// value they hold. `label` names them in a message: `variant 'Run'`, `Some`.
+///
+/// [`crate::ron_options`] turns `unwrap_variant_newtypes` on, and `ron` reads
+/// a `Some(..)` the same way as a newtype variant: a struct, a tuple or a unit
+/// held there takes no parentheses of its own (see [`NewtypePayload`]). So an
+/// `Option<Inner>` is `Some(a: 1)`, and the `Some(Inner(a: 1))` and
+/// `Some((a: 1))` that read the same as a field's own value are refused
+/// ("Expected colon", "Expected identifier"). Everything else goes in as one
+/// value, checked against `held` like any other.
+///
+/// Nothing is reported for a value read by a function of the consumer's own,
+/// whose business its spelling is, nor for one the grammar could not parse.
+fn validate_newtype_payload(
+    node: &tree_sitter::Node,
+    content: &str,
+    label: &str,
+    held: &FieldInfo,
+    analyzer: &RustAnalyzer,
+) -> Vec<Diagnostic> {
+    use super::ts_utils;
+
+    if held.deserialize_with || has_parse_error(node) {
+        return Vec::new();
     }
-    if !is_custom_type(&clean) {
-        return Unwrapped::NotAStruct;
+    let named = ts_utils::struct_fields(node);
+    let values = ts_utils::struct_values(node, content);
+    let mismatch = |tail: String| vec![type_mismatch(node, content, &tail)];
+
+    // `None` and `Some(..)` are an `Option`'s own spelling, which `ron` looks
+    // for before it unwraps anything: `O(None)`, `O(Some(a: 1))`.
+    if named.is_empty()
+        && let [only] = values.as_slice()
+        && is_option_through_wrappers(&normalize_type(&held.type_name))
+        && (ts_utils::node_text(only, content) == Some("None") || ts_utils::is_some(only, content))
+    {
+        return validate_field_value(only, content, held, analyzer);
     }
-    match analyzer.get_type_info(&clean) {
-        None => Unwrapped::Unknown,
-        Some(inner) if inner.custom_deserialize => Unwrapped::Unknown,
-        Some(inner) => match inner.kind {
-            TypeKind::Struct(_)
-                if !inner.unit && !is_positional(&analyzer.effective_fields(inner)) =>
-            {
-                Unwrapped::Struct(inner)
+
+    match newtype_payload(&held.type_name, analyzer) {
+        NewtypePayload::Unknown => Vec::new(),
+        NewtypePayload::Struct(inner) => {
+            let name = inner.written_name();
+            if named.is_empty() && !values.is_empty() {
+                let what = if values.len() == 1 {
+                    "a value"
+                } else {
+                    "values in order"
+                };
+                return vec![type_mismatch(
+                    &values[0],
+                    content,
+                    &format!(
+                        "{label} is written with the fields of {name} directly in its parentheses, not with {what}"
+                    ),
+                )];
             }
-            _ => Unwrapped::NotAStruct,
-        },
+            // A standard-library record has no definition to walk; the real
+            // type decides, as it does for one written anywhere else.
+            if super::navigation::std_record_type(&inner.name)
+                .is_some_and(|record| std::ptr::eq(record, inner))
+            {
+                let text = ts_utils::child_by_kind(node, "(")
+                    .and_then(|open| content.get(open.start_byte()..node.end_byte()));
+                let Some(text) = text else {
+                    return Vec::new();
+                };
+                let Ok(value) = crate::ron_options().from_str::<Value>(text) else {
+                    return Vec::new();
+                };
+                return std_record_mismatch(name, text, &value)
+                    .map(&mismatch)
+                    .unwrap_or_default();
+            }
+            let expected = ExpectedStruct {
+                fields: analyzer.effective_fields(inner),
+                allow_unknown_fields: inner.has_unresolved_flatten(analyzer),
+                has_default: inner.has_default,
+                variant: None,
+                at_root: false,
+            };
+            validate_struct_node(node, content, &expected, analyzer)
+        }
+        NewtypePayload::Tuple {
+            name,
+            fields,
+            has_default,
+        } => {
+            if !named.is_empty() {
+                return mismatch(format!(
+                    "{label} is written with the values of {name} directly in its parentheses, not with named fields"
+                ));
+            }
+            // The tuple written whole, in parentheses of its own or with its
+            // name in front: the one value can't make up the arity anyway.
+            if fields.len() != 1
+                && let [only] = values.as_slice()
+                && matches!(only.kind(), "tuple" | "struct" | "unit")
+            {
+                return vec![type_mismatch(
+                    only,
+                    content,
+                    &format!(
+                        "{label} is written with the values of {name} directly in its parentheses, not as one value"
+                    ),
+                )];
+            }
+            validate_elements(
+                node,
+                content,
+                &format!("{name} in {label}"),
+                &values,
+                &fields,
+                required_positions(fields.iter(), has_default),
+                |value, field| validate_field_value(value, content, field, analyzer),
+            )
+        }
+        NewtypePayload::Unit(name) => {
+            if named.is_empty() && values.is_empty() {
+                return Vec::new();
+            }
+            mismatch(format!(
+                "{label} holds {name}, written with nothing inside its parentheses"
+            ))
+        }
+        NewtypePayload::Value => {
+            if !named.is_empty() {
+                return mismatch(format!(
+                    "{label} is written with its value alone, not with named fields"
+                ));
+            }
+            validate_elements(
+                node,
+                content,
+                label,
+                &values,
+                std::slice::from_ref(held),
+                1,
+                |value, field| validate_field_value(value, content, field, analyzer),
+            )
+        }
     }
 }
 
@@ -1068,6 +1253,28 @@ fn validate_node_with_type_info<'a>(
     if type_info.custom_deserialize {
         return Vec::new();
     }
+    // A newtype struct is written as the value it holds and nothing else,
+    // under the `unwrap_newtypes` every document is read with: `port: 8080`
+    // for a `Port(u16)`, which `ron` refuses spelled `Port(8080)` ("Expected
+    // integer"). Its own name in front is the one mistake worth naming; the
+    // rest is the held value's to judge.
+    if let Some(held) = type_info.newtype_field() {
+        let written = match node.kind() {
+            "struct" => super::ts_utils::struct_name(node, content),
+            "identifier" => super::ts_utils::node_text(node, content),
+            _ => None,
+        };
+        if let Some(written) = written
+            && (written == type_info.written_name() || written == short_name(&type_info.name))
+        {
+            return vec![type_mismatch(
+                node,
+                content,
+                &format!("{written} is written as the value it holds alone, without {written}(..)"),
+            )];
+        }
+        return validate_field_value(node, content, held, analyzer);
+    }
     if let Some(tail) = value_kind_mismatch(node, content, type_info, analyzer) {
         return vec![type_mismatch(node, content, &tail)];
     }
@@ -1084,7 +1291,6 @@ fn validate_node_with_type_info<'a>(
                     node,
                     content,
                     type_info.written_name(),
-                    false,
                     &fields,
                     type_info.has_default,
                     analyzer,
@@ -1271,6 +1477,19 @@ fn validate_enum_node(
 
     let expected = variant.effective_fields();
 
+    // A newtype variant holds one value, filled into its parentheses the way
+    // `unwrap_variant_newtypes` has it: `Run(a: 1)` for a `Run(Inner)`.
+    if let [(_, held)] = expected.as_slice()
+        && held.is_positional()
+    {
+        return validate_newtype_payload(
+            node,
+            content,
+            &format!("variant '{}'", named.name),
+            held,
+            analyzer,
+        );
+    }
     // A tuple variant's fields are named by position ("0", "1", ...), so they
     // are matched to the payload values in order rather than by name.
     if is_positional(&expected) {
@@ -1278,7 +1497,6 @@ fn validate_enum_node(
             node,
             content,
             &format!("variant '{}'", named.name),
-            true,
             &expected,
             type_info.has_default,
             analyzer,
@@ -1515,7 +1733,7 @@ fn bare_name_mismatch(name: &str, expected_type: &str) -> Option<String> {
 /// name and its brackets, though, so that is the fallback.
 fn std_record_mismatch(clean: &str, text: &str, value: &Value) -> Option<String> {
     fn mismatch<T: serde::de::DeserializeOwned>(text: &str, value: &Value) -> Option<String> {
-        let error = ron::from_str::<T>(text).err()?;
+        let error = crate::ron_options().from_str::<T>(text).err()?;
         Some(match value.clone().into_rust::<T>() {
             Err(from_value) => from_value.to_string(),
             Ok(_) => error.code.to_string(),
@@ -1803,8 +2021,8 @@ fn validate_secret(node: &tree_sitter::Node, content: &str, clean: &str) -> Vec<
             ..Default::default()
         }];
     }
-    let Some(ciphertext) =
-        ts_utils::node_text(&value, content).and_then(|text| ron::from_str::<String>(text).ok())
+    let Some(ciphertext) = ts_utils::node_text(&value, content)
+        .and_then(|text| crate::ron_options().from_str::<String>(text).ok())
     else {
         return Vec::new();
     };
@@ -2596,8 +2814,10 @@ mod tests {
             ("(Vec<u8>, HashMap<String, u8>)", r#"([1], {"a": 2})"#),
             // ...and a wrapper around one is seen through to the composite.
             ("Vec<(String, u16)>", r#"[("a", 1), ("b", 2)]"#),
-            ("Option<(String, u16)>", r#"Some(("a", 1))"#),
+            ("Option<(String, u16)>", r#"Some("a", 1)"#),
+            ("Option<(String, u16)>", r#"("a", 1)"#),
             ("Option<(String, u16)>", "None"),
+            ("Option<()>", "Some()"),
             ("Box<[u32; 2]>", "(1, 2)"),
             // A sequence type still takes the bracket spelling.
             ("Vec<u8>", "[1, 2]"),
@@ -2634,7 +2854,11 @@ mod tests {
             // `ron` reads a bare name into the same unit value as `()`, but
             // refuses it for the unit type ("Expected unit").
             ("()", "Unit", "expected (), got 'Unit'"),
-            ("Option<()>", "Some(Nothing)", "expected (), got 'Nothing'"),
+            (
+                "Option<()>",
+                "Some(Nothing)",
+                "Some holds (), written with nothing inside its parentheses",
+            ),
             // Each position is checked against the type it declares.
             ("(String, u16)", "(1, 2)", "expected String, got number"),
             ("(String, u16)", r#"("a", 99999)"#, "out of range for u16"),
@@ -2669,7 +2893,12 @@ mod tests {
                 r#"[["a", 1]]"#,
                 "written as a tuple, not an array",
             ),
-            ("Option<[u32; 2]>", "Some((1, 2, 3))", "expected 2 elements"),
+            ("Option<[u32; 2]>", "Some(1, 2, 3)", "expected 2 elements"),
+            (
+                "Option<[u32; 2]>",
+                "Some((1, 2))",
+                "Some is written with the values of [u32;2] directly in its parentheses",
+            ),
             // The other way round: `ron` wants brackets for a `Vec`, and
             // refuses its elements in parentheses however well they fit.
             ("Vec<u8>", "(1, 2)", "written as an array, not a tuple"),
@@ -3009,8 +3238,12 @@ mod tests {
             ("Duration", "(nanos: 1, secs: 2)"),
             ("std::time::Duration", "(secs: 5, nanos: 0)"),
             ("SystemTime", "(secs_since_epoch: 5, nanos_since_epoch: 0)"),
-            ("Option<Duration>", "Some((secs: 1, nanos: 0))"),
-            ("Vec<Duration>", "[(secs: 1, nanos: 0), (secs: 2, nanos: 3)]"),
+            ("Option<Duration>", "Some(secs: 1, nanos: 0)"),
+            ("Option<Duration>", "(secs: 1, nanos: 0)"),
+            (
+                "Vec<Duration>",
+                "[(secs: 1, nanos: 0), (secs: 2, nanos: 3)]",
+            ),
         ] {
             let errors = numeric_errors(type_name, literal);
             assert!(
@@ -3025,10 +3258,18 @@ mod tests {
                 "(secs: 5)",
                 "invalid Duration: Unexpected missing field named `nanos`",
             ),
-            ("Duration", "(secs: 5, nanos: 0, x: 1)", "Unexpected field named `x`"),
+            (
+                "Duration",
+                "(secs: 5, nanos: 0, x: 1)",
+                "Unexpected field named `x`",
+            ),
             ("Duration", r#"(secs: "5", nanos: 0)"#, "Expected u64"),
             ("Duration", "(secs: -1, nanos: 0)", "Expected u64"),
-            ("Duration", "(secs: 1.5, nanos: 0)", "floating point number `1.5`"),
+            (
+                "Duration",
+                "(secs: 1.5, nanos: 0)",
+                "floating point number `1.5`",
+            ),
             (
                 "Duration",
                 "(secs: 18446744073709551615, nanos: 2000000000)",
@@ -3052,7 +3293,16 @@ mod tests {
                 "expected either `secs_since_epoch` or `nanos_since_epoch`",
             ),
             // Wherever the record sits.
-            ("Option<Duration>", "Some((secs: 1))", "missing field named `nanos`"),
+            (
+                "Option<Duration>",
+                "Some(secs: 1)",
+                "missing field named `nanos`",
+            ),
+            (
+                "Option<Duration>",
+                "Some((secs: 1, nanos: 0))",
+                "Some is written with the fields of Duration directly in its parentheses",
+            ),
             (
                 "Vec<Duration>",
                 "[(secs: 1, nanos: 0), (secs: 2)]",
@@ -3264,7 +3514,7 @@ mod tests {
             };
             let (good, bad) = match type_name {
                 "Vec<Extra<'a>>" => (r#"[(name: "x")]"#, "[(name: 1)]"),
-                "Option<Extra<'a>>" => (r#"Some(Extra(name: "x"))"#, "Some(Extra(name: 1))"),
+                "Option<Extra<'a>>" => (r#"Some(name: "x")"#, "Some(name: 1)"),
                 _ => (r#"Extra(name: "x")"#, "(name: 1)"),
             };
 
@@ -3559,7 +3809,7 @@ mod tests {
             ("Option<Mode>", "None"),
             ("Option<Retry>", "Retry(attempts: 3)"),
             ("Option<Retry>", "(attempts: 3)"),
-            ("Option<Retry>", "Some((attempts: 3))"),
+            ("Option<Retry>", "Some(attempts: 3)"),
         ] {
             let errors = errors_for(type_name, literal);
             assert!(
@@ -3572,6 +3822,7 @@ mod tests {
         for (type_name, literal, expected) in [
             ("Option<Mode>", "Slow", "Slow"),
             ("Option<Retry>", "(attempts: 300)", "out of range"),
+            ("Option<Retry>", "Some(attempts: 300)", "out of range"),
         ] {
             let errors = errors_for(type_name, literal);
             assert!(
@@ -3652,28 +3903,38 @@ mod tests {
         });
         let config = single_field_type("Option<Retry>");
 
-        // A literal where the wrapped struct belongs is a mismatch against
-        // that struct, pointed at the literal itself.
+        // A value where the wrapped struct's fields belong — which
+        // `unwrap_variant_newtypes` has written straight in the `Some` — is a
+        // mismatch, pointed at the value itself.
         let content = "Cfg(n: Some(42))";
         let errors: Vec<_> = validate_ron_with_analyzer(content, None, &config, &analyzer)
             .into_iter()
             .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
             .collect();
         assert_eq!(errors.len(), 1, "got {errors:?}");
-        assert!(
-            errors[0].message.contains("expected Retry"),
-            "got {:?}",
-            errors[0].message
+        assert_eq!(
+            errors[0].message,
+            "Type mismatch: Some is written with the fields of Retry directly in its parentheses, \
+             not with a value"
         );
         let offending = content.find("42").unwrap() as u32;
         assert_eq!(
-            (errors[0].range.start.character, errors[0].range.end.character),
+            (
+                errors[0].range.start.character,
+                errors[0].range.end.character
+            ),
             (offending, offending + 2),
             "the payload is underlined, not the `Some(..)` around it"
         );
 
         // And the well-formed spellings stay clean.
-        for literal in ["None", "Some(Retry())", "Some(Retry(attempts: 3))"] {
+        for literal in [
+            "None",
+            "Some()",
+            "Some(attempts: 3)",
+            "(attempts: 3)",
+            "Retry()",
+        ] {
             let content = format!("Cfg(n: {literal})");
             let errors: Vec<_> = validate_ron_with_analyzer(&content, None, &config, &analyzer)
                 .into_iter()
@@ -3796,8 +4057,9 @@ mod tests {
 
         // Every spelling `ron` reads.
         for content in [
-            "Cfg(m: Marker, b: Braced(), s: Some(Server()))",
-            "Cfg(m: (), b: (), s: Some((port: 1)))",
+            "Cfg(m: Marker, b: Braced(), s: Some())",
+            "Cfg(m: (), b: (), s: Some(port: 1))",
+            "Cfg(m: (), b: (), s: Server(port: 1))",
             "Cfg(m: Marker, b: Braced(), s: None)",
         ] {
             assert_eq!(messages(content), Vec::<String>::new(), "{content}");
@@ -3827,7 +4089,7 @@ mod tests {
         // Not even when every field has a default: serde still wants the
         // parentheses, and so does what is behind an `Option`.
         assert_eq!(
-            messages("Cfg(m: Marker, b: (), s: Some(Server))"),
+            messages("Cfg(m: Marker, b: (), s: Server)"),
             vec!["Struct 'Server' must be written with parentheses: Server(...)"]
         );
     }
@@ -4084,7 +4346,7 @@ mod tests {
         assert_eq!(
             errors(
                 "Rule(inner: Inner(x: 1), kind: Fast, deep: Deep(y: 2), \
-                 node: Some(node(next: [node(next: [])])))"
+                 node: Some(next: [node(next: [])]))"
             ),
             empty
         );
@@ -4093,9 +4355,7 @@ mod tests {
             ["Type mismatch: expected u8, got string"]
         );
         assert_eq!(
-            errors(
-                "Rule(inner: Inner(x: 1), kind: Fast, deep: Deep(y: 2), node: Some(node(next: [5])))"
-            ),
+            errors("Rule(inner: Inner(x: 1), kind: Fast, deep: Deep(y: 2), node: Some(next: [5]))"),
             ["Type mismatch: expected node, got integer"]
         );
         // `Self` in a type named after a keyword, `crate::type::Deep`.
@@ -4224,9 +4484,10 @@ mod tests {
 
         assert_eq!(errors("Cfg(window: Win(w: 1))"), empty);
         assert_eq!(
-            errors("Cfg(window: Win(w: 1), list: [Win(w: 2)], opt: Some(Win(w: 3)))"),
+            errors("Cfg(window: Win(w: 1), list: [Win(w: 2)], opt: Win(w: 3))"),
             empty
         );
+        assert_eq!(errors("Cfg(window: Win(w: 1), opt: Some(w: 3))"), empty);
         assert_eq!(errors("(window: (w: 1))"), empty);
         assert_eq!(
             errors("Cfg(window: Window(w: 1))"),
@@ -4237,7 +4498,7 @@ mod tests {
             ["Type mismatch: expected Win, got Window"]
         );
         assert_eq!(
-            errors("Cfg(window: Win(w: 1), opt: Some(Window(w: 2)))"),
+            errors("Cfg(window: Win(w: 1), opt: Window(w: 2))"),
             ["Type mismatch: expected Win, got Window"]
         );
         assert_eq!(
@@ -4584,10 +4845,10 @@ mod tests {
             )]
         };
 
-        assert_eq!(unknown("(empty: Some(Empty(x: 1)))"), unknown_field("x", ""));
-        assert_eq!(unknown("(empty: Some((x: 1)))"), unknown_field("x", ""));
+        assert_eq!(unknown("(empty: Empty(x: 1))"), unknown_field("x", ""));
+        assert_eq!(unknown("(empty: Some(x: 1))"), unknown_field("x", ""));
         assert_eq!(
-            unknown("(skipped: Some(Skipped(cache: 1)))"),
+            unknown("(skipped: Some(cache: 1))"),
             unknown_field("cache", "")
         );
         assert_eq!(
@@ -4601,9 +4862,10 @@ mod tests {
 
         // Written empty, each is what serde reads.
         for clean in [
-            "(empty: Some(Empty()))",
-            "(empty: Some(()))",
-            "(skipped: Some(Skipped()))",
+            "(empty: Empty())",
+            "(empty: Some())",
+            "(empty: ())",
+            "(skipped: Some())",
             "(mode: Some(Idle()))",
             "(mode: Some(Busy()))",
         ] {
@@ -4988,7 +5250,7 @@ mod tests {
         let bad = [
             "(middle: (leaf: (port: \"80\")))",
             "(middle: (leaves: [(port: \"80\")]))",
-            "(middle: (maybe_leaf: Some((port: \"80\"))))",
+            "(middle: (maybe_leaf: Some(port: \"80\")))",
         ];
         for content in bad {
             let diagnostics = validate_ron_with_analyzer(content, None, &root, &analyzer);
@@ -5007,7 +5269,7 @@ mod tests {
         let good = [
             "(middle: (leaf: (port: 80)))",
             "(middle: (leaves: [(port: 80), Leaf(port: 81)]))",
-            "(middle: (maybe_leaf: Some((port: 80))))",
+            "(middle: (maybe_leaf: Some(port: 80)))",
             "(middle: (maybe_leaf: None))",
             "(middle: Middle(leaf: Leaf(port: 80), leaves: [], maybe_leaf: None))",
         ];
@@ -5067,8 +5329,8 @@ mod tests {
             ),
             (
                 "Vec<Option<Listener>>",
-                "[Some((prt: 1))]",
-                "[Some((port: 1)), None]",
+                "[Some(prt: 1)]",
+                "[Some(port: 1), (port: 2), None]",
             ),
             ("Vec<Vec<Listener>>", "[[(prt: 1)]]", "[[(port: 1)], []]"),
             (
@@ -5076,7 +5338,7 @@ mod tests {
                 r#"[{"a": (prt: 1)}]"#,
                 r#"[{"a": (port: 1)}]"#,
             ),
-            ("Box<Option<Listener>>", "Some((prt: 1))", "Some((port: 1))"),
+            ("Box<Option<Listener>>", "Some(prt: 1)", "Some(port: 1)"),
         ] {
             let found = errors(type_name, bad);
             assert!(
@@ -5141,11 +5403,15 @@ mod tests {
             "Config(\n    listeners: {\n        \"a\": Listener(prt: 1),\n        \"b\": (port: \"x\"),\n    },\n)",
         );
         assert!(
-            found.iter().any(|(m, line)| m.contains("Unknown field 'prt'") && *line == 2),
+            found
+                .iter()
+                .any(|(m, line)| m.contains("Unknown field 'prt'") && *line == 2),
             "Got: {found:?}"
         );
         assert!(
-            found.iter().any(|(m, line)| m.contains("Required fields: port") && *line == 2),
+            found
+                .iter()
+                .any(|(m, line)| m.contains("Required fields: port") && *line == 2),
             "Got: {found:?}"
         );
         assert!(
@@ -5158,11 +5424,15 @@ mod tests {
         // Primitive keys and values are checked too.
         let found = errors("Config(limits: {1: 2, \"x\": 3, 4: 70000})");
         assert!(
-            found.iter().any(|(m, _)| m.contains("expected u8, got string")),
+            found
+                .iter()
+                .any(|(m, _)| m.contains("expected u8, got string")),
             "Got: {found:?}"
         );
         assert!(
-            found.iter().any(|(m, _)| m.contains("70000 is out of range for u16")),
+            found
+                .iter()
+                .any(|(m, _)| m.contains("70000 is out of range for u16")),
             "Got: {found:?}"
         );
 
@@ -5170,7 +5440,9 @@ mod tests {
         // report...
         let found = errors("Config(limits: [1])");
         assert!(
-            found.iter().any(|(m, _)| m.contains("expected BTreeMap<u8,u16>, got array")),
+            found
+                .iter()
+                .any(|(m, _)| m.contains("expected BTreeMap<u8,u16>, got array")),
             "Got: {found:?}"
         );
 
@@ -5447,7 +5719,11 @@ mod tests {
                 .collect()
         };
 
-        assert!(errors("Production").is_empty(), "{:?}", errors("Production"));
+        assert!(
+            errors("Production").is_empty(),
+            "{:?}",
+            errors("Production")
+        );
         for content in ["production", "PRODUCTION", "development"] {
             let found = errors(content);
             assert_eq!(found.len(), 1, "'{content}': {found:?}");
@@ -5881,27 +6157,30 @@ mod tests {
         };
 
         // Every spelling here is one the declared type would refuse.
+        // `Grace` is a newtype, written as the value it holds alone.
         for retry in ["After(\"1s\", 3)", "Every(interval: \"1s\")", "Never"] {
-            let content = document("80", "Grace(\"5s\")", retry);
+            let content = document("80", "\"5s\"", retry);
             assert_eq!(errors(&content), Vec::<String>::new(), "{content}");
         }
         let content = "Config(timeout: 30, level: Debug, started: 0, linger: 5, port: 80, \
-                       grace: Grace(5), retry: Never)";
+                       grace: 5, retry: Never)";
         assert_eq!(errors(content), Vec::<String>::new());
 
         // What sits next to such a field is checked as before: a plain field,
-        // the position after it, and how many positions there are.
+        // the position after it, how many positions there are, and the
+        // newtype's name, which no function of the consumer's gets to read.
         assert_eq!(
-            errors(&document("\"80\"", "Grace(\"5s\")", "After(\"1s\", 300)")),
+            errors(&document("\"80\"", "\"5s\"", "After(\"1s\", 300)")),
             vec![
                 "Type mismatch: expected u16, got string".to_string(),
                 "Type mismatch: 300 is out of range for u8".to_string(),
             ]
         );
         assert_eq!(
-            errors(&document("80", "Grace(\"5s\", 1)", "After(\"1s\")")),
+            errors(&document("80", "Grace(\"5s\")", "After(\"1s\")")),
             vec![
-                "Type mismatch: expected 1 element for Grace, got 2".to_string(),
+                "Type mismatch: Grace is written as the value it holds alone, without Grace(..)"
+                    .to_string(),
                 "Type mismatch: expected 2 elements for variant 'After', got 1".to_string(),
             ]
         );
@@ -5993,23 +6272,19 @@ mod tests {
             let content = document("Unlimited", "80", rest);
             assert_eq!(errors(&content), Vec::<String>::new(), "{content}");
         }
-        // The fields of a newtype variant's payload, which
-        // `unwrap_variant_newtypes` lets a document write in the variant's
-        // own parentheses, are that code's to read as well.
-        let content = format!(
-            "#![enable(unwrap_variant_newtypes)]\n{}",
-            document("Upto(octets: 1024)", "80", "")
-        );
-        assert_eq!(errors(&content), Vec::<String>::new(), "{content}");
+        // Whatever is written in a newtype variant's parentheses is that
+        // code's to read as well: `unwrap_variant_newtypes` hands it all of
+        // them, so it may take named fields or several values from there.
+        for limit in ["Upto(octets: 1024)", "Upto(\"1k\", \"2k\")"] {
+            let content = document(limit, "80", "");
+            assert_eq!(errors(&content), Vec::<String>::new(), "{content}");
+        }
 
         // What sits next to such a value is checked as before: a plain field,
-        // the variant holding one, the key and the position beside one.
+        // the key and the position beside one.
         assert_eq!(
-            errors(&document("Upto(\"1k\", \"2k\")", "\"80\"", "")),
-            vec![
-                "Type mismatch: expected 1 element for variant 'Upto', got 2".to_string(),
-                "Type mismatch: expected u16, got string".to_string(),
-            ]
+            errors(&document("Upto(\"1k\")", "\"80\"", "")),
+            vec!["Type mismatch: expected u16, got string".to_string()]
         );
         assert_eq!(
             errors(&document(
@@ -6396,7 +6671,7 @@ mod tests {
 
         for content in [
             r#"R(route: Route("a", 1), list: [("a", 1)], routes: {"k": ("a", 2)})"#,
-            r#"R(route: ("a", 1,), port: Some(Port(80)), shape: Rect(1, 2))"#,
+            r#"R(route: ("a", 1,), port: Some(80), shape: Rect(1, 2))"#,
             "R(pad: Pad(), trailing: Trailing(1))",
             "R(pad: (1, 2), trailing: (1, 2))",
         ] {
@@ -6431,12 +6706,12 @@ mod tests {
                 mismatch(16, "expected 2 elements for Route, got 0"),
             ),
             (
-                "R(port: Some(Port()))",
-                mismatch(13, "expected 1 element for Port, got 0"),
+                "R(port: Some())",
+                mismatch(8, "expected 1 element for Some, got 0"),
             ),
             (
-                r#"R(port: Some(Port("x")))"#,
-                mismatch(18, "expected u16, got string"),
+                r#"R(port: Some("x"))"#,
+                mismatch(13, "expected u16, got string"),
             ),
             (
                 "R(pad: (1, 2, 3))",
@@ -6466,23 +6741,31 @@ mod tests {
             assert_eq!(errors(content), expected, "{content}");
         }
 
-        // A newtype *struct* is never unwrapped, `unwrap_variant_newtypes`
-        // or not: `ron` wants the `u16` itself.
+        // A newtype *struct* is written as the `u16` it holds, under
+        // `unwrap_newtypes`: `ron` refuses it with its name in front.
         assert_eq!(
-            errors("R(port: Some(Port(a: 1)))"),
+            errors("R(port: Some(Port(80)))"),
             mismatch(
                 13,
-                "Port is written with its value alone, not with named fields"
+                "Port is written as the value it holds alone, without Port(..)"
+            )
+        );
+        assert_eq!(
+            errors("R(port: Some(a: 1))"),
+            mismatch(
+                8,
+                "Some is written with its value alone, not with named fields"
             )
         );
     }
 
-    /// `#![enable(unwrap_variant_newtypes)]` lets a newtype variant that holds
-    /// a struct be written with that struct's fields, `V(a: 1)` for
-    /// `V(Inner(a: 1))` — and only such a variant. Those fields used to be
-    /// waved through unchecked whatever the variant held, so `Sleep(secs: 5)`
-    /// for a `Sleep(u64)` and `V(b: 1)` for an `Inner { a }` both came back
-    /// clean and then failed to load. Each case agrees with `ron` 0.12.
+    /// `unwrap_variant_newtypes`, which every document is read with, has a
+    /// newtype variant that holds a struct written with that struct's fields,
+    /// `V(a: 1)` for what would otherwise be `V(Inner(a: 1))`. Those fields
+    /// used to be waved through unchecked whatever the variant held, so
+    /// `Sleep(secs: 5)` for a `Sleep(u64)` and `V(b: 1)` for an `Inner { a }`
+    /// both came back clean and then failed to load. Each case agrees with
+    /// `ron` 0.12.
     #[test]
     fn test_newtype_variant_written_with_named_fields() {
         let mut analyzer = RustAnalyzer::new();
@@ -6645,7 +6928,10 @@ mod tests {
             let start = unknown.range.start.character as usize;
             let end = unknown.range.end.character as usize;
             let under = String::from_utf16(&units[start..end]).unwrap();
-            assert_eq!(under, "bogus", "the squiggle must cover the offending field");
+            assert_eq!(
+                under, "bogus",
+                "the squiggle must cover the offending field"
+            );
         }
     }
 
@@ -6810,7 +7096,7 @@ mod tests {
                 "Type mismatch: expected Server, got Route",
             ),
             (
-                r#"Config(server: Server(host: "a"), servers: [], fallback: Some(Route(backend: "x")))"#,
+                r#"Config(server: Server(host: "a"), servers: [], fallback: Route(backend: "x"))"#,
                 "Type mismatch: expected Server, got Route",
             ),
         ] {
@@ -6851,7 +7137,10 @@ mod tests {
                 .collect();
             assert_eq!(
                 found,
-                vec![code(codes::UNKNOWN_FIELD), code(codes::MISSING_REQUIRED_FIELD)],
+                vec![
+                    code(codes::UNKNOWN_FIELD),
+                    code(codes::MISSING_REQUIRED_FIELD)
+                ],
                 "for {content}. Got: {diagnostics:?}"
             );
         }
@@ -7007,12 +7296,15 @@ mod tests {
         };
 
         for (backend, adj, any) in [
-            (r#"(kind: "Postgres", host: "h")"#, "(t: Num, c: 5)", "(1, 2)"),
+            (
+                r#"(kind: "Postgres", host: "h")"#,
+                "(t: Num, c: 5)",
+                "(1, 2)",
+            ),
             (r#"(kind: "Memory")"#, "(t: Pair, c: (a: 1))", "(a: 1)"),
             (r#"(kind: "Memory")"#, "(t: Num, c: 5)", "()"),
         ] {
-            let content =
-                format!("Config(backend: {backend}, adj: {adj}, any: {any}, plain: On)");
+            let content = format!("Config(backend: {backend}, adj: {adj}, any: {any}, plain: On)");
             assert_eq!(errors(&content), Vec::<String>::new(), "for {content}");
         }
 
@@ -7908,5 +8200,255 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh";
                 .filter(|d| d.severity != Some(DiagnosticSeverity::INFORMATION))
                 .collect();
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// Every document is read with `unwrap_newtypes`, `implicit_some` and
+    /// `unwrap_variant_newtypes` on (see [`crate::ron_options`]), and the
+    /// server has to agree with `ron` about each spelling those allow and
+    /// refuse: a newtype struct is the value it holds, and a struct, a tuple
+    /// or a unit in a newtype variant's or a `Some`'s parentheses goes there
+    /// without parentheses of its own. The types are the real ones, read by
+    /// the analyzer from the same tokens.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_default_extensions_agree_with_ron() {
+        macro_rules! both {
+            ($($item:item)*) => {
+                mod types {
+                    #![allow(dead_code)]
+                    use serde::Deserialize;
+                    $($item)*
+                }
+                const SOURCE: &str = stringify!($($item)*);
+            };
+        }
+        both! {
+            #[derive(Deserialize)]
+            pub struct Port(u16);
+            #[derive(Deserialize)]
+            pub struct Inner { a: u8 }
+            #[derive(Deserialize)]
+            pub struct Wrap(Inner);
+            #[derive(Deserialize)]
+            pub struct Pair(u8, u8);
+            #[derive(Deserialize)]
+            pub struct Unit;
+            #[derive(Deserialize)]
+            pub enum Mode { Fast, Slow }
+            #[derive(Deserialize)]
+            pub enum Step {
+                Run(Inner),
+                Sleep(u64),
+                Pr(Pair),
+                Tup((u8, u8)),
+                Maybe(Option<Inner>),
+                Boxed(Box<Inner>),
+                Wrapped(Wrap),
+                Mark(Unit),
+                Nothing(()),
+                Speed(Mode),
+                At(Port),
+                Two(u8, u8),
+            }
+            #[derive(Deserialize)]
+            pub struct Config {
+                port: Option<Port>,
+                inner: Option<Inner>,
+                wrap: Option<Wrap>,
+                pair: Option<Pair>,
+                tup: Option<(u8, u8)>,
+                unit: Option<()>,
+                mark: Option<Unit>,
+                step: Option<Step>,
+                ports: Option<Vec<Port>>,
+                nested: Option<Option<Inner>>,
+                mode: Option<Mode>,
+                timeout: Option<std::time::Duration>,
+            }
+        }
+
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_source_with_prefix("crate", SOURCE).unwrap();
+        let root = analyzer.get_type_info("crate::Config").expect("Config");
+
+        for (field, value) in [
+            ("port", "8080"),
+            ("port", "Some(8080)"),
+            ("port", "None"),
+            ("port", "Port(8080)"),
+            ("port", "Some(Port(8080))"),
+            ("port", "\"x\""),
+            ("inner", "(a: 1)"),
+            ("inner", "Inner(a: 1)"),
+            ("inner", "Some(a: 1)"),
+            ("inner", "Some(a: 1,)"),
+            ("inner", "Some((a: 1))"),
+            ("inner", "Some(Inner(a: 1))"),
+            ("inner", "Some()"),
+            ("inner", "Some(b: 1)"),
+            ("inner", "Some(1)"),
+            ("wrap", "(a: 1)"),
+            ("wrap", "Inner(a: 1)"),
+            ("wrap", "Some((a: 1))"),
+            ("wrap", "Some(Inner(a: 1))"),
+            ("wrap", "Some(a: 1)"),
+            ("wrap", "Wrap(a: 1)"),
+            ("wrap", "Wrap(Inner(a: 1))"),
+            ("pair", "(1, 2)"),
+            ("pair", "Pair(1, 2)"),
+            ("pair", "Some(1, 2)"),
+            ("pair", "Some((1, 2))"),
+            ("pair", "Some(Pair(1, 2))"),
+            ("pair", "Some(1)"),
+            ("tup", "(1, 2)"),
+            ("tup", "Some(1, 2)"),
+            ("tup", "Some((1, 2))"),
+            ("unit", "()"),
+            ("unit", "Some()"),
+            ("unit", "Some(())"),
+            ("mark", "Unit"),
+            ("mark", "()"),
+            ("mark", "Some()"),
+            ("mark", "Some(Unit)"),
+            ("step", "Run(a: 1)"),
+            ("step", "Run(Inner(a: 1))"),
+            ("step", "Run((a: 1))"),
+            ("step", "Run()"),
+            ("step", "Sleep(5)"),
+            ("step", "Sleep(secs: 5)"),
+            ("step", "Pr(1, 2)"),
+            ("step", "Pr(Pair(1, 2))"),
+            ("step", "Pr((1, 2))"),
+            ("step", "Pr(1)"),
+            ("step", "Tup(1, 2)"),
+            ("step", "Tup((1, 2))"),
+            ("step", "Maybe(a: 1)"),
+            ("step", "Maybe(None)"),
+            ("step", "Maybe(Some(a: 1))"),
+            ("step", "Maybe(Some((a: 1)))"),
+            ("step", "Maybe(Inner(a: 1))"),
+            ("step", "Boxed(a: 1)"),
+            ("step", "Boxed(Inner(a: 1))"),
+            ("step", "Wrapped(Inner(a: 1))"),
+            ("step", "Wrapped((a: 1))"),
+            ("step", "Wrapped(a: 1)"),
+            ("step", "Mark()"),
+            ("step", "Mark(Unit)"),
+            ("step", "Nothing()"),
+            ("step", "Nothing(())"),
+            ("step", "Speed(Fast)"),
+            ("step", "At(5)"),
+            ("step", "At(Port(5))"),
+            ("step", "Two(1, 2)"),
+            ("step", "Some(Run(a: 1))"),
+            ("ports", "[1, 2]"),
+            ("ports", "Some([1, 2])"),
+            ("ports", "[Port(1)]"),
+            ("nested", "Some(Some(a: 1))"),
+            ("nested", "Some(a: 1)"),
+            ("nested", "(a: 1)"),
+            ("nested", "Some(None)"),
+            ("mode", "Fast"),
+            ("mode", "Some(Fast)"),
+            ("timeout", "Some(secs: 1, nanos: 0)"),
+            ("timeout", "(secs: 1, nanos: 0)"),
+            ("timeout", "Some((secs: 1, nanos: 0))"),
+            ("timeout", "Some(secs: 1)"),
+        ] {
+            let content = format!("Config({field}: {value})");
+            let loads = crate::ron_options()
+                .from_str::<types::Config>(&content)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let errors: Vec<String> = validate_ron_with_analyzer(&content, None, root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect();
+            assert_eq!(
+                errors.is_empty(),
+                loads.is_ok(),
+                "{content}: ron says {loads:?}, the server says {errors:?}"
+            );
+        }
+    }
+
+    /// An `#![enable(..)]` header listing one of the extensions every document
+    /// is read with anyway gets a hint, tagged unnecessary. One turning on
+    /// `explicit_struct_names` is an error: `ron` would honor it and refuse
+    /// every struct written without its name, which the server never checks
+    /// for.
+    #[test]
+    fn test_extension_header_is_judged_against_the_defaults() {
+        use tower_lsp_server::ls_types::DiagnosticTag;
+
+        let config = two_field_config();
+        let analyzer = RustAnalyzer::new();
+        let header =
+            |content: &str| -> Vec<(u32, DiagnosticSeverity, String, String)> {
+                validate_ron_with_analyzer(content, None, &config, &analyzer)
+                .into_iter()
+                .filter(|d| {
+                    matches!(
+                        &d.code,
+                        Some(NumberOrString::String(c))
+                            if c == codes::REDUNDANT_EXTENSION || c == codes::UNSUPPORTED_EXTENSION
+                    )
+                })
+                .map(|d| {
+                    let Some(NumberOrString::String(code)) = d.code else {
+                        unreachable!()
+                    };
+                    (d.range.start.character, d.severity.unwrap(), code, d.message)
+                })
+                .collect()
+            };
+
+        let content = "#![enable(implicit_some, unwrap_newtypes)]\n\
+                       #![enable(unwrap_variant_newtypes)]\nConfig(host: \"h\", port: 1)";
+        let hints = header(content);
+        assert_eq!(
+            hints
+                .iter()
+                .map(|(column, severity, code, _)| (*column, *severity, code.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (10, DiagnosticSeverity::HINT, codes::REDUNDANT_EXTENSION),
+                (25, DiagnosticSeverity::HINT, codes::REDUNDANT_EXTENSION),
+                (10, DiagnosticSeverity::HINT, codes::REDUNDANT_EXTENSION),
+            ]
+        );
+        assert_eq!(
+            hints[0].3,
+            "'implicit_some' is always enabled, so it doesn't need to be listed here"
+        );
+        let diagnostic = validate_ron_with_analyzer(content, None, &config, &analyzer)
+            .into_iter()
+            .find(|d| d.severity == Some(DiagnosticSeverity::HINT))
+            .unwrap();
+        assert_eq!(diagnostic.tags, Some(vec![DiagnosticTag::UNNECESSARY]));
+
+        assert_eq!(
+            header("#![enable(explicit_struct_names)]\n(host: \"h\", port: 1)"),
+            vec![(
+                10,
+                DiagnosticSeverity::ERROR,
+                codes::UNSUPPORTED_EXTENSION.to_string(),
+                "'explicit_struct_names' is not supported: struct names are always optional \
+                 in this file"
+                    .to_string()
+            )]
+        );
+
+        // Reported whether or not the rest of the document parses yet.
+        assert_eq!(
+            header("#![enable(implicit_some)]\nConfig(host: ")
+                .into_iter()
+                .map(|(_, _, code, _)| code)
+                .collect::<Vec<_>>(),
+            vec![codes::REDUNDANT_EXTENSION]
+        );
+        // And nothing at all without a header.
+        assert_eq!(header("Config(host: \"h\", port: 1)"), Vec::new());
     }
 }

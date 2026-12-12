@@ -50,6 +50,44 @@ pub mod rust_analyzer;
 
 pub use rust_analyzer::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
 
+/// The [`ron::Options`] an application reads its configuration with, and the
+/// ones the language server checks a document against.
+///
+/// Three RON extensions are always on — `unwrap_newtypes`, `implicit_some`
+/// and `unwrap_variant_newtypes` — and `explicit_struct_names` is always off.
+/// This is not configurable: the server only knows how to check documents
+/// read this way, so an application that loads its configuration with
+/// `ron::from_str` instead is told a document is valid that it can't load.
+///
+/// ```
+/// #[derive(serde::Deserialize)]
+/// struct Port(u16);
+///
+/// #[derive(serde::Deserialize)]
+/// struct Config {
+///     port: Port,
+///     timeout: Option<u32>,
+/// }
+///
+/// let config: Config = roniker::ron_options()
+///     .from_str("(port: 8080, timeout: 30)")
+///     .unwrap();
+/// assert_eq!(config.port.0, 8080);
+/// assert_eq!(config.timeout, Some(30));
+/// ```
+///
+/// A document may still list the three in an `#![enable(..)]` header, which
+/// changes nothing (the server marks it as unnecessary), but it can't turn
+/// `explicit_struct_names` on: the server reports that as an error.
+pub fn ron_options() -> ron::Options {
+    use ron::extensions::Extensions;
+    ron::Options::default().with_default_extension(
+        Extensions::UNWRAP_NEWTYPES
+            | Extensions::IMPLICIT_SOME
+            | Extensions::UNWRAP_VARIANT_NEWTYPES,
+    )
+}
+
 #[cfg(feature = "lsp")]
 mod lsp;
 

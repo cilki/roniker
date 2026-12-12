@@ -658,10 +658,11 @@ impl LanguageServer for Backend {
         };
 
         // Only field name identifiers are renameable
-        Ok(field_name_node_at(&doc.tree, &doc.content, position)
-            .map(|name_node| {
+        Ok(
+            field_name_node_at(&doc.tree, &doc.content, position).map(|name_node| {
                 PrepareRenameResponse::Range(ts_utils::node_to_lsp_range(&name_node, &doc.content))
-            }))
+            }),
+        )
     }
 
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
@@ -1826,10 +1827,11 @@ mod tests {
 
 )"#;
 
-        backend.documents.write().await.insert(
-            uri.to_string(),
-Document::new(content.to_string()),
-        );
+        backend
+            .documents
+            .write()
+            .await
+            .insert(uri.to_string(), Document::new(content.to_string()));
 
         // Test hover on empty line (line 1, which is just whitespace)
         let hover_params = HoverParams {
@@ -3612,13 +3614,11 @@ Document::new(content.to_string()),
 
         // The reused tree must still answer queries correctly
         let tree = &doc.tree;
-        let field = tree_sitter_parser::get_field_at_position(
-            tree,
-            &doc.content,
-            Position::new(2, 6),
-        );
+        let field =
+            tree_sitter_parser::get_field_at_position(tree, &doc.content, Position::new(2, 6));
         assert_eq!(field, Some("name".to_string()));
-        let fields = tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
+        let fields =
+            tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
         assert!(fields.contains("id"));
         assert!(fields.contains("name"));
     }
@@ -3647,7 +3647,8 @@ Document::new(content.to_string()),
 
         // The reused tree must still agree with the content.
         let tree = &doc.tree;
-        let fields = tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
+        let fields =
+            tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
         assert!(fields.contains("name"), "got {fields:?}");
         assert!(fields.contains("id"), "got {fields:?}");
         assert_eq!(
@@ -3682,7 +3683,8 @@ Document::new(content.to_string()),
         });
         assert_eq!(doc.content, "User(id: 1, name: \"X\")");
         let tree = &doc.tree;
-        let fields = tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
+        let fields =
+            tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
         assert!(fields.contains("name"));
 
         // A change without a range replaces the whole document
@@ -3693,7 +3695,8 @@ Document::new(content.to_string()),
         });
         assert_eq!(doc.content, "Post(title: \"hi\")");
         let tree = &doc.tree;
-        let fields = tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
+        let fields =
+            tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
         assert_eq!(fields, std::collections::HashSet::from(["title"]));
     }
 
@@ -4117,12 +4120,14 @@ Document::new(content.to_string()),
         let service = create_test_backend_with_analyzer(analyzer).await;
         let backend = service.inner();
 
-        let content = "Post(\n    name: \"post\",\n    author: User(\n        name: \"bob\",\n    ),\n)";
+        let content =
+            "Post(\n    name: \"post\",\n    author: User(\n        name: \"bob\",\n    ),\n)";
         let uri = "file:///test.ron";
-        backend.documents.write().await.insert(
-            uri.to_string(),
-            Document::new(content.to_string()),
-        );
+        backend
+            .documents
+            .write()
+            .await
+            .insert(uri.to_string(), Document::new(content.to_string()));
 
         // Rename the User.name field (line 3)
         let result = backend
@@ -4878,6 +4883,173 @@ Document::new(content.to_string()),
     /// same as they do when the field is declared as the type itself. Only one
     /// generic layer used to be stripped, and a map's `String,Post` named no
     /// type at all, so each of these came back with nothing.
+    /// What `unwrap_variant_newtypes` writes straight in the parentheses of a
+    /// newtype variant or a `Some` is completed and hovered as what it is: a
+    /// struct's fields, a tuple's positions. A newtype struct is completed as
+    /// the value it holds (`unwrap_newtypes`), and a variant holding a struct
+    /// or a tuple is offered with what it holds laid out in its parentheses.
+    #[tokio::test]
+    async fn completes_and_hovers_what_a_newtype_holds() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let newtype = |name: &str, type_name: &str| EnumVariant {
+            name: name.to_string(),
+            fields: vec![field("0", type_name)],
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::with_root_type("crate::Config");
+        analyzer.add_type(TypeInfo {
+            name: "crate::Server".to_string(),
+            kind: TypeKind::Struct(vec![
+                FieldInfo {
+                    docs: Some("Where to connect".to_string()),
+                    ..field("host", "String")
+                },
+                field("port", "u16"),
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::Mode".to_string(),
+            kind: TypeKind::Enum(vec![
+                EnumVariant {
+                    name: "Fast".to_string(),
+                    ..Default::default()
+                },
+                EnumVariant {
+                    name: "Slow".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::Step".to_string(),
+            kind: TypeKind::Enum(vec![
+                newtype("Run", "Server"),
+                newtype("Pair", "(u8, Mode)"),
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::Port".to_string(),
+            kind: TypeKind::Struct(vec![field("0", "u16")]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("server", "Option<Server>"),
+                field("step", "Step"),
+                field("port", "Port"),
+                field("tup", "Option<(u8, Mode)>"),
+            ]),
+            ..Default::default()
+        });
+
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+        let uri: Uri = "file:///test/newtype.ron".parse().unwrap();
+        // The document with its `|` taken out, and where the `|` was.
+        let open = async |marked: &str| {
+            let (before, after) = marked.split_once('|').expect("a `|` marks the cursor");
+            let content = format!("{before}{after}");
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content));
+            Position::new(0, before.chars().count() as u32)
+        };
+        let complete = async |marked: &str| {
+            let position = open(marked).await;
+            let response = backend
+                .completion(CompletionParams {
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        position,
+                    },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                    context: None,
+                })
+                .await
+                .unwrap();
+            let items = match response {
+                Some(CompletionResponse::Array(items)) => items,
+                Some(CompletionResponse::List(list)) => list.items,
+                None => Vec::new(),
+            };
+            items
+                .into_iter()
+                .map(|item| (item.label.clone(), item.insert_text.unwrap_or(item.label)))
+                .collect::<Vec<_>>()
+        };
+        let labels = async |marked: &str| {
+            complete(marked)
+                .await
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>()
+        };
+
+        for (document, expected) in [
+            ("Config(server: Some(|))", vec!["host", "port"]),
+            ("Config(server: Some(host: \"a\", |))", vec!["port"]),
+            ("Config(step: Run(|))", vec!["host", "port"]),
+            ("Config(step: Run(port: 1, |))", vec!["host"]),
+            ("Config(step: Pair(1, |))", vec!["Fast", "Slow"]),
+            ("Config(tup: Some(1, |))", vec!["Fast", "Slow"]),
+            ("Config(tup: Some(|))", vec!["0"]),
+            ("Config(port: |)", vec!["0"]),
+        ] {
+            assert_eq!(labels(document).await, expected, "{document}");
+        }
+
+        let step = complete("Config(step: |)").await;
+        assert_eq!(
+            step,
+            vec![
+                (
+                    "Run".to_string(),
+                    "Run(\n    host: ${1},\n    port: ${2},\n)".to_string()
+                ),
+                ("Pair".to_string(), "Pair(${1}, ${2})".to_string()),
+            ]
+        );
+
+        let hover = async |marked: &str| {
+            let position = open(marked).await;
+            match backend
+                .hover(HoverParams {
+                    text_document_position_params: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        position,
+                    },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                })
+                .await
+                .unwrap()
+            {
+                Some(Hover {
+                    contents: HoverContents::Markup(markup),
+                    ..
+                }) => markup.value,
+                _ => String::new(),
+            }
+        };
+        for document in [
+            "Config(server: Some(h|ost: \"a\"))",
+            "Config(step: Run(h|ost: \"a\"))",
+        ] {
+            let text = hover(document).await;
+            assert!(text.contains("Where to connect"), "{document}: {text:?}");
+        }
+    }
+
     #[tokio::test]
     async fn test_hover_and_completion_see_through_wrappers() {
         let mut analyzer = RustAnalyzer::with_root_type("crate::models::Feed");
@@ -4903,7 +5075,7 @@ Document::new(content.to_string()),
         let service = create_test_backend_with_analyzer(analyzer).await;
         let backend = service.inner();
         let uri: Uri = "file:///test/feed.ron".parse().unwrap();
-        let content = "Feed(\n    kinds: [Detailed(length: 1), Detailed()],\n    pinned: Some((id: 1, )),\n    by_tag: {\"a\": (id: 2, )},\n    default_kind: Some(Short),\n)";
+        let content = "Feed(\n    kinds: [Detailed(length: 1), Detailed()],\n    pinned: Some(id: 1, ),\n    by_tag: {\"a\": (id: 2, )},\n    default_kind: Some(Short),\n)";
         backend
             .documents
             .write()
@@ -4932,7 +5104,7 @@ Document::new(content.to_string()),
         for (label, line, character, expected) in [
             ("variant in a Vec", 1, 14, "A detailed post"),
             ("variant field in a Vec", 1, 24, "How long the post is"),
-            ("field in Some(Box)", 2, 18, "The post's identifier"),
+            ("field in Some(Box)", 2, 17, "The post's identifier"),
             ("field in a map value", 3, 20, "The post's identifier"),
             ("bare variant in Some", 4, 25, "A short post"),
         ] {
@@ -4965,7 +5137,7 @@ Document::new(content.to_string()),
         };
         for (label, line, character, expected) in [
             ("variant in a Vec", 1, 42, "length"),
-            ("Some(Box)", 2, 25, "post_type"),
+            ("Some(Box)", 2, 24, "post_type"),
             ("map value", 3, 26, "post_type"),
         ] {
             let labels = complete_at(line, character).await;

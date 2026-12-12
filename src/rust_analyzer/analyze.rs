@@ -1096,7 +1096,10 @@ mod serde_attributes {
     /// `std::option::Option` or `core::option::Option` with or without a
     /// leading `::`.
     fn is_std_option(ty: &syn::Type) -> bool {
-        let syn::Type::Path(syn::TypePath { qself: None, path, .. }) = ty else {
+        let syn::Type::Path(syn::TypePath {
+            qself: None, path, ..
+        }) = ty
+        else {
             return false;
         };
         let names: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
@@ -2379,7 +2382,10 @@ mod tests {
         // effective_fields: skip excluded, flatten expanded, names serialized
         let effective = config.effective_fields(&analyzer);
         let names: Vec<&str> = effective.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, vec!["maxConnections", "kind", "timeoutMs", "verbose"]);
+        assert_eq!(
+            names,
+            vec!["maxConnections", "kind", "timeoutMs", "verbose"]
+        );
         assert!(!config.has_unresolved_flatten(&analyzer));
 
         let config = config.clone();
@@ -2517,7 +2523,10 @@ mod tests {
             SlowIoMode,
         }
 
-        for (variant, rust_name) in [(KebabModes::FastMode, "FastMode"), (KebabModes::SlowIoMode, "SlowIoMode")] {
+        for (variant, rust_name) in [
+            (KebabModes::FastMode, "FastMode"),
+            (KebabModes::SlowIoMode, "SlowIoMode"),
+        ] {
             let value = serde_json::to_value(variant).unwrap();
             assert_eq!(
                 value.as_str().unwrap(),

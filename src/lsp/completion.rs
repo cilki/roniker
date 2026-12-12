@@ -1,8 +1,8 @@
 use super::tree_sitter_parser;
 use super::type_utils::{
-    MAP_WRAPPERS, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type, is_number_type,
-    is_wrapped_by, map_entry_types, missing_fields, normalize_type, ron_identifier, short_name,
-    tuple_element_types, wrapped_type,
+    MAP_WRAPPERS, NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type,
+    is_number_type, is_wrapped_by, map_entry_types, missing_fields, newtype_payload,
+    normalize_type, ron_identifier, short_name, tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{
     EnumVariant, FieldInfo, RustAnalyzer, StdShape, TypeInfo, TypeKind, std_type,
@@ -67,8 +67,10 @@ impl ValueSlot {
 enum ValueStep {
     /// An element of a sequence or set, written `[...]`.
     Element,
-    /// What an `Option`'s `Some(...)` wraps.
-    Some,
+    /// What an `Option`'s `Some(...)` wraps, at the position the cursor is
+    /// at among the values written in it: a tuple held there is written with
+    /// its values straight in the `Some` (`unwrap_variant_newtypes`).
+    Some(usize),
     /// The key of a map entry, written `{key: value}`.
     MapKey,
     /// The value of a map entry.
@@ -89,7 +91,7 @@ impl ValueStep {
         }
         match self {
             ValueStep::Element => array_element_type(&clean),
-            ValueStep::Some => extract_inner_type(&clean, "Option<"),
+            ValueStep::Some(_) => extract_inner_type(&clean, "Option<"),
             ValueStep::MapKey => map_entry_types(&clean).map(|(key, _)| key),
             ValueStep::MapValue => map_entry_types(&clean).map(|(_, value)| value),
             ValueStep::TupleElement(index) => match tuple_element_types(&clean) {
@@ -162,7 +164,12 @@ fn owner_fields<'a>(
         TypeKind::Enum(_) => {
             tree_sitter_parser::find_current_variant_context(tree, content, position)
                 .and_then(|variant_name| type_info.find_variant(&variant_name))
-                .map(|variant| Cow::Owned(variant.effective_fields()))
+                .map(|variant| {
+                    Cow::Owned(
+                        newtype_variant_fields(variant, analyzer)
+                            .unwrap_or_else(|| variant.effective_fields()),
+                    )
+                })
         }
     }
 }
@@ -192,7 +199,7 @@ fn value_steps<'a>(
                     .find(contains),
             ),
             "struct" if ts_utils::is_some_wrapper(&current, content) => (
-                ValueStep::Some,
+                ValueStep::Some(element_index(&current, cursor)),
                 ts_utils::struct_values(&current, content)
                     .into_iter()
                     .find(contains),
@@ -645,12 +652,15 @@ fn get_completion_context(tree: &Tree, content: &str, position: Position) -> Com
 
 /// Whether `node` is a struct value and `position` is inside its parentheses
 /// rather than on the struct name that precedes them. A `Some(..)` is no
-/// struct of its own: what it wraps is the enclosing value.
+/// struct of its own: what it wraps is the enclosing value — unless it is
+/// writing a struct's fields, which `unwrap_variant_newtypes` has go straight
+/// in it (`Some(host: |)`).
 fn inside_struct_body(node: &tree_sitter::Node, content: &str, position: Position) -> bool {
     use super::ts_utils;
 
     node.kind() == "struct"
-        && !ts_utils::is_some_wrapper(node, content)
+        && (!ts_utils::is_some_wrapper(node, content)
+            || tree_sitter_parser::writes_fields(node, content))
         // The grammar gives every `struct` its `(`, so there is always one to find.
         && ts_utils::child_by_kind(node, "(").is_some_and(|open| {
             ts_utils::position_to_byte_offset(content, position) >= open.end_byte()
@@ -814,7 +824,7 @@ pub fn generate_completions_for_type(
     let cursor = super::ts_utils::position_to_byte_offset(content, position);
     match root_slot(content, cursor) {
         RootSlot::Name { parenthesized } => {
-            let items = workspace_type_completions(type_info);
+            let items = workspace_type_completions(type_info, analyzer);
             return match parenthesized {
                 true => items.into_iter().map(name_only).collect(),
                 false => items,
@@ -847,9 +857,15 @@ fn value_completions(
         // Not a value: answered by `generate_field_completions`.
         CompletionContext::FieldName => Vec::new(),
         CompletionContext::FieldValue(slot) => {
-            let completions = field_type(slot)
-                .map(|t| generate_value_completions_by_type(&t, analyzer))
-                .unwrap_or_default();
+            let in_some = match slot.steps.last() {
+                Some(ValueStep::Some(index)) => Some(*index),
+                _ => None,
+            };
+            let completions = match (field_type(slot), in_some) {
+                (Some(t), Some(index)) => some_payload_completions(&t, index, analyzer),
+                (Some(t), None) => generate_value_completions_by_type(&t, analyzer),
+                (None, _) => Vec::new(),
+            };
 
             // Only fall back to offering every workspace type when the field
             // type couldn't be resolved to concrete value completions.
@@ -868,6 +884,37 @@ fn value_completions(
             .into_iter()
             .map(name_only)
             .collect(),
+    }
+}
+
+/// Completions in the parentheses of an `Option`'s `Some(..)` holding a value
+/// of `held`, at the `index`-th position among the values written there.
+///
+/// Under `unwrap_variant_newtypes` a struct, a tuple or a unit held by a
+/// `Some` takes no parentheses of its own (see [`NewtypePayload`]): what goes
+/// in `Some(|)` for an `Option<Server>` is `Server`'s fields, as it would be
+/// in `Server(|)`, and for an `Option<(u8, Mode)>` the values of each position
+/// in turn. Anything else is a single value, completed as one.
+fn some_payload_completions(
+    held: &str,
+    index: usize,
+    analyzer: &RustAnalyzer,
+) -> Vec<CompletionItem> {
+    match newtype_payload(held, analyzer) {
+        NewtypePayload::Struct(info) => analyzer
+            .effective_fields(info)
+            .iter()
+            .map(|(name, field)| field_completion(name, field))
+            .collect(),
+        NewtypePayload::Tuple { fields, .. } => fields
+            .get(index)
+            .map(|field| generate_value_completions_by_type(&field.type_name, analyzer))
+            .unwrap_or_default(),
+        NewtypePayload::Unit(_) => Vec::new(),
+        NewtypePayload::Value | NewtypePayload::Unknown if index == 0 => {
+            generate_value_completions_by_type(held, analyzer)
+        }
+        NewtypePayload::Value | NewtypePayload::Unknown => Vec::new(),
     }
 }
 
@@ -1029,7 +1076,7 @@ fn generate_field_completions(
     let Some(fields) = owner_fields(tree, content, position, type_info, analyzer) else {
         // Not inside a variant's fields: complete the variant names.
         return match &type_info.kind {
-            TypeKind::Enum(variants) => variant_completions(type_info, variants),
+            TypeKind::Enum(variants) => variant_completions(type_info, variants, analyzer),
             TypeKind::Struct(_) => Vec::new(),
         };
     };
@@ -1142,8 +1189,14 @@ fn parenthesized_snippet<N: AsRef<str>>(name: &str, fields: &[(N, &FieldInfo)]) 
 /// rename/rename_all), both where a variant is being named and as a field's
 /// value. A variant that carries data is inserted the way a struct of the same
 /// shape is: a tab stop per position of a tuple variant, and every field of a
-/// struct variant laid out.
-fn variant_completions(type_info: &TypeInfo, variants: &[EnumVariant]) -> Vec<CompletionItem> {
+/// struct variant laid out. A newtype variant holding a struct or a tuple is
+/// laid out with what it holds, which `unwrap_variant_newtypes` has written
+/// straight in the variant's parentheses: `Run(a: ..)`, `Pair(.., ..)`.
+fn variant_completions(
+    type_info: &TypeInfo,
+    variants: &[EnumVariant],
+    analyzer: &RustAnalyzer,
+) -> Vec<CompletionItem> {
     let rename_all = type_info.rename_all.as_deref();
     variants
         .iter()
@@ -1153,7 +1206,8 @@ fn variant_completions(type_info: &TypeInfo, variants: &[EnumVariant]) -> Vec<Co
                 Some(docs) => format!("```rust\n{}\n```\n\n{}", name, docs),
                 None => format!("```rust\n{}\n```", name),
             };
-            let fields = variant.effective_fields();
+            let fields = newtype_variant_fields(variant, analyzer)
+                .unwrap_or_else(|| variant.effective_fields());
             let fields: Vec<_> = fields.iter().map(|(n, f)| (n, f)).collect();
             let (insert_text, insert_text_format) = if variant.is_unit() {
                 (ron_identifier(&name).into_owned(), None)
@@ -1184,11 +1238,33 @@ fn variant_completions(type_info: &TypeInfo, variants: &[EnumVariant]) -> Vec<Co
         .collect()
 }
 
+/// The fields a newtype variant's parentheses are filled with when what it
+/// holds is a struct or a tuple, written there with no parentheses of its own
+/// (`unwrap_variant_newtypes`), as `(serialized_name, field)` pairs: the
+/// struct's named fields, or the tuple's positions. `None` for any other
+/// variant, whose parentheses take its own fields.
+pub fn newtype_variant_fields(
+    variant: &EnumVariant,
+    analyzer: &RustAnalyzer,
+) -> Option<Vec<(String, FieldInfo)>> {
+    match newtype_payload(&variant.newtype_field()?.type_name, analyzer) {
+        NewtypePayload::Struct(inner) => Some(analyzer.effective_fields(inner).into_owned()),
+        NewtypePayload::Tuple { fields, .. } => {
+            Some(fields.into_iter().map(|f| (f.name.clone(), f)).collect())
+        }
+        NewtypePayload::Unit(_) => Some(Vec::new()),
+        _ => None,
+    }
+}
+
 /// The values a field declared as the workspace type `type_info` takes: an
 /// enum's variants, or a snippet of the whole struct.
-fn workspace_type_completions(type_info: &TypeInfo) -> Vec<CompletionItem> {
+fn workspace_type_completions(
+    type_info: &TypeInfo,
+    analyzer: &RustAnalyzer,
+) -> Vec<CompletionItem> {
     match &type_info.kind {
-        TypeKind::Enum(variants) => variant_completions(type_info, variants),
+        TypeKind::Enum(variants) => variant_completions(type_info, variants, analyzer),
         TypeKind::Struct(_) => vec![create_type_completion(type_info)],
     }
 }
@@ -1206,7 +1282,7 @@ fn generate_type_completions_by_type(
     analyzer: &RustAnalyzer,
 ) -> Vec<CompletionItem> {
     super::navigation::value_type(analyzer, field_type)
-        .map(workspace_type_completions)
+        .map(|info| workspace_type_completions(info, analyzer))
         .unwrap_or_default()
 }
 
@@ -1241,7 +1317,10 @@ fn create_type_completion(type_info: &TypeInfo) -> CompletionItem {
                 label: type_name.to_string(),
                 kind: Some(CompletionItemKind::STRUCT),
                 detail: Some(format!("struct {}", type_info.name)),
-                documentation: type_info.docs.as_ref().map(|docs| markdown_docs(docs.clone())),
+                documentation: type_info
+                    .docs
+                    .as_ref()
+                    .map(|docs| markdown_docs(docs.clone())),
                 insert_text: Some(snippet),
                 insert_text_format: Some(InsertTextFormat::SNIPPET),
                 ..Default::default()
@@ -1253,7 +1332,10 @@ fn create_type_completion(type_info: &TypeInfo) -> CompletionItem {
                 label: type_name.to_string(),
                 kind: Some(CompletionItemKind::ENUM),
                 detail: Some(format!("enum {}", type_info.name)),
-                documentation: type_info.docs.as_ref().map(|docs| markdown_docs(docs.clone())),
+                documentation: type_info
+                    .docs
+                    .as_ref()
+                    .map(|docs| markdown_docs(docs.clone())),
                 insert_text: Some(format!("{}($0)", type_name)),
                 insert_text_format: Some(InsertTextFormat::SNIPPET),
                 ..Default::default()
@@ -1354,6 +1436,46 @@ fn expand_snippet(snippet: &str) -> String {
     out
 }
 
+/// The `Some(..)` offered for an `Option<held>` when what it holds is a
+/// struct, a tuple or a unit, which `unwrap_variant_newtypes` has written
+/// straight in the `Some`'s parentheses: `Some(host: ..)`, `Some(.., ..)`,
+/// `Some()`. `None` for anything else, which goes in as the value it is.
+fn unwrapped_some_completion(held: &str, analyzer: &RustAnalyzer) -> Option<CompletionItem> {
+    let (label, snippet) = match newtype_payload(held, analyzer) {
+        NewtypePayload::Struct(info) => {
+            // A standard-library record has no fields of the analyzer's to lay
+            // out, but its spelling is known: `(secs: 0, nanos: 0)`.
+            if analyzer.get_type_info(&info.name).is_none()
+                && let Some(std) = std_type(&normalize_type(held))
+            {
+                let fields = std.placeholder.trim_start_matches('(');
+                (
+                    format!("Some({})", info.written_name()),
+                    format!("Some({fields}"),
+                )
+            } else {
+                let fields = analyzer.effective_fields(info);
+                let fields: Vec<_> = fields.iter().map(|(n, f)| (n, f)).collect();
+                let snippet = match fields.is_empty() {
+                    true => "Some($0)".to_string(),
+                    false => parenthesized_snippet("Some", &fields),
+                };
+                (format!("Some({})", info.written_name()), snippet)
+            }
+        }
+        NewtypePayload::Tuple { fields, .. } => {
+            let fields: Vec<_> = fields.iter().map(|f| (&f.name, f)).collect();
+            (
+                "Some(...)".to_string(),
+                parenthesized_snippet("Some", &fields),
+            )
+        }
+        NewtypePayload::Unit(_) => ("Some()".to_string(), "Some()".to_string()),
+        NewtypePayload::Value | NewtypePayload::Unknown => return None,
+    };
+    Some(snippet_item(label, "Some variant", snippet))
+}
+
 /// Generate value completions based on field type
 fn generate_value_completions_by_type(
     field_type: &str,
@@ -1366,7 +1488,12 @@ fn generate_value_completions_by_type(
     // an enum's values are its variants (serialized names), a struct's is the
     // struct itself, as a snippet.
     if let Some(type_info) = analyzer.get_type_info(field_type) {
-        return workspace_type_completions(type_info);
+        // A newtype struct is written as the value it holds
+        // (`unwrap_newtypes`), and takes the values that does.
+        if let Some(held) = type_info.newtype_field() {
+            return generate_value_completions_by_type(&held.type_name, analyzer);
+        }
+        return workspace_type_completions(type_info, analyzer);
     }
 
     // A wrapper the document writes straight through — `Box<T>`, `Cow<T>`,
@@ -1381,6 +1508,9 @@ fn generate_value_completions_by_type(
     // inner type's *name* inside the `Some` instead offered `Some(Auth($0))`
     // for an `Option<Auth>` enum, which is not how a variant is written.
     if let Some(inner) = extract_inner_type(&clean_type, "Option<") {
+        if let Some(item) = unwrapped_some_completion(inner, analyzer) {
+            return vec![item, value_item("None", "None variant", "None")];
+        }
         let inner_items = generate_value_completions_by_type(inner, analyzer);
         let mut items: Vec<CompletionItem> = if inner_items.is_empty() {
             // Nothing is known about the inner type's values: leave the caret
@@ -1872,7 +2002,7 @@ mod tests {
         let TypeKind::Enum(variants) = &type_info.kind else {
             unreachable!()
         };
-        let completions = variant_completions(&type_info, variants);
+        let completions = variant_completions(&type_info, variants, &RustAnalyzer::new());
         let insert = |label: &str| {
             let item = completions.iter().find(|c| c.label == label).unwrap();
             assert_eq!(item.insert_text_format, Some(InsertTextFormat::SNIPPET));
@@ -2158,11 +2288,13 @@ mod tests {
                 pair("None", "None"),
             ]
         );
-        // A struct: the same snippet its own field gets, inside the `Some`.
+        // A struct: its fields laid out straight in the `Some`, which is how
+        // `unwrap_variant_newtypes` reads one. `ron` refuses the
+        // `Some(Tls(..))` a field of its own is written with.
         assert_eq!(
             completions("Option<Tls>"),
             vec![
-                pair("Some(Tls)", "Some(Tls(\n    cert: ${1},\n))"),
+                pair("Some(Tls)", "Some(\n    cert: ${1},\n)"),
                 pair("None", "None"),
             ]
         );
@@ -2189,7 +2321,18 @@ mod tests {
         );
         assert_eq!(
             completions("Option<(u32, u32)>"),
-            vec![pair("Some((...))", "Some(($1, $2))"), pair("None", "None")]
+            vec![pair("Some(...)", "Some(${1}, ${2})"), pair("None", "None")]
+        );
+        assert_eq!(
+            completions("Option<()>"),
+            vec![pair("Some()", "Some()"), pair("None", "None")]
+        );
+        assert_eq!(
+            completions("Option<Duration>"),
+            vec![
+                pair("Some(Duration)", "Some(secs: 0, nanos: 0)"),
+                pair("None", "None")
+            ]
         );
         assert_eq!(
             completions("Option<Option<u8>>"),

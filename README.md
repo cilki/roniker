@@ -136,6 +136,32 @@ roots = ["Cargo.toml"]
 language-servers = ["custom-lsp"]
 ```
 
+## Reading your config
+
+The language server checks a document the way `roniker::ron_options()` reads
+it, so load your config with the same options. Plain `ron::from_str` rejects
+files the server says are fine.
+
+```rs
+let config: Configuration = roniker::ron_options().from_str(&document)?;
+```
+
+Those options always turn three RON extensions on and one off, and this can't
+be changed:
+
+- `unwrap_newtypes`: a newtype struct is written as the value it holds:
+  `port: 8080` for a `Port(u16)`, never `Port(8080)`
+- `implicit_some`: an `Option` can be written as its bare value, so both
+  `timeout: 30` and `timeout: Some(30)` work
+- `unwrap_variant_newtypes`: a struct or tuple held by a newtype variant or a
+  `Some` goes straight in its parentheses: `Some(host: "a")` for an
+  `Option<Server>`, never `Some(Server(host: "a"))` or `Some((host: "a"))`
+- `explicit_struct_names` is off: struct names are optional
+
+Listing one of the three in an `#![enable(..)]` header doesn't change anything,
+and the server shows a hint saying it isn't needed. A header that turns on
+`explicit_struct_names` is an error.
+
 ## Secrets
 
 A field declared as `roniker::Secret<T>` (feature `secrets`, which `lsp` turns
@@ -165,7 +191,7 @@ let mut document = std::fs::read_to_string(path)?;
 if roniker::secret::has_encrypted(&document) {
     document = roniker::secret::decrypt(&document, &passphrase()?)?.into_document();
 }
-let config: Configuration = ron::from_str(&document)?;
+let config: Configuration = roniker::ron_options().from_str(&document)?;
 ```
 
 `config.db_password.expose()` is the value. `Secret` prints as

@@ -207,7 +207,8 @@ mod tests {
 
     #[test]
     fn test_named_struct_outline() {
-        let content = "Config(\n    debug: true,\n    server: Server(\n        port: 80,\n    ),\n)";
+        let content =
+            "Config(\n    debug: true,\n    server: Server(\n        port: 80,\n    ),\n)";
         let symbols = document_symbols(&parse(content), content);
 
         assert_eq!(symbols.len(), 1);

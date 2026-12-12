@@ -1,8 +1,8 @@
 //! Navigation through nested RON type contexts.
 use super::tree_sitter_parser::{Step, TypeContext};
 use super::type_utils::{
-    array_element_type, map_entry_types, normalize_type, single_value_wrapped_type,
-    tuple_element_types,
+    NewtypePayload, array_element_type, map_entry_types, newtype_payload, normalize_type,
+    single_value_wrapped_type, tuple_element_types,
 };
 use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
 
@@ -37,7 +37,24 @@ pub fn step_type_context<'a>(
 ) -> Option<&'a TypeInfo> {
     let field = context.field_name.as_deref();
     match (&context.type_name, field) {
-        (Some(type_name), _) => step_by_type_name(analyzer, info, type_name, field),
+        (Some(type_name), _) => {
+            let named = step_by_type_name(analyzer, info, type_name, field)?;
+            // A newtype variant holding a struct is written with that struct's
+            // fields in the variant's own parentheses (`unwrap_variant_newtypes`):
+            // the fields inside `Run(..)` are those of the `Inner` it holds.
+            // Not when it holds an `Option` written out, `Opt(Some(..))`.
+            let held = named
+                .find_variant(type_name)
+                .and_then(|v| v.newtype_field())
+                .filter(|_| !context.holds_option);
+            match held {
+                Some(held) => match newtype_payload(&held.type_name, analyzer) {
+                    NewtypePayload::Struct(inner) => Some(inner),
+                    _ => Some(named),
+                },
+                None => Some(named),
+            }
+        }
         // The value omitted its struct name, so there is no name to look the
         // type up by. The field it is written for declares it — in the
         // position it is written in, when it is in one.
@@ -56,6 +73,17 @@ pub fn step_type_context<'a>(
                 .payload_of
                 .as_deref()
                 .and_then(|name| info.find_variant(name));
+            // A newtype variant holding a tuple or a tuple struct is written
+            // with its values in the variant's own parentheses, `Pr(1, (..))`:
+            // the positions are those of what it holds. Anything else it holds
+            // is the one value written there, `Opt(Some(..))`.
+            if let Some(held) = variant.and_then(|v| v.newtype_field()) {
+                let positions = match newtype_payload(&held.type_name, analyzer) {
+                    NewtypePayload::Tuple { .. } => &context.positions[..],
+                    _ => rest,
+                };
+                return positional_value_type(analyzer, &held.type_name, positions);
+            }
             let fields = match variant {
                 Some(variant) => &variant.fields,
                 None => info.fields()?,
@@ -126,6 +154,12 @@ pub fn position_type(analyzer: &RustAnalyzer, clean: &str, position: usize) -> O
             return Some(normalize_type(elements.get(position)?).into_owned());
         }
         if let Some(info) = analyzer.get_type_info(&current) {
+            // A newtype struct is written as what it holds (`unwrap_newtypes`),
+            // so its positions are that value's.
+            if let Some(held) = info.newtype_field() {
+                current = normalize_type(&held.type_name).into_owned();
+                continue;
+            }
             let position = position.to_string();
             let field = info.fields()?.iter().find(|field| field.name == position)?;
             return Some(normalize_type(&field.type_name).into_owned());
@@ -293,7 +327,7 @@ const MAX_WRAPPER_DEPTH: usize = 16;
 /// `type_name` belongs to, seeing through every wrapper on the way down — the
 /// way diagnostics recurse into a field's value.
 ///
-/// A value of `Option<Box<Inner>>` is written `Some((a: 1))`, an element of
+/// A value of `Option<Box<Inner>>` is written `(a: 1)`, an element of
 /// `Vec<Backend>` is written `Local(root: "/")`, and a value of
 /// `HashMap<String, Limits>` is written `{"a": (max: 1)}`: what sits inside is
 /// a value of `Inner`, `Backend` and `Limits` respectively. Stripping a single
@@ -312,7 +346,15 @@ fn value_type_by<'a>(
     let mut current = normalize_type(type_name).into_owned();
     for _ in 0..MAX_WRAPPER_DEPTH {
         if let Some(info) = lookup(&current) {
-            return Some(info);
+            // A newtype struct is written as what it holds (`unwrap_newtypes`):
+            // the `(a: 1)` of a field declared `Wrap(Inner)` is an `Inner`.
+            match info.newtype_field() {
+                Some(held) => {
+                    current = normalize_type(&held.type_name).into_owned();
+                    continue;
+                }
+                None => return Some(info),
+            }
         }
         let inner = single_value_wrapped_type(&current)
             .or_else(|| array_element_type(&current))
@@ -352,8 +394,14 @@ mod tests {
             by_name: Option<std::collections::HashMap<String, Option<Prod>>>,
             rules: Vec<std::boxed::Box<(u8, Prod)>>,
             regions: Option<std::collections::BTreeMap<Region, u8>>,
+            maybe: Option<Prod>,
+            maybe_pair: Option<Pair>,
+            step: Step,
+            wrapped: Wrapped,
         }
-        pub enum Rule { Rate(u32, Prod), Two(Prod, Region), Nested(u8, (u8, Prod)) }
+        pub enum Step { Run(Prod), Pr(Pair), Opt(Option<Box<Prod>>), Held(Wrapped) }
+        pub struct Wrapped(Prod);
+        pub enum Rule { Rate(u32, Option<Prod>), Two(Prod, Region), Nested(u8, (u8, Prod)) }
         pub struct Pair(pub u8, pub Prod);
         pub struct Region { name: String }
         pub enum LogTarget { File { path: String }, Stderr }
@@ -503,6 +551,33 @@ mod tests {
             ("Config(log: Bogus(|))", None),
         ] {
             assert_eq!(owner_at(document).as_deref(), expected, "{document}");
+        }
+    }
+
+    /// What `unwrap_variant_newtypes` writes straight in the parentheses of a
+    /// newtype variant or a `Some` — a struct's fields, a tuple struct's
+    /// values — belongs to the type held there, and a newtype struct is
+    /// written as the value it holds (`unwrap_newtypes`). Each resolved to the
+    /// wrong type or to none, so completion, hover and go-to-definition had
+    /// nothing to say inside them.
+    #[test]
+    fn test_value_written_without_its_own_parentheses_resolves() {
+        for document in [
+            "Config(maybe: Some(region: |))",
+            "Config(step: Run(region: |))",
+            "Config(step: Opt(region: |))",
+            "Config(step: Opt(Some(region: |)))",
+            "Config(step: Pr(1, (region: |)))",
+            "Config(maybe_pair: Some(1, (region: |)))",
+            "Config(wrapped: (region: |))",
+            "Config(step: Held((region: |)))",
+            "Config(rule: Rate(1, Some(region: |)))",
+        ] {
+            assert_eq!(
+                owner_at(document).as_deref(),
+                Some("crate::Prod"),
+                "{document}"
+            );
         }
     }
 

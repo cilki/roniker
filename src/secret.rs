@@ -27,7 +27,8 @@
 //! # Reading a configuration
 //!
 //! [`Secret`] deserializes from `Plaintext(..)` only, so a document that may
-//! hold encrypted secrets is decrypted before it is deserialized:
+//! hold encrypted secrets is decrypted before it is deserialized — with
+//! [`crate::ron_options`], the way the language server reads it:
 //!
 //! ```
 //! # fn passphrase() -> anyhow::Result<String> { unreachable!() }
@@ -40,7 +41,7 @@
 //! if secret::has_encrypted(&document) {
 //!     document = secret::decrypt(&document, &passphrase()?)?.into_document();
 //! }
-//! let config: Config = ron::from_str(&document)?;
+//! let config: Config = roniker::ron_options().from_str(&document)?;
 //! # assert_eq!(config.db_password.expose(), "hunter2");
 //! # Ok(())
 //! # }
@@ -458,7 +459,9 @@ fn sole_string(document: &str, i: usize) -> Option<(String, usize)> {
         b'r' => raw_string_end(bytes, start + 1)?,
         _ => return None,
     };
-    let value = ron::from_str::<String>(&document[start..end]).ok()?;
+    let value = crate::ron_options()
+        .from_str::<String>(&document[start..end])
+        .ok()?;
     let mut close = skip_trivia(bytes, end);
     if bytes.get(close) == Some(&b',') {
         close = skip_trivia(bytes, close + 1);
@@ -576,7 +579,7 @@ Config(
 
     #[test]
     fn a_plaintext_secret_deserializes() {
-        let config: Config = ron::from_str(DOCUMENT).unwrap();
+        let config: Config = crate::ron_options().from_str(DOCUMENT).unwrap();
         assert_eq!(config.user, "admin");
         assert_eq!(config.password.expose(), "hunter2");
         assert_eq!(*config.port.expose(), 8080);
@@ -586,11 +589,9 @@ Config(
             token: Option<Secret>,
             keys: Vec<Secret>,
         }
-        let config: Wrapped = ron::from_str(
-            r#"#![enable(implicit_some)]
-            (token: Plaintext("a"), keys: [Plaintext("b"), Plaintext(r"c")])"#,
-        )
-        .unwrap();
+        let config: Wrapped = crate::ron_options()
+            .from_str(r#"(token: Plaintext("a"), keys: [Plaintext("b"), Plaintext(r"c")])"#)
+            .unwrap();
         assert_eq!(config.token.unwrap().expose(), "a");
         assert_eq!(config.keys.len(), 2);
     }
@@ -631,7 +632,7 @@ Config(
         let decrypted = decrypt(&encrypted, PASSPHRASE).unwrap();
         assert_eq!(decrypted.document(), DOCUMENT);
 
-        let config: Config = ron::from_str(decrypted.document()).unwrap();
+        let config: Config = crate::ron_options().from_str(decrypted.document()).unwrap();
         assert_eq!(config.password.expose(), "hunter2");
         assert_eq!(*config.port.expose(), 8080);
         assert_eq!(format!("{decrypted:?}"), "Decrypted(<redacted>)");
@@ -651,7 +652,7 @@ Config(
             let encrypted = encrypt(&document, PASSPHRASE).unwrap();
             assert!(has_encrypted(&encrypted), "{encrypted}");
             let decrypted = decrypt(&encrypted, PASSPHRASE).unwrap();
-            let secret: Secret = ron::from_str(decrypted.document()).unwrap();
+            let secret: Secret = crate::ron_options().from_str(decrypted.document()).unwrap();
             assert_eq!(secret.expose(), plaintext);
         }
     }
@@ -659,7 +660,10 @@ Config(
     #[test]
     fn an_encrypted_secret_does_not_deserialize() {
         let encrypted = encrypt(DOCUMENT, PASSPHRASE).unwrap();
-        let err = ron::from_str::<Config>(&encrypted).unwrap_err().to_string();
+        let err = crate::ron_options()
+            .from_str::<Config>(&encrypted)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("secret is encrypted"), "{err}");
     }
 
@@ -849,14 +853,18 @@ Config(
             "Plaintext(\"hunter2\", \"x\")",
             "Plaintext()",
         ] {
-            let err = ron::from_str::<Secret<u16>>(value).unwrap_err().to_string();
+            let err = crate::ron_options()
+                .from_str::<Secret<u16>>(value)
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("expected a secret"), "{value}: {err}");
             for plaintext in ["hunter2", "8080", "true"] {
                 assert!(!err.contains(plaintext), "{value}: {err}");
             }
         }
 
-        let err = ron::from_str::<Secret<u16>>("Plaintext(\"not a port\")")
+        let err = crate::ron_options()
+            .from_str::<Secret<u16>>("Plaintext(\"not a port\")")
             .unwrap_err()
             .to_string();
         assert!(err.contains("invalid secret"), "{err}");
@@ -870,7 +878,7 @@ Config(
 
         let written = ron::to_string(&secret).unwrap();
         assert_eq!(written, "Encrypted(\"<redacted>\")");
-        assert!(ron::from_str::<Secret>(&written).is_err());
+        assert!(crate::ron_options().from_str::<Secret>(&written).is_err());
         assert!(decrypt(&written, PASSPHRASE).is_err());
     }
 }

@@ -1,7 +1,8 @@
 use super::ts_utils::{
-    ancestor_chain, ancestors, child_by_kind, field_name, innermost_of_kind, is_comment,
+    ancestor_chain, ancestors, child_by_kind, field_name, innermost_of_kind, is_comment, is_some,
     is_some_wrapper, node_at_position, node_text, owning_field_for_children,
-    position_to_byte_offset, struct_field_names, struct_name, struct_values, tuple_elements,
+    position_to_byte_offset, struct_field_names, struct_fields, struct_name, struct_values,
+    tuple_elements,
 };
 use std::collections::HashSet;
 use tower_lsp_server::ls_types::Position;
@@ -34,6 +35,12 @@ pub struct TypeContext {
     /// positions they are when that value is an enum's: the `Rate` of
     /// `Rate(5, (a: 1))`.
     pub payload_of: Option<String>,
+    /// Whether the value holds an `Option`'s own spelling, `None` or
+    /// `Some(..)`: the `Opt(Some(..))` of a newtype variant holding an
+    /// `Option<Inner>`, as opposed to its `Opt(region: ..)`. Such a variant
+    /// takes `Inner`'s fields straight in its parentheses, unless the `Option`
+    /// is written out, which is the difference this keeps.
+    pub holds_option: bool,
 }
 
 /// One step of [`TypeContext::positions`]: from a value to one written inside
@@ -82,7 +89,7 @@ impl<'a> ValuePlace<'a> {
                 field,
                 ..ValuePlace::default()
             }
-        } else if node.kind() == "struct" && !is_some_wrapper(node, content) {
+        } else if node.kind() == "struct" && !is_some(node, content) {
             ValuePlace {
                 field,
                 positions: Vec::new(),
@@ -149,8 +156,12 @@ pub fn find_type_context_at_position(
     let chain = ancestor_chain(tree, current);
     for (i, node) in chain.iter().enumerate() {
         // A `Some(..)` is no step of the path: the value inside it is the
-        // value of the field the `Some` is written for.
-        if node.kind() == "struct" && !is_some_wrapper(node, content) {
+        // value of the field the `Some` is written for, and so are the values
+        // of a tuple written straight in it (`unwrap_variant_newtypes`), each
+        // in its position. One holding named fields is that struct value
+        // itself, without parentheses of its own, and so a step like an
+        // unnamed struct (see [`struct_type_context`]).
+        if node.kind() == "struct" && (!is_some(node, content) || writes_fields(node, content)) {
             contexts.push(struct_type_context(node, content, &place));
         }
         if let Some(child) = chain.get(i + 1) {
@@ -163,6 +174,22 @@ pub fn find_type_context_at_position(
     contexts
 }
 
+/// Whether the struct value `node` writes named fields, counting one whose
+/// value isn't typed yet: `region: ` with no value parses as an identifier
+/// followed by a stray `:`, which is no `field` node at all.
+pub fn writes_fields(node: &Node, content: &str) -> bool {
+    if !struct_fields(node).is_empty() {
+        return true;
+    }
+    let mut walk = node.walk();
+    let children: Vec<Node> = node.children(&mut walk).collect();
+    children.windows(2).any(|pair| {
+        pair[0].kind() == "identifier"
+            && pair[1].kind() == "ERROR"
+            && node_text(&pair[1], content).map(str::trim) == Some(":")
+    })
+}
+
 /// The type context a `struct` node contributes: the type name the value writes
 /// out, when it writes one, and where it is written — see [`TypeContext`].
 ///
@@ -170,13 +197,21 @@ pub fn find_type_context_at_position(
 /// walking the tree and so already has it — see [`ValuePlace::for_child`].
 pub fn struct_type_context(node: &Node, content: &str, place: &ValuePlace) -> TypeContext {
     TypeContext {
-        type_name: struct_name(node, content).map(str::to_string),
+        // `Some(a: 1)` names no type: it is the `Option`'s value, as `(a: 1)`
+        // would be.
+        type_name: struct_name(node, content)
+            .filter(|_| !is_some(node, content))
+            .map(str::to_string),
         field_name: place.field.map(str::to_string),
         positions: place.positions.clone(),
         payload_of: place
             .payload_of
             .filter(|_| place.field.is_none() && !place.positions.is_empty())
             .map(str::to_string),
+        holds_option: match struct_values(node, content).as_slice() {
+            [only] => is_some(only, content) || node_text(only, content) == Some("None"),
+            _ => false,
+        },
     }
 }
 

@@ -6,6 +6,9 @@ a language server over stdin/stdout.
 
 ## Layout
 
+- `src/lib.rs` holds `ron_options()`, the `ron::Options` every document is
+  read with, by the application and by the server alike (see
+  [RON extensions](#ron-extensions)).
 - `src/rust_analyzer.rs` holds the type model shared by both halves:
   `RustAnalyzer`, `TypeInfo`, `TypeKind`, `FieldInfo`, `EnumVariant`, and the
   serde `rename_all` conventions.
@@ -42,6 +45,63 @@ a language server over stdin/stdout.
 This is the detailed contract of the server. The README only gives a
 high-level overview, so this section is the reference — keep it in sync with
 the code.
+
+### RON extensions
+
+Every document is read with `roniker::ron_options()`: `unwrap_newtypes`,
+`implicit_some` and `unwrap_variant_newtypes` on, `explicit_struct_names` off.
+This is not configurable. The application is expected to load its
+configuration with the same options (`roniker::ron_options().from_str(..)`);
+one that uses `ron::from_str` refuses documents the server calls clean. Every
+check below, and every value the server writes into a document, follows from
+these four:
+
+- `unwrap_newtypes`: a newtype struct — one positional field,
+  `struct Port(u16)` — is written as the value it holds and nothing else:
+  `port: 8080`. `Port(8080)` and `Port(..)` of anything are a `type-mismatch`
+  (`Port is written as the value it holds alone, without Port(..)`), and what
+  is written is checked against the held field's type. That holds wherever
+  the newtype sits, the root value included, and through any number of
+  newtypes: a `Wrap(Inner)` is written `(a: 1)` or `Inner(a: 1)`.
+- `implicit_some`: an `Option<T>` takes a bare `T` as well as `Some(..)` and
+  `None`, the bare value checked against `T`.
+- `unwrap_variant_newtypes`: what a newtype variant (one positional field,
+  `Run(Inner)`) holds goes into the variant's own parentheses — and `ron`
+  treats an explicit `Some(..)` exactly the same way. An `Option` and the
+  transparent wrappers (`Box` and the like) are seen through on the way. So
+  what is written in `Run(..)` or `Some(..)` depends on the held type:
+  - a struct with named fields (the standard-library records included) is
+    written as its fields: `Run(a: 1)`, `Some(host: "h")`,
+    `Some(secs: 1, nanos: 0)`. Its own name or parentheses (`Run(Inner(a: 1))`,
+    `Some((host: "h"))`) are a `type-mismatch` on the value written
+    (`Some is written with the fields of Server directly in its parentheses,
+    not with a value`), and the fields are checked as any struct's are —
+    unknown, duplicate and missing ones included.
+  - a tuple, a fixed-size array or a tuple struct of more than one position is
+    written as its values: `Some(1, 2)`, `Pr(1, 2)` for a `Pr(Pair)`. Written
+    whole (`Some((1, 2))`, `Pr(Pair(1, 2))`) it is a `type-mismatch`; the
+    arity and each position are checked as for any tuple.
+  - `()` or a unit struct is written as nothing: `Some()`, `Mark()`. Anything
+    inside is a `type-mismatch`.
+  - anything else — a primitive, an enum, a collection, a map, a newtype
+    struct — is the one value written there, checked against the held type:
+    `Some(5)`, `Run(Fast)`, `At(8080)` for an `At(Port)`.
+  - `None` and `Some(..)` written in a variant holding an `Option` are that
+    `Option`'s spelling and are checked as such: `O(None)`, `O(Some(a: 1))`.
+  - nothing at all is checked for a held type whose spelling can't be known: one
+    the analyzer never registered, one with a `Deserialize` of its own, a
+    `ron::Value`, or a variant field read through `with`/`deserialize_with`.
+    The function reading it gets the whole of the parentheses.
+- `explicit_struct_names` off: a struct's name is optional everywhere.
+
+A document's `#![enable(..)]` header can still list extensions. Listing one of
+the three that are always on changes nothing, and each such name gets a
+`redundant-extension` *hint*, tagged `Unnecessary` so editors fade it.
+Turning on `explicit_struct_names` is an `unsupported-extension` error on that
+name: a header can turn an extension on but not off, so `ron` would honor it
+and refuse every struct written without its name, which the server doesn't
+check for. A name `ron` doesn't know is its syntax error. Header diagnostics
+are published whether or not the rest of the document parses yet.
 
 ### Analyzer input
 
@@ -137,10 +197,12 @@ only when its value names nothing itself — which excludes a named struct
 (`server: ServerConfig(...)`) and a bare name such as an enum variant
 (`log_level: Info`).
 
-Only the errors, and the one warning (`plaintext-secret`, see
-[Secrets](#secrets)), carry a code. The informational type annotations are
-published as diagnostics too and carry none, so their `Information` severity is
-all that tells them apart.
+Only the errors, the one warning (`plaintext-secret`, see
+[Secrets](#secrets)) and the one hint (`redundant-extension`, see
+[RON extensions](#ron-extensions)) carry a code. The informational type
+annotations are published as diagnostics too and carry none, so their
+`Information` severity is all that tells them apart. The hint is published
+whatever the second argument to `serve` says.
 
 ### Hover and go-to-definition
 
@@ -152,7 +214,10 @@ spelling, any `alias`, and the fields a `flatten` brings in, while a `skip`ped
 field and the Rust name of a renamed one resolve to nothing. A flattened field
 is reported against the struct it is flattened into, so go-to-definition on
 one opens that struct's source file at the field's line — the wrong place when
-the flattened struct is declared in another file.
+the flattened struct is declared in another file. A field written straight in
+a `Some(..)` or a newtype variant's parentheses (`Some(host: ..)`,
+`Run(host: ..)`, see [RON extensions](#ron-extensions)) is the held struct's,
+and one in a value written for a newtype struct is the held type's.
 
 Go-to-definition is a debug-build feature. A server compiled without
 `debug_assertions` doesn't advertise `definitionProvider` and answers every
@@ -246,7 +311,10 @@ Each error is tagged with a stable code so editors can filter them:
   u32)`, written `Route("a", 1)` or `("a", 1)`) and a tuple variant's payload
   are held to the same two checks (`expected 2 elements for Route, got 1`,
   `expected 2 elements for variant 'Rect', got 3`); fewer values are accepted
-  only where serde has a `#[serde(default)]` to fill the rest in from.
+  only where serde has a `#[serde(default)]` to fill the rest in from. A
+  newtype struct and a newtype variant, with a single position, are not
+  tuples in this sense: see [RON extensions](#ron-extensions) for how each is
+  written and what is reported for it.
 - `unknown-type` - a field's declared type was never registered with the
   analyzer, which usually means the build script is missing a source file.
   This is about the *declaration*; a value naming a type nobody registered is
@@ -255,6 +323,10 @@ Each error is tagged with a stable code so editors can filter them:
   that are understood without being registered — and neither is roniker's own
   `Secret<T>`, nor `ron::Value`, `serde_json::Value` or `ron::Map` (see
   [Free-form values](#free-form-values)).
+- `unsupported-extension` - the `#![enable(..)]` header turns on
+  `explicit_struct_names` (see [RON extensions](#ron-extensions)).
+- `redundant-extension` - a *hint*, not an error, tagged `Unnecessary`: the
+  `#![enable(..)]` header lists an extension that is always on.
 - `plaintext-secret` - a *warning*, not an error: a `Secret<T>` field is
   written as `Plaintext("...")`, waiting to be encrypted. See
   [Secrets](#secrets).
@@ -285,12 +357,19 @@ and without a word about what is inside, which `ron` never reads.
   `ron` will read, which for the types of
   [Standard-library types](#standard-library-types) is the spelling listed
   there: `""` for a `PathBuf`, `1` for a `NonZeroU32`,
-  `(secs: 0, nanos: 0)` for a `Duration`
+  `(secs: 0, nanos: 0)` for a `Duration`. A newtype struct is filled in as
+  the value it holds (`0` for a `UserId(u64)`), and an enum with no unit
+  variant by its first variant, a newtype variant's parentheses filled the way
+  [RON extensions](#ron-extensions) has them: `Pair(0, false)` for one holding
+  a `(u8, bool)`, `Run()` for one holding a struct, whose missing fields can
+  then be added from there, `Opt(None)` for one holding an `Option`
 - *Add N required fields to `path`* for any value nested below it that the
   cursor (or selection) is in — a struct, an enum variant, an element of a
   `Vec`, a key or a value of a `HashMap`/`BTreeMap`, the contents of a
-  `Some(...)`, or a position of a tuple, a fixed-size array, a tuple struct or
-  a tuple variant — naming it the way the file spells it (`server.tls`,
+  `Some(...)` (a struct's fields written straight in it, `Some(port: 1)`,
+  included), a struct held by a newtype variant (`Run(port: 1)`), or a
+  position of a tuple, a fixed-size array, a tuple struct or a tuple variant
+  — naming it the way the file spells it (`server.tls`,
   `mode::Prod`, `certs[1]`, `backends["main"]`, and a key as
   `by_key[key Key()]`), and a position by its index the way Rust
   names a tuple's fields (`pair.1`, `op::Move.1`). The fields go into that value's
@@ -490,6 +569,11 @@ value. Completion offers the tuple spelling with one tab stop per position, and
 the *Add N required fields* quick-fix fills the positions in from their types
 (`pair: ("", 0)`, `triple: (0, 0, 0)`).
 
+Held by a `Some(..)` or a newtype variant, a tuple takes no parentheses of its
+own: an `Option<(String, u16)>` is `Some("a", 2)` (or the bare `("a", 2)`),
+and `Some(("a", 2))` is a `type-mismatch` — see
+[RON extensions](#ron-extensions).
+
 An array whose length is a const generic has no arity for the type name to
 fix: it is still written as a tuple, but nothing checks how many elements it
 has. A slice `[T]` is no array in this sense. serde reads one only through a
@@ -602,7 +686,10 @@ the application will deserialize:
   `time::OffsetDateTime` read through `time::serde::rfc3339` raises no
   `unknown-type`. That holds for a struct's field, a position of a tuple struct
   and a variant's field alike; the fields next to it, and the number of
-  positions, are checked as usual. Completion, hover and the quick-fixes still
+  positions, are checked as usual — but for a newtype variant's one field,
+  which `unwrap_variant_newtypes` hands the whole of the variant's
+  parentheses, so nothing in them is counted (see
+  [RON extensions](#ron-extensions)). Completion, hover and the quick-fixes still
   go by the declared type, which is the best guess there is and the wrong one
   wherever the function reads another shape: *Add N required fields* fills that
   `Duration` in as `(secs: 0, nanos: 0)`. The two attributes are read on fields
@@ -686,7 +773,10 @@ What gets offered depends on where in the value the cursor sits:
 - In a struct's parentheses: that struct's fields, labeled with the name serde
   expects, inserted as `name: `, and documented with the field's declared type
   and doc comment. Where an enum is expected the variants are offered instead,
-  and inside a variant's own parentheses, that variant's fields.
+  and inside a variant's own parentheses, that variant's fields — or, for a
+  newtype variant holding a struct or a tuple, that struct's fields or the
+  tuple's positions, which go straight in the variant's parentheses (see
+  [RON extensions](#ron-extensions)).
 - After a field's colon: values derived from the type the field is declared as.
   `true`/`false` for a `bool`, `""` for a `String`, `''` for a `char`, `0` for
   any integer or float, `[]` and `[...]` for a `Vec`, a slice or a set, `(...)`
@@ -696,7 +786,13 @@ What gets offered depends on where in the value the cursor sits:
   and for a struct a snippet of the whole value with every field laid out. A
   variant that carries data is laid out the same way: a struct variant with
   every field it takes, a tuple variant with one tab stop per position
-  (`Pair(${1}, ${2})`). The
+  (`Pair(${1}, ${2})`), and a newtype variant holding a struct or a tuple
+  with what it holds (`Run(\n    host: ${1},\n)`). An `Option` of a struct, a
+  tuple or a unit is offered as a single `Some(..)` laid out the same way
+  (`Some(\n    host: ${1},\n)`, `Some(${1}, ${2})`, `Some()`,
+  `Some(secs: 0, nanos: 0)`), and an `Option` of anything else as a `Some(..)`
+  around each of the inner type's values. A newtype struct is offered the
+  values of the type it holds. The
   standard-library types of [Standard-library
   types](#standard-library-types) are offered the value `ron` reads them from,
   with the caret where the value goes: `""` for a `PathBuf`, `"0.0.0.0:0"` for
@@ -704,7 +800,10 @@ What gets offered depends on where in the value the cursor sits:
 - Inside a container written as a field's value: what the container holds. An
   element of a `Vec` or a set (`modes: [|]` offers `Mode`'s variants), what a
   `Some(|)` wraps, and a map entry's key or value, nested as deep as the type
-  goes (`Option<Vec<Mode>>` is `Some([|])`).
+  goes (`Option<Vec<Mode>>` is `Some([|])`). What a `Some(|)` wraps follows
+  [RON extensions](#ron-extensions): a struct's fields (`host`, `port` for an
+  `Option<Server>`), the type of the position the cursor is at for a tuple
+  (`Some(1, |)`), and nothing for a unit.
 - On the name of a value whose parentheses are already written
   (`server: Serv|erConfig(..)`, `mode: Cu|stom(level: 1)`): the names that fit
   there — the struct the field is declared as, or the enum's variants — and
@@ -731,7 +830,7 @@ Nothing is offered inside a comment or a string, so typing `// port: 80` or
 The tab stops above are snippet syntax, which only a client that declares
 `snippetSupport` in `initialize` is sent. Any other client gets the same text
 as plain text, each tab stop left empty and each placeholder filled in with
-its default: `Some((, ))` for a tuple, `"0.0.0.0:0"` for a `SocketAddr`.
+its default: `Some(, )` for a tuple, `"0.0.0.0:0"` for a `SocketAddr`.
 
 Fields the value has already written are left out of the field-name
 completions. That is the value the cursor is in, at whatever depth: inside a

@@ -407,9 +407,21 @@ impl<'a> NestedWalk<'a> {
         // named by that position the way Rust names a tuple's fields
         // (`pair.1`). The validator reports a required field missing from a
         // struct written in one, and without this the quick-fix never showed.
-        if value.kind() == "tuple" {
+        // So is a `Some(..)` holding several values, which is a tuple's
+        // values written straight into it (`unwrap_variant_newtypes`).
+        let elements = match value.kind() {
+            "tuple" => Some(ts_utils::tuple_elements(value)),
+            "struct"
+                if ts_utils::is_some(value, self.content)
+                    && ts_utils::struct_fields(value).is_empty() =>
+            {
+                Some(ts_utils::struct_values(value, self.content)).filter(|values| values.len() > 1)
+            }
+            _ => None,
+        };
+        if let Some(elements) = elements {
             let declared = super::type_utils::normalize_type(declared_type);
-            for (index, element) in ts_utils::tuple_elements(value).iter().enumerate() {
+            for (index, element) in elements.iter().enumerate() {
                 if !self.touches(element) {
                     continue;
                 }
@@ -582,6 +594,35 @@ impl<'a> NestedWalk<'a> {
                     true => variant_name.to_string(),
                     false => format!("{path}::{variant_name}"),
                 };
+                // A newtype variant holding a struct or a tuple is written with
+                // what it holds straight in its parentheses
+                // (`unwrap_variant_newtypes`): `Run(a: 1)`, `Pair(1, 2)`.
+                if let Some(held) = variant.newtype_field() {
+                    use super::type_utils::{NewtypePayload, newtype_payload};
+                    match newtype_payload(&held.type_name, self.analyzer) {
+                        NewtypePayload::Struct(inner) => {
+                            return Some(NestedTarget {
+                                fields: self.analyzer.effective_fields(inner),
+                                has_default: inner.has_default,
+                                path,
+                            });
+                        }
+                        NewtypePayload::Tuple {
+                            fields,
+                            has_default,
+                            ..
+                        } => {
+                            return Some(NestedTarget {
+                                fields: Cow::Owned(
+                                    fields.into_iter().map(|f| (f.name.clone(), f)).collect(),
+                                ),
+                                has_default,
+                                path,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
                 (Cow::Owned(variant.effective_fields()), path)
             }
         };
@@ -902,9 +943,15 @@ const MAX_DEFAULT_DEPTH: usize = 4;
 /// - an enum names one of its variants, preferring a unit variant since that is
 ///   a whole value on its own. `Mode()` names no variant at all and came back as
 ///   an `unknown-variant` error with no fix offered.
-/// - a tuple or newtype struct supplies its elements. `UserId()` is a `UserId`
-///   missing its one element, which no diagnostic covers — serde rejects the
-///   file the server called clean.
+/// - a tuple struct supplies its elements. `Pair()` is a `Pair` missing its
+///   elements, which no diagnostic covers — serde rejects the file the server
+///   called clean.
+/// - a newtype struct is the value it holds, which is how `unwrap_newtypes`
+///   has it written: `0` for a `UserId(u64)`, never `UserId(0)`.
+/// - a newtype variant's parentheses are filled in the way
+///   `unwrap_variant_newtypes` has it: `Pair(0, 0)` for a variant holding a
+///   `(u8, u8)`, `Run()` for one holding a struct, whose fields are then
+///   reported missing like those of any other.
 fn generate_default_value(type_name: &str, analyzer: &RustAnalyzer) -> String {
     generate_default_value_depth(type_name, analyzer, MAX_DEFAULT_DEPTH)
 }
@@ -1001,6 +1048,9 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
             };
             let serialized = variant.serialized_name(info.rename_all.as_deref());
             let name = ron_identifier(&serialized);
+            if let Some(held) = variant.newtype_field() {
+                return format!("{name}({})", newtype_payload_default(held, analyzer, depth));
+            }
             match positional_elements(&variant.fields, analyzer, depth) {
                 Some(elements) => format!("{name}({elements})"),
                 None if variant.is_unit() => name.into_owned(),
@@ -1013,12 +1063,43 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
         // A unit struct is written as its bare name: `ron` refuses `Marker()`.
         // A struct is named the way serde names it, container rename included.
         TypeKind::Struct(_) if info.unit => ron_identifier(info.written_name()).into_owned(),
+        TypeKind::Struct(_) if info.newtype_field().is_some() => {
+            let held = info
+                .newtype_field()
+                .map(|f| f.type_name.as_str())
+                .unwrap_or_default();
+            generate_default_value_depth(held, analyzer, depth - 1)
+        }
         TypeKind::Struct(fields) => {
             let name = ron_identifier(info.written_name());
             match positional_elements(fields, analyzer, depth) {
                 Some(elements) => format!("{name}({elements})"),
                 None => format!("{name}()"),
             }
+        }
+    }
+}
+
+/// What goes between the parentheses of a newtype variant holding `held`, the
+/// way `unwrap_variant_newtypes` has it written (see
+/// [`NewtypePayload`](super::type_utils::NewtypePayload)): a tuple's values
+/// with no parentheses of their own, nothing for a struct — whose fields come
+/// back as missing, with an action to add them — or for a unit, and the value
+/// itself for anything else. An `Option` is `None`, a whole value on its own.
+fn newtype_payload_default(held: &FieldInfo, analyzer: &RustAnalyzer, depth: usize) -> String {
+    use super::type_utils::{NewtypePayload, is_option_through_wrappers, newtype_payload};
+
+    let clean = super::type_utils::normalize_type(&held.type_name);
+    if is_option_through_wrappers(&clean) {
+        return "None".to_string();
+    }
+    match newtype_payload(&clean, analyzer) {
+        NewtypePayload::Struct(_) | NewtypePayload::Unit(_) => String::new(),
+        NewtypePayload::Tuple { fields, .. } => {
+            positional_elements(&fields, analyzer, depth).unwrap_or_default()
+        }
+        NewtypePayload::Value | NewtypePayload::Unknown => {
+            generate_default_value_depth(&held.type_name, analyzer, depth - 1)
         }
     }
 }
@@ -1269,9 +1350,11 @@ mod tests {
         assert_eq!(generate_default_value("Option<Mode>", &analyzer), "None");
     }
 
-    /// A tuple or newtype struct has to be given its elements: `UserId()` is a
-    /// `UserId` short one element, which no diagnostic reports — the server
-    /// called the document clean and serde then refused to read it.
+    /// A tuple struct has to be given its elements: `Pair()` is a `Pair` short
+    /// its elements, which no diagnostic reports — the server called the
+    /// document clean and serde then refused to read it. A newtype struct is
+    /// the value it holds alone, which is how `unwrap_newtypes` reads it:
+    /// `UserId(0)` is refused ("Expected integer").
     #[test]
     fn test_generate_default_value_for_tuple_struct_supplies_elements() {
         let positional = |index: usize, type_name: &str| FieldInfo {
@@ -1309,22 +1392,16 @@ mod tests {
             ..Default::default()
         });
 
-        assert_eq!(generate_default_value("UserId", &analyzer), "UserId(0)");
-        assert_eq!(
-            generate_default_value("Pair", &analyzer),
-            "Pair(\"\", UserId(0))"
-        );
+        assert_eq!(generate_default_value("UserId", &analyzer), "0");
+        assert_eq!(generate_default_value("Pair", &analyzer), "Pair(\"\", 0)");
         assert_eq!(generate_default_value("Server", &analyzer), "Server()");
         // A smart pointer is transparent to serde and to RON alike, so it is
         // written as whatever it points at.
-        assert_eq!(
-            generate_default_value("Box<UserId>", &analyzer),
-            "UserId(0)"
-        );
+        assert_eq!(generate_default_value("Box<UserId>", &analyzer), "0");
         assert_eq!(generate_default_value("Arc<Server>", &analyzer), "Server()");
         assert_eq!(
             generate_default_value("Node", &analyzer),
-            "Node(Node(Node()))",
+            "Node()",
             "the recursion is cut off, not followed"
         );
     }
@@ -1551,7 +1628,8 @@ mod tests {
         });
         assert_eq!(generate_default_value("Window", &analyzer), "Win()");
         assert_eq!(generate_default_value("Box<Window>", &analyzer), "Win()");
-        assert_eq!(generate_default_value("Pair", &analyzer), "P(0)");
+        // A newtype is written as what it holds, under any name.
+        assert_eq!(generate_default_value("Pair", &analyzer), "0");
         assert_eq!(generate_default_value("Marker", &analyzer), "Mk");
 
         let root = TypeInfo {
@@ -2126,7 +2204,8 @@ mod tests {
     /// then accepts — that is the whole value of the action. An enum field used
     /// to be filled in as `Mode()`, which names no variant and so came back as
     /// `unknown-variant`, and a newtype field as `UserId()`, which serde
-    /// refuses to read while no diagnostic says so.
+    /// refuses to read while no diagnostic says so. It is filled in as the
+    /// value the newtype holds, the one spelling `unwrap_newtypes` reads.
     #[tokio::test]
     async fn test_added_fields_leave_a_document_the_validator_accepts() {
         let field = |name: &str, type_name: &str| FieldInfo {
@@ -2168,7 +2247,7 @@ mod tests {
             actions,
             vec![(
                 "Add 2 required fields".to_string(),
-                "Cfg(\n    mode: Dev,\n    owner: UserId(0),\n)".to_string(),
+                "Cfg(\n    mode: Dev,\n    owner: 0,\n)".to_string(),
             )]
         );
 
@@ -2238,6 +2317,72 @@ mod tests {
         analyzer: &RustAnalyzer,
     ) -> Vec<(String, String)> {
         missing_field_actions_in(content, type_info, analyzer, WHOLE_DOCUMENT)
+    }
+
+    /// A struct in a `Some(..)` or a newtype variant is written with its
+    /// fields straight in their parentheses (`unwrap_variant_newtypes`), and
+    /// that is where the fields it is missing go, under the path of the value
+    /// around them. A newtype variant holding a struct is filled in that way,
+    /// and so is the one holding a tuple, with each position's placeholder.
+    #[test]
+    fn test_fields_are_added_to_what_a_newtype_holds() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let newtype = |name: &str, type_name: &str| EnumVariant {
+            name: name.to_string(),
+            fields: vec![field("0", type_name)],
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "Server".to_string(),
+            kind: TypeKind::Struct(vec![field("host", "String"), field("port", "u16")]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Step".to_string(),
+            kind: TypeKind::Enum(vec![
+                newtype("Run", "Server"),
+                newtype("Pair", "(u8, bool)"),
+            ]),
+            ..Default::default()
+        });
+        let root = TypeInfo {
+            name: "Cfg".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("server", "Option<Server>"),
+                field("step", "Step"),
+            ]),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            missing_field_actions(
+                "Cfg(server: Some(port: 1), step: Run(port: 2))",
+                &root,
+                &analyzer
+            ),
+            vec![
+                (
+                    "Add 1 required field to server".to_string(),
+                    "Cfg(server: Some(port: 1, host: \"\"), step: Run(port: 2))".to_string(),
+                ),
+                (
+                    "Add 1 required field to step::Run".to_string(),
+                    "Cfg(server: Some(port: 1), step: Run(port: 2, host: \"\"))".to_string(),
+                ),
+            ]
+        );
+        assert_eq!(generate_default_value("Step", &analyzer), "Run()");
+        analyzer.add_type(TypeInfo {
+            name: "Step".to_string(),
+            kind: TypeKind::Enum(vec![newtype("Pair", "(u8, bool)")]),
+            ..Default::default()
+        });
+        assert_eq!(generate_default_value("Step", &analyzer), "Pair(0, false)");
     }
 
     /// "Add all missing fields" is only worth offering when it adds something

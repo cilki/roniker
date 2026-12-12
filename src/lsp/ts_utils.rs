@@ -778,12 +778,13 @@ pub fn innermost_of_kind<'a>(tree: &'a Tree, node: Node<'a>, kind: &str) -> Opti
 ///
 /// A value's owning field is the innermost `field` ancestor above it, with the
 /// search cut off at the first enclosing `struct`: a value nested directly
-/// inside another struct value — the `Inner(..)` of `Some(Inner(..))` — is that
-/// struct's payload rather than the value of any field. Wrappers that aren't
+/// inside another struct value — the `Inner(..)` of `Wrap(1, Inner(..))` — is
+/// that struct's payload rather than the value of any field. Wrappers that aren't
 /// structs are threaded through, so an array element still finds the field the
 /// array belongs to, and so is an `Option`'s `Some(..)` (see
-/// [`is_some_wrapper`]): the `(port: 1)` of `server: Some((port: 1))` is the
-/// value of `server` as much as it would be written bare.
+/// [`is_some`]): the `5` of `port: Some(5)` is the value of `port` as much as
+/// it would be written bare, and so is the `Some(host: "a")` of
+/// `server: Some(host: "a")`, the fields of which are `server`'s value's.
 ///
 /// Threading the answer down a walk costs nothing. Asking for it per value
 /// means walking back up per value, which is what makes a walk over a nested
@@ -793,7 +794,7 @@ pub fn owning_field_for_children<'a>(
     content: &'a str,
     owning_field: Option<&'a str>,
 ) -> Option<&'a str> {
-    if is_some_wrapper(node, content) {
+    if is_some(node, content) {
         owning_field
     } else if node.kind() == "struct" {
         None
@@ -1030,6 +1031,13 @@ pub fn unwrap_some<'a>(node: &Node<'a>, content: &str) -> Option<Node<'a>> {
     }
 }
 
+/// Whether `node` is written as an `Option`'s `Some(..)`, whatever is inside:
+/// a single value, `Some(5)`, or what `unwrap_variant_newtypes` lets one hold
+/// without parentheses of its own — `Some(a: 1)`, `Some(1, 2)`, `Some()`.
+pub fn is_some(node: &Node, content: &str) -> bool {
+    struct_name(node, content) == Some("Some")
+}
+
 /// Whether `node` is an `Option`'s `Some(..)` around a single value. It parses
 /// as a `struct` named `Some`, but it is no struct value of the document's
 /// types: walks that resolve the type of each struct value see straight
@@ -1195,7 +1203,7 @@ mod tests {
 
         // So does a `Some(..)`, though it parses as a struct: what it wraps is
         // the value of the field the `Some` is written for.
-        let content = "Config(server: Some((port: 1)))";
+        let content = "Config(server: Some(port: 1))";
         let tree = parse(content);
         let some = descendants_by_kind(&tree, "struct")
             .into_iter()

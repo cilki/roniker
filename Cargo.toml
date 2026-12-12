@@ -5,54 +5,36 @@ edition = "2024"
 license = "MIT"
 name = "roniker"
 repository = "https://github.com/fossable/roniker"
-version = "0.5.0"
+version = "0.6.0"
 keywords = ["lsp", "ron", "language-server", "configuration", "ide"]
 categories = ["development-tools", "text-editors", "config"]
 readme = "README.md"
 
 [dependencies]
 anyhow = "1"
-# `integer128` so that a literal past the 64-bit range is read as the integer
-# it is, rather than as a float, wherever an `i128` or `u128` field holds one.
+age = { version = "0.13", default-features = false, optional = true }
+base64 = { version = "0.23", optional = true }
 ron = { version = "0.12", features = ["integer128"] }
+ron-lsp-tree-sitter = { version = "0.1.0", optional = true }
 serde = { version = "1", features = ["derive"] }
 strsim = { version = "0.11", optional = true }
-
-# For LSP server
-tower-lsp-server = { version = "0.23", optional = true }
-# `tower-lsp-server` builds on `tower::Service` but doesn't re-export it, and
-# `serve` needs to name the trait to wrap the service it hands to the server
-# loop. `tower-service` is the crate that defines it, and is all of `tower` we
-# need.
-tower-service = { version = "0.3", optional = true }
-tokio = { version = "1", features = ["full"], optional = true }
-tree-sitter = { version = "0.25.10", optional = true }
-ron-lsp-tree-sitter = { version = "0.1.0", optional = true }
-
-# For type analysis
 syn = { version = "3", features = [
   "full",
   "parsing",
   "extra-traits",
-  # To rewrite the `self::`/`super::`/`Self` paths inside a field's type into
-  # the full paths the types are registered under.
   "visit-mut",
 ], optional = true }
-quote = { version = "1", optional = true }
+tokio = { version = "1", features = ["full"], optional = true }
+tower-lsp-server = { version = "0.23", optional = true }
 proc-macro2 = { version = "1", features = ["span-locations"], optional = true }
-
-# For `Secret<T>`: a value is encrypted with a passphrase as an age file, in
-# base64, so the stock `age`/`rage` CLI can decrypt it without roniker.
-age = { version = "0.13", optional = true }
-base64 = { version = "0.23", optional = true }
+quote = { version = "1", optional = true }
+tower-service = { version = "0.3", optional = true }
+tree-sitter = { version = "0.25.10", optional = true }
 
 [dev-dependencies]
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 
-# The examples pull in optional dependencies, so they only compile with the
-# relevant features enabled. Declaring the requirements here keeps a plain
-# `cargo build`/`cargo test` (default features) from failing to compile them.
 [[example]]
 name = "simple_lsp"
 required-features = ["lsp"]
@@ -72,7 +54,6 @@ analyze = ["dep:syn", "dep:quote", "dep:proc-macro2"]
 
 # Serve LSP
 lsp = [
-  # An encrypted `Secret` is checked the way `secret::decrypt` reads it.
   "secrets",
   "dep:tower-lsp-server",
   "dep:tower-service",
@@ -82,5 +63,4 @@ lsp = [
   "dep:strsim",
 ]
 
-# `Secret<T>` fields, and encrypting and decrypting them in a document
 secrets = ["dep:age", "dep:base64"]

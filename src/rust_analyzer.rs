@@ -568,10 +568,7 @@ pub fn rename_all_field(name: &str, convention: &str) -> String {
     match convention {
         "lowercase" | "snake_case" => name.to_string(),
         "UPPERCASE" | "SCREAMING_SNAKE_CASE" => name.to_ascii_uppercase(),
-        "PascalCase" => name
-            .split('_')
-            .map(capitalize)
-            .collect(),
+        "PascalCase" => name.split('_').map(capitalize).collect(),
         "camelCase" => {
             let pascal = rename_all_field(name, "PascalCase");
             uncapitalize(&pascal)
@@ -597,9 +594,7 @@ pub fn rename_all_variant(name: &str, convention: &str) -> String {
         "snake_case" => pascal_to_snake(name),
         "SCREAMING_SNAKE_CASE" => pascal_to_snake(name).to_ascii_uppercase(),
         "kebab-case" => pascal_to_snake(name).replace('_', "-"),
-        "SCREAMING-KEBAB-CASE" => pascal_to_snake(name)
-            .to_ascii_uppercase()
-            .replace('_', "-"),
+        "SCREAMING-KEBAB-CASE" => pascal_to_snake(name).to_ascii_uppercase().replace('_', "-"),
         _ => name.to_string(),
     }
 }
@@ -722,6 +717,18 @@ impl EnumVariant {
     pub fn accepts_name(&self, name: &str, container_rename_all: Option<&str>) -> bool {
         self.serialized_name(container_rename_all) == name
     }
+
+    /// The one field of a newtype variant, `Run(Inner)`: a variant declaring
+    /// exactly one positional field, which serde reads as a newtype variant
+    /// rather than a tuple one. Under `unwrap_variant_newtypes` what it holds
+    /// is written straight into the variant's own parentheses — `Run(a: 1)`
+    /// for an `Inner { a }` — see [`crate::ron_options`].
+    pub fn newtype_field(&self) -> Option<&FieldInfo> {
+        match self.fields.as_slice() {
+            [only] if only.is_positional() => Some(only),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -807,6 +814,23 @@ impl TypeInfo {
         match &self.kind {
             TypeKind::Struct(fields) => Some(fields),
             TypeKind::Enum(_) => None,
+        }
+    }
+
+    /// The one field of a newtype struct, `struct Port(u16)`: a struct
+    /// declaring exactly one positional field, which serde reads as a newtype.
+    /// Under `unwrap_newtypes` a document writes it as that field's value and
+    /// nothing else — `8080`, never `Port(8080)` — see [`crate::ron_options`].
+    ///
+    /// `None` for any other type, and for one with a `Deserialize` of its own,
+    /// whose declaration says nothing about how it is written.
+    pub fn newtype_field(&self) -> Option<&FieldInfo> {
+        if self.unit || self.custom_deserialize {
+            return None;
+        }
+        match self.fields()?.as_slice() {
+            [only] if only.is_positional() => Some(only),
+            _ => None,
         }
     }
 

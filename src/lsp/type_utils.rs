@@ -1,5 +1,5 @@
 //! Shared helpers for working with Rust type names extracted by the analyzer.
-use crate::rust_analyzer::FieldInfo;
+use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
 use std::borrow::Cow;
 
 /// Get the last path segment of a fully-qualified type name.
@@ -143,6 +143,126 @@ pub fn wrapped_type<'a>(clean: &'a str, wrappers: &[&str]) -> Option<&'a str> {
 /// `clean` is one: the wrappers around a single value a document writes.
 pub fn single_value_wrapped_type(clean: &str) -> Option<&str> {
     extract_inner_type(clean, "Option<").or_else(|| wrapped_type(clean, &TRANSPARENT_WRAPPERS))
+}
+
+/// How the parentheses of a newtype variant (`Run(..)` for a `Run(Inner)`)
+/// or of an explicit `Some(..)` are filled in under `unwrap_variant_newtypes`,
+/// which [`crate::ron_options`] always turns on, judged from the type they
+/// hold — see [`newtype_payload`].
+///
+/// `ron` reads a struct, a tuple or a unit held there with no parentheses of
+/// its own: `Run(a: 1)`, never `Run(Inner(a: 1))` or `Run((a: 1))`, and
+/// `Some(1, 2)` for an `Option<(u8, u8)>`, never `Some((1, 2))`. Anything else
+/// goes in as the value it is.
+pub enum NewtypePayload<'a> {
+    /// A struct with named fields, written as those fields: `Some(a: 1)`.
+    /// One the analyzer registered, or a standard-library type `ron` reads as
+    /// a struct of its own (`Some(secs: 1, nanos: 0)` for a `Duration`).
+    Struct(&'a TypeInfo),
+    /// A tuple, a fixed-size array or a tuple struct, written as its values in
+    /// order: `Some(1, 2)`.
+    Tuple {
+        /// The type, as a diagnostic names it.
+        name: String,
+        /// One per position, named by its index.
+        fields: Vec<FieldInfo>,
+        /// A container-level `#[serde(default)]` on a tuple struct, which lets
+        /// positions be left off the end.
+        has_default: bool,
+    },
+    /// `()` or a unit struct, written as nothing at all: `Some()`. Carries the
+    /// type's name.
+    Unit(String),
+    /// Anything else, written as the one value it is: `Some(5)`, `Run(Fast)`,
+    /// `Run([1, 2])`. A newtype struct is one of these: `ron` reads what it
+    /// holds as though it stood anywhere else, `Run(8080)` for a `Run(Port)`.
+    Value,
+    /// A type whose spelling can't be told: one the analyzer never
+    /// registered, one with a `Deserialize` of its own, a `ron::Value`.
+    Unknown,
+}
+
+/// How the parentheses of a newtype variant or an explicit `Some(..)` that
+/// hold a value of `type_name` are filled in — see [`NewtypePayload`].
+///
+/// `ron` sees through an `Option` and through the [`TRANSPARENT_WRAPPERS`] on
+/// the way: an `O(Option<Inner>)` is written `O(a: 1)` as readily as a
+/// `Run(Inner)`. Where the value written is itself `None` or `Some(..)`, that
+/// is the `Option`'s own spelling, which the caller has to look for first.
+pub fn newtype_payload<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> NewtypePayload<'a> {
+    let mut clean = normalize_type(type_name).into_owned();
+    while let Some(inner) = single_value_wrapped_type(&clean) {
+        // A type argument keeps the module path the source wrote it with.
+        clean = normalize_type(inner).into_owned();
+    }
+    if crate::rust_analyzer::is_any_value(&clean) {
+        return NewtypePayload::Unknown;
+    }
+    if let Some(elements) = tuple_element_types(&clean) {
+        if elements.is_empty() {
+            return NewtypePayload::Unit(clean);
+        }
+        let fields = elements
+            .iter()
+            .enumerate()
+            .map(|(index, element)| FieldInfo {
+                name: index.to_string(),
+                type_name: element.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        return NewtypePayload::Tuple {
+            name: clean,
+            fields,
+            has_default: false,
+        };
+    }
+    if let Some(info) = analyzer.get_type_info(&clean) {
+        if info.custom_deserialize {
+            return NewtypePayload::Unknown;
+        }
+        let Some(fields) = info.fields() else {
+            return NewtypePayload::Value;
+        };
+        if info.unit {
+            return NewtypePayload::Unit(info.written_name().to_string());
+        }
+        if info.newtype_field().is_some() {
+            return NewtypePayload::Value;
+        }
+        let fields: Vec<FieldInfo> = fields.iter().filter(|f| !f.skip).cloned().collect();
+        if !fields.is_empty() && fields.iter().all(FieldInfo::is_positional) {
+            return NewtypePayload::Tuple {
+                name: info.written_name().to_string(),
+                fields,
+                has_default: info.has_default,
+            };
+        }
+        return NewtypePayload::Struct(info);
+    }
+    if let Some(record) = super::navigation::std_record_type(&clean) {
+        return NewtypePayload::Struct(record);
+    }
+    if is_custom_type(&clean) {
+        return NewtypePayload::Unknown;
+    }
+    NewtypePayload::Value
+}
+
+/// Whether a value declared as `clean`, an already-normalized type name, is
+/// an `Option` once the [`TRANSPARENT_WRAPPERS`] around it are seen through,
+/// at whatever depth: whether `None` and `Some(..)` are spellings of it.
+pub fn is_option_through_wrappers(clean: &str) -> bool {
+    let mut current = Cow::Borrowed(clean);
+    loop {
+        if current.starts_with("Option<") {
+            return true;
+        }
+        match wrapped_type(&current, &TRANSPARENT_WRAPPERS) {
+            Some(inner) => current = Cow::Owned(normalize_type(inner).into_owned()),
+            None => return false,
+        }
+    }
 }
 
 /// Whether an already-normalized type name is one of Rust's numeric
