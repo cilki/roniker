@@ -543,6 +543,18 @@ Each encryption or decryption of one secret costs what age's scrypt work
 factor costs, about a second on the machine that encrypted it. Under
 `cfg(test)` the work factor is 1.
 
+age picks the work factor to encrypt at by timing scrypt, and an unoptimized
+scrypt is some 100 times slower: a debug build encrypts at a factor around
+seven lower than a release build on the same machine, and takes minutes over
+a secret the release build encrypted. Decryption accepts any work factor up to
+22 (about 4 GiB of scrypt memory) whichever build it is, rather than age's own
+bound of four above the factor it would encrypt at, which made a debug build
+refuse the release build's secrets outright. A factor above 22 is refused
+with an error that names it, not the passphrase. roniker's `Cargo.toml`
+builds `scrypt` and `salsa20` optimized in the `dev` profile, so its examples
+decrypt in seconds; a consumer's own `Cargo.toml` needs the same lines, since
+a dependency's profile settings don't apply to it. The README says so.
+
 `Secret` itself deserializes `Plaintext("...")` and refuses `Encrypted("...")`
 with an error that says to decrypt the document first. Its errors never quote
 the value. It serializes as `Encrypted("<redacted>")`, which doesn't load.

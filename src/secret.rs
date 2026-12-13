@@ -326,14 +326,31 @@ fn seal(plaintext: &str, passphrase: &SecretString) -> anyhow::Result<String> {
     Ok(BASE64_STANDARD.encode(file))
 }
 
+/// The highest scrypt work factor a secret is decrypted at.
+///
+/// age's own bound is four more than the factor it would encrypt at on this
+/// machine, which it measures by timing scrypt. An unoptimized scrypt is
+/// slow enough that a debug build measures a factor some seven lower than a
+/// release build of the same application on the same machine, so it refused
+/// every secret the release build had encrypted, and blamed the passphrase.
+/// A fixed bound reads a secret whichever build, or whichever machine,
+/// encrypted it. 2^22 is about 4 GiB of scrypt memory, well beyond the one
+/// second of work age encrypts with.
+const MAX_WORK_FACTOR: u8 = 22;
+
 /// Decrypts the string an `Encrypted("..")` holds.
 fn open(ciphertext: &str, passphrase: &SecretString) -> anyhow::Result<String> {
     let file = decode(ciphertext)?;
-    let identity = age::scrypt::Identity::new(passphrase.clone());
+    let mut identity = age::scrypt::Identity::new(passphrase.clone());
+    identity.set_max_work_factor(MAX_WORK_FACTOR);
     let mut reader = header(&file)?
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
-        .map_err(|e| {
-            anyhow::anyhow!("the passphrase doesn't decrypt this secret ({})", brief(e))
+        .map_err(|e| match e {
+            age::DecryptError::ExcessiveWork { required, .. } => anyhow::anyhow!(
+                "this secret is encrypted at scrypt work factor {required}, \
+                 above the {MAX_WORK_FACTOR} it is decrypted at"
+            ),
+            e => anyhow::anyhow!("the passphrase doesn't decrypt this secret ({})", brief(e)),
         })?;
     let mut plaintext = String::new();
     reader
@@ -758,6 +775,25 @@ Config(
         assert!(
             err.starts_with("line 9: the passphrase doesn't decrypt this secret"),
             "{err}"
+        );
+    }
+
+    /// A work factor past the bound is refused before scrypt runs, and is
+    /// not the passphrase's fault.
+    #[test]
+    fn a_work_factor_past_the_bound_is_not_blamed_on_the_passphrase() {
+        let encrypted = encrypt("Plaintext(\"x\")", PASSPHRASE).unwrap();
+        let file = BASE64_STANDARD.decode(&ciphertexts(&encrypted)[0]).unwrap();
+        // "age-encryption.org/v1\n-> scrypt <22 characters of salt> 1\n..."
+        let factor = "age-encryption.org/v1\n-> scrypt ".len() + 22;
+        assert_eq!(&file[factor..factor + 3], b" 1\n");
+        // The MAC no longer matches, but age stops at the work factor first.
+        let raised = [&file[..factor], b" 23\n", &file[factor + 3..]].concat();
+        let document = format!("Encrypted(\"{}\")", BASE64_STANDARD.encode(raised));
+        let err = decrypt(&document, PASSPHRASE).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "line 1: this secret is encrypted at scrypt work factor 23, above the 22 it is decrypted at"
         );
     }
 

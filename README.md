@@ -238,6 +238,19 @@ std::fs::write(path, saved)?;
 Every secret in a file shares one passphrase: `encrypt` and `reencrypt` fail if
 the passphrase doesn't decrypt the secrets already there.
 
+A secret costs about a second of scrypt to encrypt or decrypt — in a release
+build. Unoptimized, scrypt is some 100 times slower, so a debug build of your
+application takes minutes over a secret the release build encrypted. Build it
+optimized even in debug builds, in your own `Cargo.toml`:
+
+```toml
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+```
+
 Secrets are found by name, wherever they are in the file, so don't name a tuple
 struct or enum variant of your own `Plaintext` or `Encrypted`.
 
