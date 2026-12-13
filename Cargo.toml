@@ -64,12 +64,3 @@ lsp = [
 ]
 
 secrets = ["dep:age", "dep:base64"]
-
-# scrypt is what decrypting a secret costs, and unoptimized it is some 100
-# times slower: a debug build would take minutes over a secret a release build
-# encrypted.
-[profile.dev.package.scrypt]
-opt-level = 3
-
-[profile.dev.package.salsa20]
-opt-level = 3

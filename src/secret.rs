@@ -326,30 +326,16 @@ fn seal(plaintext: &str, passphrase: &SecretString) -> anyhow::Result<String> {
     Ok(BASE64_STANDARD.encode(file))
 }
 
-/// The highest scrypt work factor a secret is decrypted at.
-///
-/// age's own bound is four more than the factor it would encrypt at on this
-/// machine, which it measures by timing scrypt. An unoptimized scrypt is
-/// slow enough that a debug build measures a factor some seven lower than a
-/// release build of the same application on the same machine, so it refused
-/// every secret the release build had encrypted, and blamed the passphrase.
-/// A fixed bound reads a secret whichever build, or whichever machine,
-/// encrypted it. 2^22 is about 4 GiB of scrypt memory, well beyond the one
-/// second of work age encrypts with.
-const MAX_WORK_FACTOR: u8 = 22;
-
 /// Decrypts the string an `Encrypted("..")` holds.
 fn open(ciphertext: &str, passphrase: &SecretString) -> anyhow::Result<String> {
     let file = decode(ciphertext)?;
-    let mut identity = age::scrypt::Identity::new(passphrase.clone());
-    identity.set_max_work_factor(MAX_WORK_FACTOR);
+    let identity = age::scrypt::Identity::new(passphrase.clone());
     let mut reader = header(&file)?
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
         .map_err(|e| match e {
-            age::DecryptError::ExcessiveWork { required, .. } => anyhow::anyhow!(
-                "this secret is encrypted at scrypt work factor {required}, \
-                 above the {MAX_WORK_FACTOR} it is decrypted at"
-            ),
+            age::DecryptError::ExcessiveWork { required, target } => {
+                excessive_work(required, target)
+            }
             e => anyhow::anyhow!("the passphrase doesn't decrypt this secret ({})", brief(e)),
         })?;
     let mut plaintext = String::new();
@@ -357,6 +343,29 @@ fn open(ciphertext: &str, passphrase: &SecretString) -> anyhow::Result<String> {
         .read_to_string(&mut plaintext)
         .map_err(|e| anyhow::anyhow!("failed to decrypt secret: {e}"))?;
     Ok(plaintext)
+}
+
+/// The error for a secret encrypted at scrypt work factor `required`, which
+/// age refuses to decrypt on a machine where it would encrypt at `target`
+/// (more than four above it, or more than 16 times a second of work).
+///
+/// age measures `target` by timing scrypt, and an unoptimized scrypt is some
+/// 100 times slower, so a debug build refuses every secret a release build
+/// encrypted. age's own message blames nothing in particular and ours would
+/// otherwise blame the passphrase; this one says what happened instead.
+/// Decrypting across debug and release builds is not supported.
+fn excessive_work(required: u8, target: u8) -> anyhow::Error {
+    let limit = target.saturating_add(4);
+    let cause = if cfg!(debug_assertions) {
+        "it was most likely encrypted by a release build, which this debug build \
+         can't decrypt: use a release build"
+    } else {
+        "it was encrypted on a much faster machine"
+    };
+    anyhow::anyhow!(
+        "this secret is encrypted at scrypt work factor {required}, above the \
+         most this build accepts ({limit}); {cause}"
+    )
 }
 
 /// The age file that `ciphertext` is the base64 of.
@@ -778,8 +787,9 @@ Config(
         );
     }
 
-    /// A work factor past the bound is refused before scrypt runs, and is
-    /// not the passphrase's fault.
+    /// A work factor past what this build accepts — a release build's secret
+    /// opened by a debug build — is refused before scrypt runs, and is not
+    /// the passphrase's fault.
     #[test]
     fn a_work_factor_past_the_bound_is_not_blamed_on_the_passphrase() {
         let encrypted = encrypt("Plaintext(\"x\")", PASSPHRASE).unwrap();
@@ -787,14 +797,26 @@ Config(
         // "age-encryption.org/v1\n-> scrypt <22 characters of salt> 1\n..."
         let factor = "age-encryption.org/v1\n-> scrypt ".len() + 22;
         assert_eq!(&file[factor..factor + 3], b" 1\n");
-        // The MAC no longer matches, but age stops at the work factor first.
-        let raised = [&file[..factor], b" 23\n", &file[factor + 3..]].concat();
+        // Far past what any machine accepts, which is four above the factor
+        // that takes it a second. The MAC no longer matches, but age stops at
+        // the work factor first.
+        let raised = [&file[..factor], b" 40\n", &file[factor + 3..]].concat();
         let document = format!("Encrypted(\"{}\")", BASE64_STANDARD.encode(raised));
         let err = decrypt(&document, PASSPHRASE).unwrap_err().to_string();
-        assert_eq!(
-            err,
-            "line 1: this secret is encrypted at scrypt work factor 23, above the 22 it is decrypted at"
+        assert!(
+            err.starts_with(
+                "line 1: this secret is encrypted at scrypt work factor 40, \
+                 above the most this build accepts ("
+            ),
+            "{err}"
         );
+        assert!(!err.contains("passphrase"), "{err}");
+        if cfg!(debug_assertions) {
+            assert!(
+                err.ends_with("this debug build can't decrypt: use a release build"),
+                "{err}"
+            );
+        }
     }
 
     #[test]
