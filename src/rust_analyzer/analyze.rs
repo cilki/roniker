@@ -454,11 +454,15 @@ fn extract_variant(
     let rename_all = serde_attrs
         .rename_all
         .or_else(|| rename_all_fields.map(str::to_string));
+    let mut fields = extract_fields(&variant.fields, scope, cfg);
+    if serde_attrs.deserialize_with {
+        fields = vec![read_with(fields)];
+    }
     EnumVariant {
         // A raw identifier (`r#Type`) is the name without its `r#` to serde,
         // and so to RON: the prefix only gets a keyword past the Rust parser.
         name: variant.ident.unraw().to_string(),
-        fields: extract_fields(&variant.fields, scope, cfg),
+        fields,
         docs: extract_docs(&variant.attrs),
         line: Some(start.line),
         column: Some(start.column),
@@ -466,6 +470,40 @@ fn extract_variant(
         other: serde_attrs.other,
         rename_all,
         parenthesized: !matches!(variant.fields, Fields::Unit),
+    }
+}
+
+/// The one field a variant carrying `#[serde(with = "...")]` or
+/// `#[serde(deserialize_with = "...")]` holds in place of `fields`, the ones
+/// it declares.
+///
+/// serde reads such a variant as a newtype variant whatever its shape: it
+/// hands the variant's content to the function, which returns the declared
+/// fields' values — the one value for a single field, a tuple of them for
+/// several, `()` for none. `unwrap_variant_newtypes` gives that function the
+/// whole of the variant's parentheses, so `Pair("1,2")` is how a `Pair(u8, u8)`
+/// read from a string is written, and even a unit variant takes parentheses.
+/// The field is marked as read by a function, so nothing written there is
+/// checked; its type is what the function returns, the best guess completion
+/// and the quick-fixes have.
+fn read_with(fields: Vec<FieldInfo>) -> FieldInfo {
+    let type_name = match fields.as_slice() {
+        [only] => only.type_name.clone(),
+        _ => {
+            let types: Vec<&str> = fields.iter().map(|f| f.type_name.as_str()).collect();
+            format!("({})", types.join(", "))
+        }
+    };
+    let docs = match fields.as_slice() {
+        [only] if only.is_positional() => only.docs.clone(),
+        _ => None,
+    };
+    FieldInfo {
+        name: "0".to_string(),
+        type_name,
+        docs,
+        deserialize_with: true,
+        ..Default::default()
     }
 }
 
@@ -2119,6 +2157,53 @@ mod tests {
         let level = level.find_field("level").unwrap();
         assert_eq!(level.rename.as_deref(), Some("lvl"));
         assert!(level.has_default);
+    }
+
+    /// A variant read through `with` or `deserialize_with` is read as a
+    /// newtype variant holding what the function returns: its one field's
+    /// type, a tuple of its fields' types, or `()`. A `serialize_with` on a
+    /// variant leaves it as declared.
+    #[test]
+    fn test_extract_deserialize_with_on_a_variant() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                #[derive(serde::Deserialize)]
+                pub enum Op {
+                    #[serde(deserialize_with = "parse")]
+                    One(u32),
+                    #[serde(with = "pair")]
+                    Two(u8, Mode),
+                    #[serde(deserialize_with = "point")]
+                    Named { x: u8, y: u8 },
+                    #[serde(deserialize_with = "nothing")]
+                    Unit,
+                    #[serde(serialize_with = "hex")]
+                    Out(u8, u8),
+                }
+                pub enum Mode { Fast }
+                "#,
+            )
+            .unwrap();
+        let info = analyzer.get_type_info("crate::Op").unwrap();
+        let TypeKind::Enum(variants) = &info.kind else {
+            panic!("an enum")
+        };
+        let held = |index: usize| {
+            let fields = &variants[index].fields;
+            assert_eq!(fields.len(), 1, "{}", variants[index].name);
+            assert!(fields[0].is_positional() && fields[0].deserialize_with);
+            assert!(!variants[index].is_unit());
+            fields[0].type_name.clone()
+        };
+        assert_eq!(held(0), "u32");
+        assert_eq!(held(1), "(u8, crate::Mode)");
+        assert_eq!(held(2), "(u8, u8)");
+        assert_eq!(held(3), "()");
+        assert_eq!(variants[4].fields.len(), 2);
+        assert!(variants[4].fields.iter().all(|f| !f.deserialize_with));
     }
 
     /// A type that isn't read by serde's derive of its declaration is marked:

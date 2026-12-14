@@ -703,8 +703,14 @@ the application will deserialize:
   [RON extensions](#ron-extensions)). Completion, hover and the quick-fixes still
   go by the declared type, which is the best guess there is and the wrong one
   wherever the function reads another shape: *Add N required fields* fills that
-  `Duration` in as `(secs: 0, nanos: 0)`. The two attributes are read on fields
-  only, not on an enum variant.
+  `Duration` in as `(secs: 0, nanos: 0)`. On an enum variant the two hand the
+  function the variant's whole content, whatever fields it declares: serde
+  reads such a variant as a newtype variant, so the analyzer registers it as
+  one, holding what the function returns — its one field's type, a tuple of
+  its fields' types, or `()`. A `Pair(u8, u8)` read from a string is written
+  `Pair("1,2")`, nothing in the parentheses is checked, and a unit variant
+  takes them too (`Nothing("x")`; the bare `Nothing` is a `type-mismatch`).
+  Hover lists that one held type in place of the declared fields.
 - serde_with's `#[serde_as(as = "...")]` and `#[serde_as(deserialize_as =
   "...")]` are read as the `with` they expand to, so a
   `#[serde_as(as = "DisplayFromStr")] port: u16` written `port: "8080"` is

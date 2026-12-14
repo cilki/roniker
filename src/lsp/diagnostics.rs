@@ -6295,6 +6295,78 @@ mod tests {
         );
     }
 
+    /// End to end from Rust source: a *variant* read through `#[serde(with)]`
+    /// or `#[serde(deserialize_with)]` hands its whole content to the function,
+    /// as a newtype variant does, whatever fields it declares — so a
+    /// `Pair(u8, u8)` parsed from a string is written `Pair("1,2")`, and even a
+    /// unit variant takes parentheses. Each of these came back as the wrong
+    /// arity, the wrong shape or a unit variant with data, on a file `ron` loads.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_custom_deserialized_variant_is_not_held_to_its_fields() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                #[derive(Deserialize)]
+                pub struct Config { pub op: Op }
+
+                #[derive(Deserialize)]
+                pub enum Op {
+                    #[serde(deserialize_with = "parse_u32")]
+                    Parsed(u32),
+                    #[serde(deserialize_with = "parse_pair")]
+                    Pair(u8, u8),
+                    #[serde(with = "point")]
+                    Point { x: u8, y: u8 },
+                    #[serde(deserialize_with = "any_string")]
+                    Nothing,
+                    #[serde(deserialize_with = "external")]
+                    External(OffsetDateTime),
+                    Plain(u32),
+                }
+                "#,
+            )
+            .unwrap();
+        let root = analyzer.get_type_info("crate::Config").expect("Config");
+
+        let errors = |op: &str| {
+            let content = format!("Config(op: {op})");
+            validate_ron_with_analyzer(&content, None, root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+        };
+
+        for op in [
+            "Parsed(\"5\")",
+            "Pair(\"1,2\")",
+            "Point(\"1,2\")",
+            "Nothing(\"x\")",
+            "External(\"2026-01-01T00:00:00Z\")",
+        ] {
+            assert_eq!(errors(op), Vec::<String>::new(), "{op}");
+        }
+        // Its declared field types need no registering: nothing is held to them.
+        assert_eq!(analyzer.validate_field_types(), Vec::new());
+
+        // `ron` still wants the parentheses the function's value goes in, and
+        // a variant without the attribute is checked as before.
+        assert_eq!(
+            errors("Nothing"),
+            vec![
+                "Variant 'Nothing' carries data and must be written with parentheses: Nothing(...)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            errors("Plain(\"5\")"),
+            vec!["Type mismatch: expected u32, got string".to_string()]
+        );
+    }
+
     /// End to end from Rust source: a type with a `Deserialize` of its own is
     /// written the way that code reads it, which its declaration says nothing
     /// about. A byte size parsed from `"10k"` is the usual one, and every
