@@ -76,6 +76,8 @@ use age::secrecy::SecretString;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+use crate::lex::{comment_end, quoted_end, raw_string_end, skip_comment_or_quoted};
+
 /// A secret value, written in the document as `Plaintext("..")` or, once the
 /// document has been through [`encrypt`], as `Encrypted("..")`.
 ///
@@ -433,7 +435,7 @@ fn sites(document: &str) -> Vec<Site> {
     let mut sites = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(end) = comment_end(bytes, i).or_else(|| quoted_end(bytes, i)) {
+        if let Some(end) = skip_comment_or_quoted(bytes, i) {
             i = end;
             continue;
         }
@@ -507,70 +509,6 @@ fn skip_trivia(bytes: &[u8], mut i: usize) -> usize {
             None => return i,
         }
     }
-}
-
-/// The index past the comment that starts at `bytes[i]`, if one does. A
-/// comment that is never closed runs to the end.
-fn comment_end(bytes: &[u8], i: usize) -> Option<usize> {
-    let rest = bytes.get(i..)?;
-    if rest.starts_with(b"//") {
-        let line = rest.iter().position(|&b| b == b'\n');
-        return Some(line.map_or(bytes.len(), |newline| i + newline + 1));
-    }
-    if !rest.starts_with(b"/*") {
-        return None;
-    }
-    // RON's block comments nest.
-    let mut depth = 1;
-    let mut j = i + 2;
-    while j < bytes.len() && depth > 0 {
-        if bytes[j..].starts_with(b"/*") {
-            depth += 1;
-            j += 2;
-        } else if bytes[j..].starts_with(b"*/") {
-            depth -= 1;
-            j += 2;
-        } else {
-            j += 1;
-        }
-    }
-    Some(j)
-}
-
-/// The index past the string or char literal that starts at `bytes[i]`, if
-/// one does; past the end of `bytes` when it is never closed.
-fn quoted_end(bytes: &[u8], i: usize) -> Option<usize> {
-    let quote = *bytes.get(i).filter(|b| matches!(b, b'"' | b'\''))?;
-    let mut j = i + 1;
-    while j < bytes.len() && bytes[j] != quote {
-        j += if bytes[j] == b'\\' { 2 } else { 1 };
-    }
-    Some(if j < bytes.len() {
-        j + 1
-    } else {
-        bytes.len() + 1
-    })
-}
-
-/// The index past the raw string whose `#`s and opening quote start at
-/// `bytes[i]`, right after its `r`, if one does and is closed.
-fn raw_string_end(bytes: &[u8], i: usize) -> Option<usize> {
-    let hashes = bytes.get(i..)?.iter().take_while(|&&b| b == b'#').count();
-    if bytes.get(i + hashes) != Some(&b'"') {
-        return None;
-    }
-    let mut j = i + hashes + 1;
-    while let Some(quote) = bytes[j..].iter().position(|&b| b == b'"') {
-        let end = j + quote + 1 + hashes;
-        if bytes
-            .get(j + quote + 1..end)
-            .is_some_and(|closing| closing.iter().all(|&b| b == b'#'))
-        {
-            return Some(end);
-        }
-        j += quote + 1;
-    }
-    None
 }
 
 #[cfg(test)]

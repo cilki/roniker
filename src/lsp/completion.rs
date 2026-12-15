@@ -413,7 +413,7 @@ fn last_significant_byte(text: &str) -> Option<u8> {
     let mut last = None;
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(end) = super::ts_utils::skip_comment_or_quoted(bytes, i) {
+        if let Some(end) = crate::lex::skip_comment_or_quoted(bytes, i) {
             if bytes[i] != b'/' {
                 last = Some(bytes[i]);
             }
@@ -457,7 +457,7 @@ pub fn with_closed_delimiters(content: &str) -> Option<String> {
     let mut open = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(end) = super::ts_utils::skip_comment_or_quoted(bytes, i) {
+        if let Some(end) = crate::lex::skip_comment_or_quoted(bytes, i) {
             // Past the end means unterminated; only a line comment ends there
             // on its own.
             if end > bytes.len() && !bytes[i..].starts_with(b"//") {
@@ -542,7 +542,7 @@ pub fn with_filled_positions(content: &str, position: Position) -> Option<(Strin
     let mut previous = (b' ', 0);
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(end) = ts_utils::skip_comment_or_quoted(bytes, i) {
+        if let Some(end) = crate::lex::skip_comment_or_quoted(bytes, i) {
             if bytes[i] != b'/' {
                 previous = (bytes[i], end);
             }
@@ -964,7 +964,7 @@ fn root_slot(content: &str, cursor: usize) -> RootSlot {
     let mut written = false;
     let mut i = 0;
     while i < cursor {
-        if let Some(end) = super::ts_utils::skip_comment_or_quoted(bytes, i) {
+        if let Some(end) = crate::lex::skip_comment_or_quoted(bytes, i) {
             // One that runs past the cursor holds it.
             if end > cursor {
                 return RootSlot::Literal;

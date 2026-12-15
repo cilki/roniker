@@ -7,6 +7,8 @@ use std::collections::HashSet;
 use tower_lsp_server::ls_types::{Position, Range};
 use tree_sitter::{Node, Parser, Point, Tree};
 
+use crate::lex::{raw_string_end, skip_comment_or_quoted};
+
 /// `content` with what the RON grammar mis-lexes rewritten, byte for byte, as
 /// something it lexes correctly, for tree-sitter to parse in its place: every
 /// raw string (`r"..."`, `r#"..."#`, ...) and byte string (`b"..."`,
@@ -129,20 +131,12 @@ pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
                     continue;
                 }
                 let body = open_quote + 1;
-                let mut close = None;
-                let mut j = body;
-                while let Some(quote) = memchr(b'"', bytes, j) {
-                    let end = quote + 1 + hashes;
-                    if bytes.len() >= end && bytes[quote + 1..end].iter().all(|&b| b == b'#') {
-                        close = Some(quote);
-                        break;
-                    }
-                    j = quote + 1;
-                }
                 // Unterminated: everything after it is its contents, so there is
                 // nothing further to find, and nothing that masking would help.
-                let Some(close) = close else { break };
-                let end = close + 1 + hashes;
+                let Some(end) = raw_string_end(bytes, i) else {
+                    break;
+                };
+                let close = end - 1 - hashes;
 
                 let out = masked.get_or_insert_with(|| bytes.to_vec());
                 out[r] = b'"';
@@ -248,57 +242,6 @@ pub fn number_suffix(literal: &str) -> Option<&'static str> {
     NUMBER_SUFFIXES.into_iter().find(|suffix| {
         digits.len() > suffix.len() && digits.ends_with(suffix) && !(hex && suffix.starts_with('f'))
     })
-}
-
-/// The index just past the comment, string or char literal starting at
-/// `bytes[i]`, lexed the way RON lexes it, if one starts there; past
-/// `bytes.len()` when it runs to the end of `bytes` without being closed, a
-/// line comment included.
-///
-/// Raw strings are not recognised: run this over [`mask_for_grammar`]'s output
-/// to have them read as ordinary strings.
-pub fn skip_comment_or_quoted(bytes: &[u8], i: usize) -> Option<usize> {
-    let unterminated = bytes.len() + 1;
-    match bytes.get(i..)? {
-        [b'/', b'/', ..] => Some(memchr(b'\n', bytes, i).map_or(unterminated, |nl| nl + 1)),
-        [b'/', b'*', ..] => {
-            // RON's block comments nest.
-            let mut depth = 1;
-            let mut j = i + 2;
-            while j < bytes.len() {
-                if bytes[j..].starts_with(b"/*") {
-                    depth += 1;
-                    j += 2;
-                } else if bytes[j..].starts_with(b"*/") {
-                    depth -= 1;
-                    j += 2;
-                    if depth == 0 {
-                        return Some(j);
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            Some(unterminated)
-        }
-        [quote @ (b'"' | b'\''), ..] => {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j] != *quote {
-                j += if bytes[j] == b'\\' { 2 } else { 1 };
-            }
-            Some(if j < bytes.len() { j + 1 } else { unterminated })
-        }
-        _ => None,
-    }
-}
-
-/// The index of the first `needle` in `bytes` at or after `from`.
-fn memchr(needle: u8, bytes: &[u8], from: usize) -> Option<usize> {
-    bytes
-        .get(from..)?
-        .iter()
-        .position(|&b| b == needle)
-        .map(|at| from + at)
 }
 
 thread_local! {

@@ -88,6 +88,10 @@ pub fn ron_options() -> ron::Options {
     )
 }
 
+// `lsp` turns `secrets` on, so this covers both.
+#[cfg(feature = "secrets")]
+mod lex;
+
 #[cfg(feature = "lsp")]
 mod lsp;
 
