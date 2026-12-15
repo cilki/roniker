@@ -494,7 +494,14 @@ age's reader checks before it needs one:
   the passphrase at hand doesn't decrypt is not something the server can tell.
 - `Plaintext("...")` is what the application reads as it is, and the state a
   secret starts out in before it is encrypted. It gets a `plaintext-secret`
-  *warning* on the value.
+  *warning* on the value — unless `T`'s `FromStr` refuses the string, which
+  the application then fails to load: that is a `type-mismatch` instead
+  (`invalid Secret<u16>: the plaintext is not a valid u16`), checked the way
+  `FromStr` reads it, not the way `ron` reads a field of `T` (`"+80"` is a
+  `u16`, `"0x50"` is not). It is checked for the integer and float
+  primitives, `bool`, `char`, the `NonZero` family and the address types of
+  [Standard-library types](#standard-library-types); any other `T` is taken
+  on trust. Once encrypted, the plaintext can't be checked at all.
 - Anything else is a `type-mismatch`: a bare string or number
   (`expected Secret<String>, got string`), an array, a map, `()`, a bare name,
   another name in front of the parentheses, and a `Plaintext` or `Encrypted`
@@ -504,7 +511,10 @@ age's reader checks before it needs one:
   the secret.
 
 Completion after the colon offers `Plaintext("")`, and *Add N required fields*
-fills a missing secret in the same way. There is no code action that encrypts:
+fills a missing secret in the same way — or, for a `T` that refuses an empty
+string, with the first of `0`, `1`, `false` and the unspecified addresses
+(`0.0.0.0`, `::`, `0.0.0.0:0`, `[::]:0`) that it reads: `Plaintext("0")` for
+a `Secret<u16>`. There is no code action that encrypts:
 the server has no passphrase to encrypt with.
 
 A `Secret` of the consumer's own keeps its own meaning, as above.

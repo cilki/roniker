@@ -1959,6 +1959,67 @@ fn address_parser(clean: &str) -> Option<fn(&str) -> bool> {
     })
 }
 
+/// Whether `s` parses with the `FromStr` of `target` — an already-normalized
+/// type name, the `T` of a `Secret<T>` — or `None` when `target` is a type
+/// whose `FromStr` the server doesn't know: one of the consumer's own, say.
+fn from_str_accepts(target: &str, s: &str) -> Option<bool> {
+    use std::num::*;
+    macro_rules! parses {
+        ($($name:literal $(| $alias:literal)* => $ty:ty),* $(,)?) => {
+            match target {
+                $($name $(| $alias)* => return Some(s.parse::<$ty>().is_ok()),)*
+                _ => {}
+            }
+        };
+    }
+    parses! {
+        "u8" => u8, "u16" => u16, "u32" => u32, "u64" => u64, "u128" => u128,
+        "usize" => usize,
+        "i8" => i8, "i16" => i16, "i32" => i32, "i64" => i64, "i128" => i128,
+        "isize" => isize,
+        "f32" => f32, "f64" => f64, "bool" => bool, "char" => char,
+        "NonZeroU8" | "NonZero<u8>" => NonZeroU8,
+        "NonZeroU16" | "NonZero<u16>" => NonZeroU16,
+        "NonZeroU32" | "NonZero<u32>" => NonZeroU32,
+        "NonZeroU64" | "NonZero<u64>" => NonZeroU64,
+        "NonZeroU128" | "NonZero<u128>" => NonZeroU128,
+        "NonZeroUsize" | "NonZero<usize>" => NonZeroUsize,
+        "NonZeroI8" | "NonZero<i8>" => NonZeroI8,
+        "NonZeroI16" | "NonZero<i16>" => NonZeroI16,
+        "NonZeroI32" | "NonZero<i32>" => NonZeroI32,
+        "NonZeroI64" | "NonZero<i64>" => NonZeroI64,
+        "NonZeroI128" | "NonZero<i128>" => NonZeroI128,
+        "NonZeroIsize" | "NonZero<isize>" => NonZeroIsize,
+    }
+    if let Some(parse) = address_parser(target) {
+        return Some(parse(s));
+    }
+    // `String`, `PathBuf`, `OsString`: any string at all.
+    std_type(target)
+        .filter(|std| std.shape == StdShape::Text)
+        .map(|_| true)
+}
+
+/// The `T` of roniker's `Secret<T>` (`clean`, already normalized), which the
+/// plaintext is parsed into, with its own path dropped as `Secret`'s was:
+/// `u16` for `Secret<u16>`, `IpAddr` for `Secret<std::net::IpAddr>`, and
+/// `String` for the bare `Secret`.
+fn secret_plaintext_type(clean: &str) -> Cow<'_, str> {
+    normalize_type(
+        clean
+            .strip_prefix("Secret<")
+            .and_then(|rest| rest.strip_suffix('>'))
+            .unwrap_or("String"),
+    )
+}
+
+/// Whether the application reads `plaintext` as the value of the `Secret<T>`
+/// `clean`, which it parses with `T`'s `FromStr`, or `None` when `T` is a type
+/// whose `FromStr` the server doesn't know.
+pub(super) fn secret_plaintext_accepted(clean: &str, plaintext: &str) -> Option<bool> {
+    from_str_accepts(&secret_plaintext_type(clean), plaintext)
+}
+
 /// Check a value written for roniker's `Secret<T>` (`clean`, already
 /// normalized): `Plaintext("...")` or `Encrypted("...")`, whatever `T` is.
 ///
@@ -2021,6 +2082,20 @@ fn validate_secret(node: &tree_sitter::Node, content: &str, clean: &str) -> Vec<
     }
 
     if name == "Plaintext" {
+        // The application parses the plaintext into `T` with `FromStr`, so a
+        // `Plaintext("eighty")` for a `Secret<u16>` fails to load however it
+        // is written. Once encrypted it can't be told any more, so this is
+        // the one chance to catch it.
+        let plaintext = ts_utils::node_text(&value, content)
+            .and_then(|text| crate::ron_options().from_str::<String>(text).ok());
+        if let Some(plaintext) = plaintext
+            && secret_plaintext_accepted(clean, &plaintext) == Some(false)
+        {
+            return mismatch(format!(
+                "invalid {clean}: the plaintext is not a valid {}",
+                secret_plaintext_type(clean)
+            ));
+        }
         return vec![Diagnostic {
             range: first_line_range(node, content),
             severity: Some(DiagnosticSeverity::WARNING),
@@ -8103,6 +8178,59 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh";
                         if code == codes::PLAINTEXT_SECRET
                             && message.contains("plaintext")
                             && !message.contains("hunter2")
+                ),
+                "{literal} for {type_name} should be one plaintext warning, got {found:?}"
+            );
+        }
+    }
+
+    /// The application parses a plaintext into `T` with `FromStr`, so one
+    /// that doesn't parse never loads. Once encrypted that can't be told, so
+    /// it is reported while it is in plaintext, without quoting it.
+    #[test]
+    fn test_plaintext_secret_that_does_not_parse_is_a_type_mismatch() {
+        for (type_name, plaintext) in [
+            ("Secret<u16>", "hunter2"),
+            ("Secret<u16>", ""),
+            ("Secret<u16>", "70000"),
+            ("roniker::Secret<u16>", "0x50"),
+            ("Secret<std::num::NonZeroU8>", "0"),
+            ("Secret<NonZero<u32>>", "0"),
+            ("Secret<bool>", "yes"),
+            ("Secret<char>", "ab"),
+            ("Secret<f64>", "one"),
+            ("Secret<std::net::IpAddr>", "10.0.0.1:80"),
+            ("Option<Secret<SocketAddr>>", "10.0.0.1"),
+        ] {
+            let literal = format!("Plaintext({plaintext:?})");
+            let found = secret_diagnostics(type_name, &literal);
+            assert!(
+                matches!(
+                    found.as_slice(),
+                    [(code, DiagnosticSeverity::ERROR, message)]
+                        if code == codes::TYPE_MISMATCH
+                            && message.contains("the plaintext is not a valid")
+                            && (plaintext.is_empty() || !message.contains(plaintext))
+                ),
+                "{literal} for {type_name} should be one type mismatch, got {found:?}"
+            );
+        }
+
+        // What `FromStr` reads, which is not what `ron` reads for a field of
+        // the type: a sign, `inf`, an unescaped string.
+        for (type_name, literal) in [
+            ("Secret<u16>", r#"Plaintext("+80")"#),
+            ("Secret<u16>", r#"Plaintext("\u{38}0")"#),
+            ("Secret<f32>", r#"Plaintext("inf")"#),
+            ("Secret<std::net::SocketAddr>", r#"Plaintext(r"[::1]:80")"#),
+            // A `T` the server knows no `FromStr` of is not judged at all.
+            ("Secret<Url>", r#"Plaintext("not a url")"#),
+        ] {
+            let found = secret_diagnostics(type_name, literal);
+            assert!(
+                matches!(
+                    found.as_slice(),
+                    [(code, DiagnosticSeverity::WARNING, _)] if code == codes::PLAINTEXT_SECRET
                 ),
                 "{literal} for {type_name} should be one plaintext warning, got {found:?}"
             );

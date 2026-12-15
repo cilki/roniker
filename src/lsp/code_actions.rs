@@ -1016,6 +1016,25 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
     // Asked only once the analyzer has been, so a workspace type sharing a name
     // with one of them keeps its own constructor.
     let unresolved = || match crate::rust_analyzer::std_type(&clean) {
+        // `Plaintext("")` is no `Secret<u16>`: its `FromStr` reads none of an
+        // empty string, so the first stock plaintext it does read.
+        Some(std) if std.shape == crate::rust_analyzer::StdShape::Secret => {
+            const STOCK: [&str; 8] = [
+                "",
+                "0",
+                "1",
+                "false",
+                "0.0.0.0",
+                "::",
+                "0.0.0.0:0",
+                "[::]:0",
+            ];
+            let accepted = |plaintext: &&str| {
+                super::diagnostics::secret_plaintext_accepted(&clean, plaintext) != Some(false)
+            };
+            let plaintext = STOCK.into_iter().find(accepted).unwrap_or_default();
+            format!("Plaintext(\"{plaintext}\")")
+        }
         Some(std) => std.placeholder.to_string(),
         None => opaque(),
     };
@@ -1246,8 +1265,17 @@ mod tests {
         assert_eq!(default_value("std::vec::Vec<String>"), "[]");
         assert_eq!(default_value("std::option::Option<u64>"), "None");
         assert_eq!(default_value("std::string::String"), "\"\"");
-        // A secret is filled in as the plaintext to encrypt, not as `Secret()`.
-        assert_eq!(default_value("roniker::Secret<u16>"), "Plaintext(\"\")");
+        // A secret is filled in as the plaintext to encrypt, not as `Secret()`,
+        // and as one its type's `FromStr` reads: an empty string is no `u16`.
+        assert_eq!(default_value("roniker::Secret"), "Plaintext(\"\")");
+        assert_eq!(default_value("roniker::Secret<u16>"), "Plaintext(\"0\")");
+        assert_eq!(default_value("Secret<NonZero<u8>>"), "Plaintext(\"1\")");
+        assert_eq!(default_value("Secret<bool>"), "Plaintext(\"false\")");
+        assert_eq!(
+            default_value("Secret<std::net::SocketAddr>"),
+            "Plaintext(\"0.0.0.0:0\")"
+        );
+        assert_eq!(default_value("Secret<Ipv6Addr>"), "Plaintext(\"::\")");
         // A smart pointer is seen through to the type it wraps, qualified or
         // not.
         assert_eq!(default_value("std::boxed::Box<Server>"), "Server()");
