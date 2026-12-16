@@ -5050,6 +5050,182 @@ mod tests {
         }
     }
 
+    /// A container is written the same whatever it is declared through: a
+    /// newtype struct is the value it holds (`unwrap_newtypes`), so a
+    /// `Modes(Vec<Mode>)` is `[Fast]`, and an `Option` takes the bare value
+    /// (`implicit_some`), so an `Option<Vec<Mode>>` is `[Fast]` as readily as
+    /// `Some([Fast])`. Completion followed the cursor into the brackets and
+    /// then asked the newtype, or the `Option`, for its element type: there
+    /// is none, so every type in the workspace was offered where a `Mode`
+    /// belongs, a tuple's positions were offered the whole field again, and a
+    /// bare variant written there had no hover. A struct written as a value
+    /// of a map behind a newtype resolved to nothing at all.
+    #[tokio::test]
+    async fn completes_and_hovers_inside_a_container_behind_a_newtype_or_an_option() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let newtype = |name: &str, held: &str| TypeInfo {
+            name: name.to_string(),
+            kind: TypeKind::Struct(vec![field("0", held)]),
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::with_root_type("crate::Config");
+        analyzer.add_type(TypeInfo {
+            name: "crate::Server".to_string(),
+            kind: TypeKind::Struct(vec![
+                FieldInfo {
+                    docs: Some("Where to connect".to_string()),
+                    ..field("host", "String")
+                },
+                field("port", "u16"),
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::Mode".to_string(),
+            kind: TypeKind::Enum(vec![
+                EnumVariant {
+                    name: "Fast".to_string(),
+                    docs: Some("No checks".to_string()),
+                    ..Default::default()
+                },
+                EnumVariant {
+                    name: "Slow".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(newtype("crate::Modes", "Vec<Mode>"));
+        analyzer.add_type(newtype("crate::Servers", "HashMap<String, Server>"));
+        analyzer.add_type(newtype("crate::ByServer", "BTreeMap<Server, Mode>"));
+        analyzer.add_type(newtype("crate::Route", "(u8, Mode)"));
+        analyzer.add_type(newtype("crate::Fallback", "Option<Mode>"));
+        // A newtype of a newtype.
+        analyzer.add_type(newtype("crate::Outer", "Modes"));
+        analyzer.add_type(TypeInfo {
+            name: "crate::Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("modes", "Modes"),
+                field("servers", "Servers"),
+                field("by_server", "ByServer"),
+                field("route", "Route"),
+                field("fallback", "Fallback"),
+                field("outer", "Box<Outer>"),
+                field("lists", "Vec<Modes>"),
+                field("maybe_modes", "Option<Vec<Mode>>"),
+                field("maybe_named", "Option<HashMap<String, Mode>>"),
+                field("maybe_route", "Option<(u8, Mode)>"),
+                field("maybe_wrapped", "Option<Modes>"),
+            ]),
+            ..Default::default()
+        });
+
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+        let uri: Uri = "file:///test/behind.ron".parse().unwrap();
+        // The document with its `|` taken out, and where the `|` was.
+        let open = async |marked: &str| {
+            let (before, after) = marked.split_once('|').expect("a `|` marks the cursor");
+            let content = format!("{before}{after}");
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content));
+            TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(0, before.chars().count() as u32),
+            }
+        };
+        let labels = async |marked: &str| {
+            let response = backend
+                .completion(CompletionParams {
+                    text_document_position: open(marked).await,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                    context: None,
+                })
+                .await
+                .unwrap();
+            match response {
+                Some(CompletionResponse::Array(items)) => items,
+                Some(CompletionResponse::List(list)) => list.items,
+                None => Vec::new(),
+            }
+            .into_iter()
+            .map(|item| item.label)
+            .collect::<Vec<_>>()
+        };
+
+        let variants = vec!["Fast", "Slow"];
+        for (document, expected) in [
+            // Behind a newtype struct.
+            ("Config(modes: [|])", &variants),
+            ("Config(modes: [Fast, Sl|])", &variants),
+            ("Config(outer: [|])", &variants),
+            ("Config(lists: [[|]])", &variants),
+            ("Config(servers: {|})", &vec!["\"\""]),
+            ("Config(servers: {\"a\": |})", &vec!["Server"]),
+            ("Config(servers: {\"a\": (|)})", &vec!["host", "port"]),
+            ("Config(servers: {\"a\": (port: 1, |)})", &vec!["host"]),
+            ("Config(by_server: {|})", &vec!["Server"]),
+            ("Config(by_server: {(|): Fast})", &vec!["host", "port"]),
+            ("Config(by_server: {(host: \"a\"): |})", &variants),
+            ("Config(route: (|))", &vec!["0"]),
+            ("Config(route: (1, |))", &variants),
+            ("Config(fallback: Some(|))", &variants),
+            // Behind an `Option` written without its `Some`.
+            ("Config(maybe_modes: [|])", &variants),
+            ("Config(maybe_named: {\"a\": |})", &variants),
+            ("Config(maybe_route: (1, |))", &variants),
+            // Behind both.
+            ("Config(maybe_wrapped: [|])", &variants),
+            ("Config(maybe_wrapped: Some([|]))", &variants),
+            // The containers' own spellings are unchanged.
+            ("Config(modes: |)", &vec!["[]", "[...]"]),
+            ("Config(maybe_modes: Some(|))", &vec!["[]", "[...]"]),
+        ] {
+            assert_eq!(&labels(document).await, expected, "{document}");
+        }
+
+        let hover = async |marked: &str| {
+            let params = HoverParams {
+                text_document_position_params: open(marked).await,
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            };
+            match backend.hover(params).await.unwrap() {
+                Some(Hover {
+                    contents: HoverContents::Markup(markup),
+                    ..
+                }) => markup.value,
+                _ => String::new(),
+            }
+        };
+        for (document, expected) in [
+            ("Config(modes: [Fa|st])", "No checks"),
+            ("Config(route: (1, Fa|st))", "No checks"),
+            ("Config(by_server: {(host: \"a\"): Fa|st})", "No checks"),
+            ("Config(maybe_modes: [Fa|st])", "No checks"),
+            ("Config(maybe_named: {\"a\": Fa|st})", "No checks"),
+            ("Config(maybe_route: (1, Fa|st))", "No checks"),
+            (
+                "Config(servers: {\"a\": (h|ost: \"a\")})",
+                "Where to connect",
+            ),
+            (
+                "Config(by_server: {(h|ost: \"a\"): Fast})",
+                "Where to connect",
+            ),
+        ] {
+            let text = hover(document).await;
+            assert!(text.contains(expected), "{document}: {text:?}");
+        }
+    }
+
     #[tokio::test]
     async fn test_hover_and_completion_see_through_wrappers() {
         let mut analyzer = RustAnalyzer::with_root_type("crate::models::Feed");

@@ -84,11 +84,12 @@ impl ValueStep {
     /// The type of the value one step inside a value declared as `declared`,
     /// or `None` when `declared` is not the container the document wrote.
     fn apply(self, declared: &str, analyzer: &RustAnalyzer) -> Option<String> {
-        let clean = normalize_type(declared);
-        // A wrapper the document writes straight through holds the container.
-        if let Some(inner) = wrapped_type(&clean, &TRANSPARENT_WRAPPERS) {
-            return self.apply(inner, analyzer);
-        }
+        // What the document writes straight through holds the container: a
+        // `Box`, a newtype struct (the `[..]` of a `Tags(Vec<Tag>)`) and,
+        // for any container but its own `Some(..)`, an `Option`, which
+        // `implicit_some` has written as the bare `[..]` too.
+        let through_option = !matches!(self, ValueStep::Some(_));
+        let clean = super::navigation::written_through(declared, analyzer, through_option);
         match self {
             ValueStep::Element => array_element_type(&clean),
             ValueStep::Some(_) => extract_inner_type(&clean, "Option<"),

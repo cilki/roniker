@@ -827,7 +827,10 @@ What gets offered depends on where in the value the cursor sits:
 - Inside a container written as a field's value: what the container holds. An
   element of a `Vec` or a set (`modes: [|]` offers `Mode`'s variants), what a
   `Some(|)` wraps, and a map entry's key or value, nested as deep as the type
-  goes (`Option<Vec<Mode>>` is `Some([|])`). What a `Some(|)` wraps follows
+  goes (`Option<Vec<Mode>>` is `Some([|])`). The container is found through
+  whatever a document doesn't write around it: an `Option` written without
+  its `Some` (`[|]` for that `Option<Vec<Mode>>`), a `Box` and the like, and a
+  newtype struct (`[|]` for a `Modes(Vec<Mode>)`). What a `Some(|)` wraps follows
   [RON extensions](#ron-extensions): a struct's fields (`host`, `port` for an
   `Option<Server>`), the type of the position the cursor is at for a tuple
   (`Some(1, |)`), and nothing for a unit.

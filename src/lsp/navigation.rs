@@ -1,8 +1,8 @@
 //! Navigation through nested RON type contexts.
 use super::tree_sitter_parser::{Step, TypeContext};
 use super::type_utils::{
-    NewtypePayload, array_element_type, map_entry_types, newtype_payload, normalize_type,
-    single_value_wrapped_type, tuple_element_types,
+    NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type, map_entry_types,
+    newtype_payload, normalize_type, single_value_wrapped_type, tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
 
@@ -115,8 +115,8 @@ fn positional_value_type<'a>(
     for &step in positions {
         current = match step {
             Step::Position(position) => position_type(analyzer, &current, position)?,
-            Step::MapKey => map_half_type(&current, true)?,
-            Step::MapValue => map_half_type(&current, false)?,
+            Step::MapKey => map_half_type(analyzer, &current, true)?,
+            Step::MapValue => map_half_type(analyzer, &current, false)?,
         };
     }
     value_type_by(&current, |name| struct_value_type(analyzer, name))
@@ -124,14 +124,20 @@ fn positional_value_type<'a>(
 
 /// The declared type of the key (or, with `key` false, the value) of an entry in a
 /// map of `clean`, an already normalized type name, seen through the wrappers
-/// a map sits in — an `Option`, a `Box`, a `Vec`'s elements — but not through
-/// another map's values, which a step of their own accounts for.
-fn map_half_type(clean: &str, key: bool) -> Option<String> {
+/// a map sits in — an `Option`, a `Box`, a `Vec`'s elements, a newtype struct
+/// — but not through another map's values, which a step of their own accounts
+/// for.
+fn map_half_type(analyzer: &RustAnalyzer, clean: &str, key: bool) -> Option<String> {
     let mut current = clean.to_string();
     for _ in 0..MAX_WRAPPER_DEPTH {
         if let Some((key_type, value_type)) = map_entry_types(&current) {
             let half = if key { key_type } else { value_type };
             return Some(normalize_type(half).into_owned());
+        }
+        // A newtype struct is written as the map it holds (`unwrap_newtypes`).
+        if let Some(held) = newtype_held(analyzer, &current) {
+            current = normalize_type(held).into_owned();
+            continue;
         }
         // Normalized again, as in `position_type`: the
         // `std::collections::HashMap<..>` of an `Option<std::..>` keeps its
@@ -140,6 +146,41 @@ fn map_half_type(clean: &str, key: bool) -> Option<String> {
         current = normalize_type(inner).into_owned();
     }
     None
+}
+
+/// The type the one field of `clean` is declared as, when `clean` — an already
+/// normalized type name — is a registered newtype struct, which
+/// `unwrap_newtypes` has a document write as the value it holds and nothing
+/// else.
+fn newtype_held<'a>(analyzer: &'a RustAnalyzer, clean: &str) -> Option<&'a str> {
+    let held = analyzer.get_type_info(clean)?.newtype_field()?;
+    Some(&held.type_name)
+}
+
+/// The type a value declared as `type_name` is written as, normalized, once
+/// everything a document writes straight through is removed from around it:
+/// the [`TRANSPARENT_WRAPPERS`] and the registered newtype structs
+/// (`unwrap_newtypes`). A `Box<Tags>`, for a `struct Tags(Vec<Tag>)`, is
+/// written as a `Vec<Tag>`.
+///
+/// With `through_option`, an `Option` is one more of them: `implicit_some`
+/// has an `Option<Vec<Tag>>` written as the bare `[..]` as readily as
+/// `Some([..])`. That is for a value that isn't `None` or a `Some(..)`, the
+/// `Option`'s own spellings.
+///
+/// [`TRANSPARENT_WRAPPERS`]: super::type_utils::TRANSPARENT_WRAPPERS
+pub fn written_through(type_name: &str, analyzer: &RustAnalyzer, through_option: bool) -> String {
+    let mut current = normalize_type(type_name).into_owned();
+    for _ in 0..MAX_WRAPPER_DEPTH {
+        let inner = newtype_held(analyzer, &current)
+            .or_else(|| wrapped_type(&current, &TRANSPARENT_WRAPPERS))
+            .or_else(|| extract_inner_type(&current, "Option<").filter(|_| through_option));
+        match inner {
+            Some(inner) => current = normalize_type(inner).into_owned(),
+            None => break,
+        }
+    }
+    current
 }
 
 /// The declared type of `position` in a value of `clean`, an already
@@ -579,6 +620,39 @@ mod tests {
                 "{document}"
             );
         }
+    }
+
+    /// A newtype struct holding itself through nothing a document writes — a
+    /// `Chain(Option<Box<Chain>>)` — is followed a bounded number of times,
+    /// not forever.
+    #[test]
+    fn test_written_through_a_self_referential_newtype_terminates() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                "pub struct Chain(Option<Box<Chain>>); pub struct Tags(Vec<String>);",
+            )
+            .unwrap();
+        // Whichever link the walk stops on, it stops.
+        assert!(written_through("Chain", &analyzer, true).contains("Chain"));
+        assert_eq!(
+            written_through("Chain", &analyzer, false),
+            "Option<Box<crate::Chain>>"
+        );
+
+        assert_eq!(
+            written_through("Box<Tags>", &analyzer, false),
+            "Vec<String>"
+        );
+        assert_eq!(
+            written_through("Option<std::boxed::Box<Tags>>", &analyzer, false),
+            "Option<std::boxed::Box<Tags>>"
+        );
+        assert_eq!(
+            written_through("Option<std::boxed::Box<Tags>>", &analyzer, true),
+            "Vec<String>"
+        );
     }
 
     /// Only the outermost name of a declared type loses its module path when
