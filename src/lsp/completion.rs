@@ -2,7 +2,7 @@ use super::tree_sitter_parser;
 use super::type_utils::{
     MAP_WRAPPERS, NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type,
     is_number_type, is_wrapped_by, map_entry_types, missing_fields, newtype_payload,
-    normalize_type, ron_identifier, short_name, tuple_element_types, wrapped_type,
+    normalize_type, ron_identifier, tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{
     EnumVariant, FieldInfo, RustAnalyzer, StdShape, TypeInfo, TypeKind, std_type,
@@ -1031,12 +1031,13 @@ fn root_slot(content: &str, cursor: usize) -> RootSlot {
     RootSlot::Name { parenthesized }
 }
 
-/// Get all types from the workspace as completion items
+/// The values of every type in the workspace: a struct's snippet, an enum's
+/// variants — an enum's own name is never written.
 fn get_all_workspace_types(analyzer: &RustAnalyzer) -> Vec<CompletionItem> {
     analyzer
         .get_all_types()
         .into_iter()
-        .map(create_type_completion)
+        .flat_map(|info| workspace_type_completions(info, analyzer))
         .collect()
 }
 
@@ -1266,7 +1267,7 @@ fn workspace_type_completions(
 ) -> Vec<CompletionItem> {
     match &type_info.kind {
         TypeKind::Enum(variants) => variant_completions(type_info, variants, analyzer),
-        TypeKind::Struct(_) => vec![create_type_completion(type_info)],
+        TypeKind::Struct(_) => vec![struct_completion(type_info, analyzer)],
     }
 }
 
@@ -1287,61 +1288,36 @@ fn generate_type_completions_by_type(
         .unwrap_or_default()
 }
 
-/// Create a completion item for a type (struct or enum)
-fn create_type_completion(type_info: &TypeInfo) -> CompletionItem {
-    let type_name = short_name(&type_info.name);
+/// The completion offering a whole value of the struct `type_info`: its name
+/// with every field serde reads laid out, under the names it reads them by,
+/// a `flatten`ed field as the fields it brings in.
+fn struct_completion(type_info: &TypeInfo, analyzer: &RustAnalyzer) -> CompletionItem {
+    // Written, and so offered, under its serde name: a struct renamed `Win` is
+    // `Win(..)`, and `ron` refuses `Window(..)`.
+    let type_name = type_info.written_name();
+    let fields = analyzer.effective_fields(type_info);
+    let fields: Vec<_> = fields.iter().map(|(n, f)| (n, f)).collect();
 
-    match &type_info.kind {
-        TypeKind::Struct(fields) => {
-            // Written, and so offered, under its serde name: a struct renamed
-            // `Win` is `Win(..)`, and `ron` refuses `Window(..)`.
-            let type_name = type_info.written_name();
-            let fields: Vec<_> = fields.iter().filter(|f| !f.skip).collect();
+    let snippet = if type_info.unit {
+        // `Marker` is a whole unit struct, and `Marker()` is one `ron` refuses.
+        ron_identifier(type_name).into_owned()
+    } else if fields.is_empty() {
+        format!("{}()", ron_identifier(type_name))
+    } else {
+        parenthesized_snippet(type_name, &fields)
+    };
 
-            let snippet = if type_info.unit {
-                // `Marker` is a whole unit struct, and `Marker()` is one `ron`
-                // refuses.
-                ron_identifier(type_name).into_owned()
-            } else if fields.is_empty() {
-                format!("{}()", ron_identifier(type_name))
-            } else {
-                // Under the names serde reads.
-                let rename_all = type_info.rename_all.as_deref();
-                let fields: Vec<_> = fields
-                    .iter()
-                    .map(|f| (f.serialized_name(rename_all), *f))
-                    .collect();
-                parenthesized_snippet(type_name, &fields)
-            };
-
-            CompletionItem {
-                label: type_name.to_string(),
-                kind: Some(CompletionItemKind::STRUCT),
-                detail: Some(format!("struct {}", type_info.name)),
-                documentation: type_info
-                    .docs
-                    .as_ref()
-                    .map(|docs| markdown_docs(docs.clone())),
-                insert_text: Some(snippet),
-                insert_text_format: Some(InsertTextFormat::SNIPPET),
-                ..Default::default()
-            }
-        }
-        TypeKind::Enum(_variants) => {
-            // For enums, just provide the type name - variants will be suggested separately
-            CompletionItem {
-                label: type_name.to_string(),
-                kind: Some(CompletionItemKind::ENUM),
-                detail: Some(format!("enum {}", type_info.name)),
-                documentation: type_info
-                    .docs
-                    .as_ref()
-                    .map(|docs| markdown_docs(docs.clone())),
-                insert_text: Some(format!("{}($0)", type_name)),
-                insert_text_format: Some(InsertTextFormat::SNIPPET),
-                ..Default::default()
-            }
-        }
+    CompletionItem {
+        label: type_name.to_string(),
+        kind: Some(CompletionItemKind::STRUCT),
+        detail: Some(format!("struct {}", type_info.name)),
+        documentation: type_info
+            .docs
+            .as_ref()
+            .map(|docs| markdown_docs(docs.clone())),
+        insert_text: Some(snippet),
+        insert_text_format: Some(InsertTextFormat::SNIPPET),
+        ..Default::default()
     }
 }
 
@@ -2594,8 +2570,9 @@ mod tests {
             ("HashMap<String, Limits>", vec!["{}", "{...}"]),
             ("Option<Limits>", vec!["Some(Limits)", "None"]),
             ("Option<Box<Mode>>", vec!["Some(Fast)", "None"]),
-            // The fallback: every registered type.
-            ("Unregistered", vec!["Config", "Limits", "Mode"]),
+            // The fallback: a value of every registered type. An enum's is
+            // one of its variants; `Mode(..)` is no value `ron` reads.
+            ("Unregistered", vec!["Config", "Limits", "Fast"]),
         ] {
             let root = TypeInfo {
                 name: "Config".to_string(),
@@ -2632,11 +2609,14 @@ mod tests {
             ..Default::default()
         };
         let snippet = |fields: Vec<FieldInfo>| {
-            create_type_completion(&TypeInfo {
-                name: "crate::Point".to_string(),
-                kind: TypeKind::Struct(fields),
-                ..Default::default()
-            })
+            struct_completion(
+                &TypeInfo {
+                    name: "crate::Point".to_string(),
+                    kind: TypeKind::Struct(fields),
+                    ..Default::default()
+                },
+                &RustAnalyzer::new(),
+            )
             .insert_text
             .unwrap()
         };
@@ -2664,12 +2644,15 @@ mod tests {
     #[test]
     fn test_unit_struct_completed_as_its_bare_name() {
         let snippet = |unit: bool| {
-            create_type_completion(&TypeInfo {
-                name: "crate::Marker".to_string(),
-                kind: TypeKind::Struct(Vec::new()),
-                unit,
-                ..Default::default()
-            })
+            struct_completion(
+                &TypeInfo {
+                    name: "crate::Marker".to_string(),
+                    kind: TypeKind::Struct(Vec::new()),
+                    unit,
+                    ..Default::default()
+                },
+                &RustAnalyzer::new(),
+            )
             .insert_text
             .unwrap()
         };
@@ -2682,19 +2665,76 @@ mod tests {
     /// inserted for a `Window` renamed `Win`.
     #[test]
     fn test_renamed_struct_completed_under_its_serde_name() {
-        let item = create_type_completion(&TypeInfo {
-            name: "crate::Window".to_string(),
-            kind: TypeKind::Struct(vec![FieldInfo {
-                name: "w".to_string(),
-                type_name: "u32".to_string(),
+        let item = struct_completion(
+            &TypeInfo {
+                name: "crate::Window".to_string(),
+                kind: TypeKind::Struct(vec![FieldInfo {
+                    name: "w".to_string(),
+                    type_name: "u32".to_string(),
+                    ..Default::default()
+                }]),
+                rename: Some("Win".to_string()),
                 ..Default::default()
-            }]),
-            rename: Some("Win".to_string()),
-            ..Default::default()
-        });
+            },
+            &RustAnalyzer::new(),
+        );
         assert_eq!(item.label, "Win");
         assert_eq!(item.insert_text.as_deref(), Some("Win(\n    w: ${1},\n)"));
         assert_eq!(item.detail.as_deref(), Some("struct crate::Window"));
+    }
+
+    /// A struct's snippet lays out the fields serde reads: a `flatten`ed one
+    /// as the fields it brings in. It used to lay out `common: ${1}`, which
+    /// serde ignores and the server reports as an `unknown-field`, and leave
+    /// out `name`, which is then missing.
+    #[test]
+    fn test_struct_snippet_lays_out_flattened_fields() {
+        let field = |name: &str, type_name: &str, flatten: bool| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            flatten,
+            ..Default::default()
+        };
+        let common = TypeInfo {
+            name: "Common".to_string(),
+            kind: TypeKind::Struct(vec![field("name", "String", false)]),
+            ..Default::default()
+        };
+        let server = TypeInfo {
+            name: "Server".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("common", "Common", true),
+                field("port", "u16", false),
+            ]),
+            ..Default::default()
+        };
+        let root = TypeInfo {
+            name: "Config".to_string(),
+            kind: TypeKind::Struct(vec![field("server", "Server", false)]),
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::new();
+        for info in [&common, &server, &root] {
+            analyzer.add_type(info.clone());
+        }
+
+        let snippet = Some("Server(\n    name: ${1},\n    port: ${2},\n)".to_string());
+        let content = "Config(server: )";
+        let items: Vec<_> = generate_completions_for_type(
+            &crate::lsp::ts_utils::parse(content),
+            content,
+            Position::new(0, 15),
+            &root,
+            &analyzer,
+        )
+        .into_iter()
+        .map(|item| (item.label, item.insert_text))
+        .collect();
+        assert_eq!(items, vec![("Server".to_string(), snippet.clone())]);
+        assert_eq!(
+            items_at_end("", &server, &analyzer),
+            vec![("Server".to_string(), snippet)]
+        );
     }
 
     /// The "already written" filter has to be read off the same value the

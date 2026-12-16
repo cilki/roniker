@@ -845,6 +845,9 @@ What gets offered depends on where in the value the cursor sits:
   the client filters the list by; it doesn't change the list.
 - Every registered type, as a fallback, when the field's declared type yields
   none of the above — anything the build script was not given the source for.
+  Each is offered as a value of it, the way a field declared as it would be:
+  a struct as the snippet of its whole value, an enum as its variants, since
+  an enum's own name is never written.
 
 None of this waits for the closing delimiters: a document typed top to bottom,
 `AppConfig(\n    server: ServerConfig(\n        mode: |` with nothing closed
