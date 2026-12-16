@@ -115,24 +115,27 @@ fn positional_value_type<'a>(
     for &step in positions {
         current = match step {
             Step::Position(position) => position_type(analyzer, &current, position)?,
-            Step::MapKey => map_half_type(analyzer, &current, true)?,
-            Step::MapValue => map_half_type(analyzer, &current, false)?,
+            Step::MapKey => map_types(analyzer, &current)?.0,
+            Step::MapValue => map_types(analyzer, &current)?.1,
         };
     }
     value_type_by(&current, |name| struct_value_type(analyzer, name))
 }
 
-/// The declared type of the key (or, with `key` false, the value) of an entry in a
-/// map of `clean`, an already normalized type name, seen through the wrappers
-/// a map sits in — an `Option`, a `Box`, a `Vec`'s elements, a newtype struct
-/// — but not through another map's values, which a step of their own accounts
-/// for.
-fn map_half_type(analyzer: &RustAnalyzer, clean: &str, key: bool) -> Option<String> {
-    let mut current = clean.to_string();
+/// The declared types of the key and the value of an entry in the map a value
+/// of `type_name` is written as, both normalized, seen through the wrappers a
+/// map sits in — an `Option`, a `Box`, a `Vec`'s elements, a newtype struct —
+/// but not through another map's values, which a step of their own accounts
+/// for: a map nested in another's values is described by its own types, not
+/// the outer map's.
+pub fn map_types(analyzer: &RustAnalyzer, type_name: &str) -> Option<(String, String)> {
+    let mut current = normalize_type(type_name).into_owned();
     for _ in 0..MAX_WRAPPER_DEPTH {
-        if let Some((key_type, value_type)) = map_entry_types(&current) {
-            let half = if key { key_type } else { value_type };
-            return Some(normalize_type(half).into_owned());
+        if let Some((key, value)) = map_entry_types(&current) {
+            return Some((
+                normalize_type(key).into_owned(),
+                normalize_type(value).into_owned(),
+            ));
         }
         // A newtype struct is written as the map it holds (`unwrap_newtypes`).
         if let Some(held) = newtype_held(analyzer, &current) {

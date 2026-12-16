@@ -388,7 +388,9 @@ and without a word about what is inside, which `ron` never reads.
 - *Make struct name explicit: Configuration* and *Make field type explicit:
   server ServerConfig*, which turn `server: (host: "localhost")` into
   `server: ServerConfig(host: "localhost")`. Each title spells out what it
-  will insert. Unlike the missing-field actions these two don't descend: they
+  will insert, which for a field declared as a newtype struct is the name of
+  the struct it holds: `Inner` for a `Wrap(Inner)`, as `ron` refuses
+  `Wrap(..)`. Unlike the missing-field actions these two don't descend: they
   reach the root value and its own fields only, so an unnamed struct nested
   deeper gets neither, and a document whose root value is an enum variant gets
   neither at all

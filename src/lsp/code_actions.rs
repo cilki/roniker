@@ -220,30 +220,6 @@ fn generate_missing_field_actions(
 /// comes anywhere near this.
 const MAX_NESTING: usize = 32;
 
-/// The declared key and value types of the map a value of `declared_type` is
-/// written as, seen through the wrappers the walk carries a map's type
-/// through: the `Option` of a `Some({..})`, a `Box`, or the `Vec` whose
-/// elements are maps. Not through a map's values — the walk hands each value
-/// the type of its own, so a map nested in another's values is described by
-/// its own types, not the outer map's.
-fn map_types(declared_type: &str) -> Option<(String, String)> {
-    use super::type_utils::{
-        ARRAY_WRAPPERS, map_entry_types, normalize_type, single_value_wrapped_type, wrapped_type,
-    };
-
-    let mut current = normalize_type(declared_type).into_owned();
-    for _ in 0..MAX_NESTING {
-        if let Some((key, value)) = map_entry_types(&current) {
-            return Some((key.to_string(), value.to_string()));
-        }
-        let inner = single_value_wrapped_type(&current)
-            .or_else(|| wrapped_type(&current, &ARRAY_WRAPPERS))?;
-        // A type argument keeps the module path the source wrote it with.
-        current = normalize_type(inner).into_owned();
-    }
-    None
-}
-
 /// The nested walk's immutable context: everything it needs that doesn't change
 /// as it descends.
 struct NestedWalk<'a> {
@@ -361,7 +337,10 @@ impl<'a> NestedWalk<'a> {
         // missing from either, and without this the quick-fix for it never
         // showed up.
         if value.kind() == "map" {
-            let entry_types = map_types(declared_type);
+            // The map's own types, through the wrappers the walk carried
+            // `declared_type` through to get here: the `Option` of a
+            // `Some({..})`, or the `Vec` whose elements are maps.
+            let entry_types = super::navigation::map_types(self.analyzer, declared_type);
             for (key, entry) in ts_utils::map_entries(value) {
                 let key_text = ts_utils::node_text(&key, self.content).unwrap_or("?");
                 if let Some((key_type, _)) = &entry_types
@@ -704,22 +683,17 @@ fn generate_explicit_type_actions(
 }
 
 /// The name a RON document spells a struct value of `type_name` by: the last
-/// path segment of the type the field holds once the `Option` and the smart
-/// pointers RON writes straight through are peeled off, without its generic
-/// arguments. `Option<crate::models::Author>` is written `Author(..)`, unless
-/// `Author` carries a container `#[serde(rename)]`, whose name it is written
-/// by instead.
+/// path segment of the type the field holds once the `Option`, the smart
+/// pointers and the newtype structs RON writes straight through are peeled
+/// off, without its generic arguments. `Option<crate::models::Author>` is
+/// written `Author(..)`, unless `Author` carries a container
+/// `#[serde(rename)]`, whose name it is written by instead.
 fn written_type_name(type_name: &str, analyzer: &RustAnalyzer) -> String {
-    use super::type_utils::{normalize_type, short_name, single_value_wrapped_type};
-
-    let mut clean = normalize_type(type_name).into_owned();
-    while let Some(inner) = single_value_wrapped_type(&clean) {
-        clean = normalize_type(inner).into_owned();
-    }
+    let clean = super::navigation::written_through(type_name, analyzer, true);
     let head = clean.split('<').next().unwrap_or(&clean);
     match analyzer.get_type_info(head) {
         Some(info) => info.written_name().to_string(),
-        None => short_name(head).to_string(),
+        None => super::type_utils::short_name(head).to_string(),
     }
 }
 
@@ -1851,6 +1825,57 @@ mod tests {
         }
     }
 
+    /// A newtype struct is written as the value it holds and nothing else
+    /// (`unwrap_newtypes`), so the name that goes in front of a struct written
+    /// for one is the held struct's. Naming the newtype itself turned a clean
+    /// `author: (id: 1)` into an `author: Wrapped(id: 1)` that `ron` refuses.
+    #[test]
+    fn test_explicit_field_type_names_what_a_newtype_struct_holds() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "crate::models::Author".to_string(),
+            kind: TypeKind::Struct(vec![field("id", "u32")]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::models::Wrapped".to_string(),
+            kind: TypeKind::Struct(vec![field("0", "Box<Author>")]),
+            ..Default::default()
+        });
+        let root = owning(field("author", "Option<Wrapped>"));
+        let content = "(author: (id: 1))";
+        let url = "file:///test.ron".parse::<Uri>().unwrap();
+
+        let named: Vec<_> =
+            generate_explicit_type_actions(&parse(content), content, &root, &url, &analyzer)
+                .into_iter()
+                .filter_map(|action| match action {
+                    CodeActionOrCommand::CodeAction(action) => {
+                        let edits = &action.edit?.changes?[&url];
+                        Some((action.title, apply(content, edits)))
+                    }
+                    _ => None,
+                })
+                .filter(|(title, _)| title.starts_with("Make field type explicit"))
+                .collect();
+        assert_eq!(
+            named,
+            [(
+                "Make field type explicit: author Author".to_string(),
+                "(author: Author(id: 1))".to_string()
+            )]
+        );
+        let (_, document) = &named[0];
+        let reported =
+            super::super::diagnostics::validate_ron_with_analyzer(document, None, &root, &analyzer);
+        assert!(reported.is_empty(), "{reported:?}");
+    }
+
     /// A field written under one of its `#[serde(alias)]` names is the same
     /// field the validator accepts it as, so its value is offered the type
     /// name all the same.
@@ -2741,6 +2766,58 @@ mod tests {
                 (
                     "Add 1 required field to all[0][key Tls()]".to_string(),
                     "Cfg(pins: Some({(): 1}), all: [{Tls(cert: \"\"): 2}])".to_string(),
+                ),
+            ]
+        );
+    }
+
+    /// A map is found through everything a document writes it straight
+    /// through, by the one walk hover and completion find it with: a newtype
+    /// struct is written as the map it holds (`unwrap_newtypes`), and a slice
+    /// as an array of them. The walk here had a copy of that loop which knew
+    /// neither, so the keys of both maps got the validator's
+    /// `missing-required-field` and no quick-fix.
+    #[test]
+    fn test_nested_struct_walk_finds_map_keys_behind_a_newtype_struct_and_a_slice() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let (_, mut analyzer) = nested_struct_fixture();
+        analyzer.add_type(TypeInfo {
+            name: "Pins".to_string(),
+            kind: TypeKind::Struct(vec![field("0", "BTreeMap<Tls, u8>")]),
+            ..Default::default()
+        });
+        let root = TypeInfo {
+            name: "Cfg".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("pins", "Pins"),
+                field("all", "Box<[HashMap<Tls, u8>]>"),
+            ]),
+            ..Default::default()
+        };
+        let content = "Cfg(pins: {(): 1}, all: [{Tls(): 2}])";
+
+        // The validator asks for both keys' fields.
+        let reported: Vec<_> =
+            super::super::diagnostics::validate_ron_with_analyzer(content, None, &root, &analyzer)
+                .into_iter()
+                .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|diagnostic| diagnostic.message)
+                .collect();
+        assert_eq!(reported, ["Required fields: cert"; 2]);
+        assert_eq!(
+            missing_field_actions(content, &root, &analyzer),
+            vec![
+                (
+                    "Add 1 required field to pins[key ()]".to_string(),
+                    "Cfg(pins: {(cert: \"\"): 1}, all: [{Tls(): 2}])".to_string(),
+                ),
+                (
+                    "Add 1 required field to all[0][key Tls()]".to_string(),
+                    "Cfg(pins: {(): 1}, all: [{Tls(cert: \"\"): 2}])".to_string(),
                 ),
             ]
         );
