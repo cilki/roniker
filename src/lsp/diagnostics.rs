@@ -499,6 +499,10 @@ fn validate_typed_value(
 /// float field, but `ron` parses a float's digits as a float, stops at the
 /// `x` and refuses the document with "Expected comma".
 ///
+/// A byte literal, `b'a'`, is a `u8` the same way: `ron` reads it as an
+/// integer already typed `u8`, and refuses it for an `i8` or a `u32` just as
+/// it refuses `97u8`.
+///
 /// `None` for a literal spelled in a way the declared type reads, and for a
 /// declared type that is no number, which the checks after this one report by
 /// shape.
@@ -507,18 +511,26 @@ fn number_suffix_mismatch(
     content: &str,
     declared_type: &str,
 ) -> Option<String> {
-    if !matches!(node.kind(), "integer" | "float") {
-        return None;
-    }
     let text = super::ts_utils::node_text(node, content)?;
+    let suffix = match node.kind() {
+        "integer" | "float" => super::ts_utils::number_suffix(text),
+        "char" if is_byte_literal(text) => Some("u8"),
+        _ => return None,
+    };
     let declared = normalize_type(declared_type);
-    let Some(suffix) = super::ts_utils::number_suffix(text) else {
+    let Some(suffix) = suffix else {
         return (has_radix_prefix(text) && matches!(declared.as_ref(), "f32" | "f64"))
             .then(|| format!("expected {declared}, got {text}, which reads only as an integer"));
     };
     let required = required_number_suffix(&declared)?;
     (suffix != required)
         .then(|| format!("expected {declared}, got {text}, which reads only as {suffix}"))
+}
+
+/// Whether the `char` node's text `text` is a byte literal, `b'a'`, which the
+/// grammar reads as a char but `ron` reads as a `u8` and nothing else.
+fn is_byte_literal(text: &str) -> bool {
+    text.starts_with("b'")
 }
 
 /// Whether the number literal `text` is written in hexadecimal, octal or
@@ -621,7 +633,12 @@ fn tree_satisfies(node: &tree_sitter::Node, content: &str, declared: &str) -> bo
     }
 
     match (node.kind(), declared) {
-        ("boolean", "bool") | ("char", "char") => true,
+        ("boolean", "bool") => true,
+        // The grammar reads a byte literal, `b'a'`, as a char too, but `ron`
+        // reads it only as a `u8`.
+        ("char", "char") => {
+            super::ts_utils::node_text(node, content).is_some_and(|text| !is_byte_literal(text))
+        }
         // An integer literal in a float field is fine — serde widens it — and
         // [`check_type_mismatch`] deliberately lets it through — as long as it
         // is decimal, since `ron` reads a float's digits as a float. Either way
@@ -2781,6 +2798,66 @@ mod tests {
                 .any(|m| m.contains("expected Retry, got char")),
             "'a' for Retry should be reported, got {errors:?}"
         );
+    }
+
+    /// A byte literal, `b'a'`, is a `u8` to `ron` and nothing else: it refuses
+    /// one for an `i8` ("Expected an 8-bit signed integer but found b'a'
+    /// instead"), any wider integer, a float or a char. The grammar reads it
+    /// as a char, and its value fit every integer and float, so each of those
+    /// came back clean.
+    #[test]
+    fn test_byte_literal_is_only_a_u8() {
+        for (type_name, literal) in [
+            ("u8", "b'a'"),
+            ("u8", r"b'\n'"),
+            ("u8", r"b'\x41'"),
+            ("NonZeroU8", "b'a'"),
+            ("Option<u8>", "Some(b'a')"),
+            ("Vec<u8>", "[b'a', b'b']"),
+        ] {
+            let errors = numeric_errors(type_name, literal);
+            assert!(
+                errors.is_empty(),
+                "{literal} is a valid {type_name}, got {errors:?}"
+            );
+        }
+
+        for (type_name, literal, expected) in [
+            (
+                "i8",
+                "b'a'",
+                "expected i8, got b'a', which reads only as u8",
+            ),
+            (
+                "u16",
+                "b'a'",
+                "expected u16, got b'a', which reads only as u8",
+            ),
+            (
+                "usize",
+                "b'a'",
+                "expected usize, got b'a', which reads only as u8",
+            ),
+            (
+                "f32",
+                "b'a'",
+                "expected f32, got b'a', which reads only as u8",
+            ),
+            ("char", "b'a'", "expected char, got number"),
+            ("Option<char>", "Some(b'a')", "expected char, got number"),
+            ("Vec<u16>", "[1, b'a']", "expected u16, got b'a'"),
+            (
+                "HashMap<i32, String>",
+                r#"{b'a': "x"}"#,
+                "expected i32, got b'a'",
+            ),
+        ] {
+            let errors = numeric_errors(type_name, literal);
+            assert!(
+                errors.iter().any(|m| m.contains(expected)),
+                "{literal} for {type_name} should report {expected:?}, got {errors:?}"
+            );
+        }
     }
 
     /// An array, a map or a string written where a struct or an enum belongs

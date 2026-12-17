@@ -252,7 +252,10 @@ Each error is tagged with a stable code so editors can filter them:
   the unit type `()` (`nothing: Unit`): `ron` takes only `()` there. A decimal integer literal in a
   float field is fine — serde widens it — and is not reported, but a
   hexadecimal, octal or binary one (`weight: 0x10`) is: `ron` reads a float's
-  digits as a float and stops at the `x`. A byte string (`b"..."`,
+  digits as a float and stops at the `x`. A number with a type suffix
+  (`5u8`, `1.5f64`) fits that type alone, and so does a byte literal
+  (`b'a'`), which `ron` reads as a `u8` and refuses for an `i8`, a `u16`, a
+  float or a `char` alike. A byte string (`b"..."`,
   `br"..."`) is `got byte string` for every type but a borrowed `&[u8]`,
   `Vec<u8>` and `String` included: `ron` reads one only where serde asks for
   bytes, which a field read through `serde_bytes` does, and such a field is
