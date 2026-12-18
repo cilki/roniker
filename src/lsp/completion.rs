@@ -1031,6 +1031,73 @@ fn root_slot(content: &str, cursor: usize) -> RootSlot {
     RootSlot::Name { parenthesized }
 }
 
+/// The field [`with_root_as_field`] writes the root value for. Like
+/// [`PLACEHOLDER_FIELD`] it names nothing a document could write.
+pub const ROOT_FIELD: &str = "__roniker_root__";
+
+/// `content` with its root value written as the value of [`ROOT_FIELD`] in an
+/// unnamed struct around it, and where `position` lands in it — or `None` when
+/// the cursor is past the root value or in a comment or a string, where
+/// nothing is offered.
+///
+/// This is for a root type whose fields are positional: a newtype struct, or a
+/// tuple struct. Completion finds what to offer by the field a value is
+/// written for and the containers between that field's colon and the cursor,
+/// and the root value is written for no field. A struct with named fields
+/// doesn't need one, since the cursor is always in one of its fields or among
+/// them, but a newtype struct is written as the value it holds
+/// (`unwrap_newtypes`), and a tuple struct as its values in order: the `[..]`
+/// of a `Servers(Vec<Server>)` and the `("a", ..)` of a `Route(String,
+/// Server)` hold no field at all, and nothing was offered inside them. Before
+/// the root value was typed, its own name was, `Servers(..)`, which `ron`
+/// refuses for a newtype.
+///
+/// Written for a field declared as the root type, the root value is
+/// completed as a value of that type is anywhere else in a document. The
+/// prefix goes in front of the root value, or of the cursor if that comes
+/// first; it holds no line break, so it moves only the cursor's column, and
+/// only when the cursor is on the line it went into. The closing parenthesis
+/// goes on a line of its own at the end, out of reach of a line comment.
+pub fn with_root_as_field(content: &str, position: Position) -> Option<(String, Position)> {
+    let cursor = super::ts_utils::position_to_byte_offset(content, position);
+    if matches!(
+        root_slot(content, cursor),
+        RootSlot::Past | RootSlot::Literal
+    ) {
+        return None;
+    }
+    let at = root_value_start(content).min(cursor);
+    let prefix = format!("({ROOT_FIELD}: ");
+    let wrapped = format!("{}{prefix}{}\n)", &content[..at], &content[at..]);
+    let on_its_line = !content[at..cursor].contains('\n');
+    let moved = if on_its_line { prefix.len() as u32 } else { 0 };
+    Some((
+        wrapped,
+        Position::new(position.line, position.character + moved),
+    ))
+}
+
+/// The byte offset at which the root value of `content` starts: past the
+/// whitespace, the comments and the `#![enable(..)]` header in front of it.
+/// The end of `content` when nothing else is written.
+fn root_value_start(content: &str) -> usize {
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = crate::lex::comment_end(bytes, i) {
+            i = end;
+        } else if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i..].starts_with(b"#![") {
+            // The header's brackets hold nothing but extension names.
+            i = crate::lex::memchr(b']', bytes, i).map_or(bytes.len(), |close| close + 1);
+        } else {
+            return i;
+        }
+    }
+    bytes.len()
+}
+
 /// The values of every type in the workspace: a struct's snippet, an enum's
 /// variants — an enum's own name is never written.
 fn get_all_workspace_types(analyzer: &RustAnalyzer) -> Vec<CompletionItem> {

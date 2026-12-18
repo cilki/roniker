@@ -435,6 +435,41 @@ impl LanguageServer for Backend {
             None => (doc.content.as_str(), &doc.tree),
         };
 
+        let Some(root) = self.resolve_root_type_info(content, tree) else {
+            return Ok(None);
+        };
+
+        // A root newtype or tuple struct is written as values that belong to
+        // no field, which is what completion finds its way by. It is completed
+        // from a copy that writes it as the value of a field declared as the
+        // root type, in a struct of that one field.
+        let positional_root = root.fields().is_some_and(|fields| {
+            !fields.is_empty() && fields.iter().all(|field| field.is_positional())
+        });
+        let as_field = positional_root
+            .then(|| completion::with_root_as_field(content, position))
+            .flatten()
+            .map(|(content, position)| {
+                let tree = ts_utils::parse(&content);
+                (content, tree, position)
+            });
+        let holder;
+        let (root, content, tree, position) = match &as_field {
+            Some((content, tree, position)) => {
+                holder = rust_analyzer::TypeInfo {
+                    name: completion::ROOT_FIELD.to_string(),
+                    kind: rust_analyzer::TypeKind::Struct(vec![rust_analyzer::FieldInfo {
+                        name: completion::ROOT_FIELD.to_string(),
+                        type_name: root.name.clone(),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                };
+                (&holder, content.as_str(), tree, *position)
+            }
+            None => (root, content, tree, position),
+        };
+
         // Nor does a tuple with more than one of its positions still empty,
         // which is what accepting this server's own `(...)` snippet leaves:
         // `(|, , )`. The other positions are given a value in the copy.
@@ -456,7 +491,7 @@ impl LanguageServer for Backend {
         if let Some(patched) = completion::with_open_unnamed_struct(content, position) {
             let tree = ts_utils::parse(&patched);
             if let Some(type_info) = self
-                .resolve_completion_owner_at(&patched, &tree, position)
+                .resolve_completion_owner_at(root, &patched, &tree, position)
                 .filter(|info| {
                     info.fields().is_some_and(|fields| {
                         !fields.is_empty() && !fields.iter().any(|f| f.is_positional())
@@ -487,7 +522,8 @@ impl LanguageServer for Backend {
             None => (content, tree),
         };
 
-        let Some(type_info) = self.resolve_completion_owner_at(content, tree, position) else {
+        let Some(type_info) = self.resolve_completion_owner_at(root, content, tree, position)
+        else {
             return Ok(None);
         };
         let completions = completion::generate_completions_for_type(
@@ -948,18 +984,22 @@ impl Backend {
     /// decides; the value's own type only has field names to offer, and none
     /// of them is the field being completed, so every type in the workspace
     /// used to be offered instead, an enum field's variants among them never.
-    fn resolve_completion_owner_at(
-        &self,
+    ///
+    /// `root` is the type of the document's root value, which completion may
+    /// have written as a field's value (see [`completion::with_root_as_field`]).
+    fn resolve_completion_owner_at<'a>(
+        &'a self,
+        root: &'a rust_analyzer::TypeInfo,
         content: &str,
         tree: &tree_sitter::Tree,
         position: Position,
-    ) -> Option<&rust_analyzer::TypeInfo> {
+    ) -> Option<&'a rust_analyzer::TypeInfo> {
         let mut contexts =
             tree_sitter_parser::find_type_context_at_position(tree, content, position);
         if tree_sitter_parser::on_struct_value_name(tree, content, position) {
             contexts.pop();
         }
-        self.resolve_owner_of_contexts(content, tree, &contexts)
+        navigation::navigate_type_contexts(&self.rust_analyzer, Some(root), &contexts)
     }
 
     /// The document's root type navigated through `contexts`, the nested type
@@ -5223,6 +5263,144 @@ mod tests {
         ] {
             let text = hover(document).await;
             assert!(text.contains(expected), "{document}: {text:?}");
+        }
+    }
+
+    /// A root type whose fields are positional is written as values that
+    /// belong to no field: a newtype struct as the value it holds
+    /// (`unwrap_newtypes`), a tuple struct as its values in order. Completion
+    /// finds its way by the field a value is written for, so nothing was
+    /// offered anywhere in such a root value, and before it the newtype's own
+    /// name was, `Servers(..)`, which `ron` refuses.
+    #[tokio::test]
+    async fn completes_a_root_newtype_or_tuple_struct() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let tuple_struct = |name: &str, fields: &[&str]| TypeInfo {
+            name: name.to_string(),
+            kind: TypeKind::Struct(
+                fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, held)| field(&i.to_string(), held))
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let labels = async |root: &str, marked: &str| {
+            let mut analyzer = RustAnalyzer::with_root_type(root);
+            analyzer.add_type(TypeInfo {
+                name: "crate::Server".to_string(),
+                kind: TypeKind::Struct(vec![field("host", "String"), field("port", "u16")]),
+                ..Default::default()
+            });
+            analyzer.add_type(TypeInfo {
+                name: "crate::Mode".to_string(),
+                kind: TypeKind::Enum(vec![
+                    EnumVariant {
+                        name: "Fast".to_string(),
+                        ..Default::default()
+                    },
+                    EnumVariant {
+                        name: "Slow".to_string(),
+                        fields: vec![field("level", "u8")],
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            });
+            analyzer.add_type(tuple_struct("crate::Servers", &["Vec<Server>"]));
+            analyzer.add_type(tuple_struct("crate::ByName", &["HashMap<String, Server>"]));
+            analyzer.add_type(tuple_struct("crate::Wrap", &["Server"]));
+            analyzer.add_type(tuple_struct("crate::WrapMode", &["Mode"]));
+            analyzer.add_type(tuple_struct("crate::Route", &["String", "Server"]));
+
+            let service = create_test_backend_with_analyzer(analyzer).await;
+            let backend = service.inner();
+            let uri: Uri = "file:///test/root.ron".parse().unwrap();
+            let (before, after) = marked.split_once('|').expect("a `|` marks the cursor");
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(format!("{before}{after}")));
+            let line = before.matches('\n').count() as u32;
+            let column = before.rsplit('\n').next().unwrap().chars().count() as u32;
+            let response = backend
+                .completion(CompletionParams {
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        position: Position::new(line, column),
+                    },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                    context: None,
+                })
+                .await
+                .unwrap();
+            match response {
+                Some(CompletionResponse::Array(items)) => items,
+                Some(CompletionResponse::List(list)) => list.items,
+                None => Vec::new(),
+            }
+            .into_iter()
+            .map(|item| (item.label, item.insert_text.unwrap_or_default()))
+            .collect::<Vec<_>>()
+        };
+        let names = async |root: &str, marked: &str| -> Vec<String> {
+            labels(root, marked)
+                .await
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect()
+        };
+
+        // Before the root value: the values of what the newtype holds, not
+        // the newtype's own name.
+        assert_eq!(
+            labels("Servers", "|").await,
+            [
+                ("[]".to_string(), "[]".to_string()),
+                ("[...]".to_string(), "[$0]".to_string()),
+            ]
+        );
+        assert_eq!(names("Wrap", "// the servers\n|").await, ["Server"]);
+        assert_eq!(
+            names("WrapMode", "#![enable(implicit_some)]\n|").await,
+            ["Fast", "Slow"]
+        );
+        assert_eq!(names("Wrap", "Ser|ver(host: \"a\")").await, ["Server"]);
+        // A tuple struct is written with its name or without it.
+        assert_eq!(names("Route", "|").await, ["Route"]);
+
+        let server = ["host", "port"];
+        for (root, document, expected) in [
+            ("Servers", "[|]", &["Server"][..]),
+            ("Servers", "[(host: \"a\"), |]", &["Server"]),
+            ("Servers", "[(|)]", &server),
+            (
+                "Servers",
+                "[\n    (\n        host: \"a\",\n        |",
+                &["port"],
+            ),
+            ("Servers", "/* all */ [(port: 1, |)]", &["host"]),
+            ("ByName", "{|}", &["\"\""]),
+            ("ByName", "{\"a\": |}", &["Server"]),
+            ("ByName", "{\"a\": (|)}", &server),
+            ("Wrap", "(|)", &server),
+            ("Wrap", "Server(host: \"a\", |)", &["port"]),
+            ("WrapMode", "Slow(|)", &["level"]),
+            ("Route", "(|)", &["\"\""]),
+            ("Route", "(\"a\", |)", &["Server"]),
+            ("Route", "Route(\"a\", (|))", &server),
+            // Past the root value and in a comment, still nothing.
+            ("Servers", "[] |", &[]),
+            ("Servers", "// [|\n[]", &[]),
+        ] {
+            assert_eq!(names(root, document).await, expected, "{root}: {document}");
         }
     }
 

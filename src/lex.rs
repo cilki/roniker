@@ -80,7 +80,7 @@ pub(crate) fn raw_string_end(bytes: &[u8], i: usize) -> Option<usize> {
 }
 
 /// The index of the first `needle` in `bytes` at or after `from`.
-fn memchr(needle: u8, bytes: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn memchr(needle: u8, bytes: &[u8], from: usize) -> Option<usize> {
     bytes
         .get(from..)?
         .iter()

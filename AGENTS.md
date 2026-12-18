@@ -801,7 +801,12 @@ What gets offered depends on where in the value the cursor sits:
   root type, as a snippet with every field laid out, or an enum root's
   variants. If the parentheses are already there, only the name is inserted.
   Past a complete root value nothing is offered, since `ron` accepts nothing
-  more there.
+  more there. A root newtype struct (`struct Servers(Vec<Server>)`) or tuple
+  struct (`struct Route(String, Server)`) is completed everywhere — before it
+  and inside it — as the value of a field declared as it would be: before it,
+  the values of what a newtype holds (`[]`, `[...]`), never `Servers(..)`, which
+  `ron` refuses; inside it, an element's, an entry's or a position's values and
+  a struct's fields, as in any other container.
 - In a struct's parentheses: that struct's fields, labeled with the name serde
   expects, inserted as `name: `, and documented with the field's declared type
   and doc comment. Where an enum is expected the variants are offered instead,
