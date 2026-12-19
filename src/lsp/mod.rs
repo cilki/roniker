@@ -443,30 +443,14 @@ impl LanguageServer for Backend {
         // no field, which is what completion finds its way by. It is completed
         // from a copy that writes it as the value of a field declared as the
         // root type, in a struct of that one field.
-        let positional_root = root.fields().is_some_and(|fields| {
-            !fields.is_empty() && fields.iter().all(|field| field.is_positional())
-        });
-        let as_field = positional_root
-            .then(|| completion::with_root_as_field(content, position))
-            .flatten()
-            .map(|(content, position)| {
-                let tree = ts_utils::parse(&content);
-                (content, tree, position)
-            });
-        let holder;
+        let as_field = completion::root_as_field(root, content, position);
         let (root, content, tree, position) = match &as_field {
-            Some((content, tree, position)) => {
-                holder = rust_analyzer::TypeInfo {
-                    name: completion::ROOT_FIELD.to_string(),
-                    kind: rust_analyzer::TypeKind::Struct(vec![rust_analyzer::FieldInfo {
-                        name: completion::ROOT_FIELD.to_string(),
-                        type_name: root.name.clone(),
-                        ..Default::default()
-                    }]),
-                    ..Default::default()
-                };
-                (&holder, content.as_str(), tree, *position)
-            }
+            Some(copy) => (
+                &copy.holder,
+                copy.content.as_str(),
+                &copy.tree,
+                copy.position,
+            ),
             None => (root, content, tree, position),
         };
 
@@ -899,8 +883,8 @@ impl Backend {
     }
 
     /// What the word at `position` refers to, resolved against the type that
-    /// owns the value the cursor is in, as returned by
-    /// [`Backend::resolve_owner_type_at`].
+    /// owns the value the cursor is in: the document's root type navigated
+    /// through the nested type contexts around the position.
     ///
     /// `None` when there is no identifier at `position`, or it names nothing
     /// the analyzer knows about.
@@ -912,52 +896,41 @@ impl Backend {
     ) -> Option<Symbol<'_>> {
         let word = raw_identifier_at(tree, content, position)
             .or_else(|| get_word_at_position(content, position))?;
-        if let Some(owner) = self.resolve_owner_type_at(content, tree, position) {
-            let cursor_field = tree_sitter_parser::get_field_at_position(tree, content, position);
+        let root = self.resolve_root_type_info(content, tree);
 
-            // The field the cursor is on, when the word is its name: a field of
-            // the enum variant being spelled out, or one of the type's own.
-            if cursor_field.as_deref() == Some(word) {
-                let in_variant =
-                    tree_sitter_parser::find_current_variant_context(tree, content, position)
-                        .and_then(|variant_name| owner.find_variant(&variant_name))
-                        .and_then(|variant| variant.field_written_as(word));
-                if let Some(field) =
-                    in_variant.or_else(|| self.rust_analyzer.field_written_as(owner, word))
-                {
-                    return Some(Symbol::Field { owner, field });
+        // A root newtype or tuple struct is written as values that belong to
+        // no field, and the struct values among them are none of them the
+        // root value the path below starts from: the `(host: "a")` of a
+        // `Servers(Vec<Server>)` written `[(host: "a")]` was taken for a
+        // `Servers`, which has no `host`. It is resolved from the copy
+        // completion reads, where the root value is a field's.
+        let as_field = root.and_then(|root| completion::root_as_field(root, content, position));
+        let in_document = match &as_field {
+            Some(copy) => {
+                let (tree, content, position) = (&copy.tree, copy.content.as_str(), copy.position);
+                let contexts =
+                    tree_sitter_parser::find_type_context_at_position(tree, content, position);
+                // The first context is the struct the copy wrote around the
+                // root value. With no other, the cursor is on a value written
+                // for its one field with no struct value in between: `Fast`,
+                // `[Fast]`.
+                match contexts.get(1..).unwrap_or_default() {
+                    [] => self.variant_of_value_at(&copy.holder, word, tree, content, position),
+                    below => navigation::navigate_type_contexts(
+                        &self.rust_analyzer,
+                        navigation::step_type_context(&self.rust_analyzer, &copy.holder, &below[0]),
+                        below,
+                    )
+                    .and_then(|owner| self.symbol_in(owner, word, tree, content, position)),
                 }
             }
-
-            // A variant of the enum the cursor is in — the `Detailed` of
-            // `Detailed(length: 1)`.
-            if let Some(variant) = owner.find_variant(word) {
-                return Some(Symbol::Variant { owner, variant });
+            None => {
+                let contexts =
+                    tree_sitter_parser::find_type_context_at_position(tree, content, position);
+                navigation::navigate_type_contexts(&self.rust_analyzer, root, &contexts)
+                    .and_then(|owner| self.symbol_in(owner, word, tree, content, position))
             }
-
-            // The name of the type itself.
-            if owner.name == word || owner.name.ends_with(&format!("::{}", word)) {
-                return Some(Symbol::Type(owner));
-            }
-
-            // A variant of the type the value under the cursor is declared as —
-            // the `Short` of `post_type: Short`, which `owner` is not the enum
-            // for because the value names no variant to navigate into. The
-            // value may sit inside containers the field's type declares —
-            // `mode: Some(Fast)`, `modes: [Fast]`, `pair: (1, Fast)`,
-            // `by_mode: {Fast: 1}` — or in a position of a tuple struct or a
-            // tuple variant, `Pair(1, Fast)`.
-            if let Some(value_type) =
-                completion::value_type_at(tree, content, position, owner, &self.rust_analyzer)
-                && let Some(field_type) = navigation::value_type(&self.rust_analyzer, &value_type)
-                && let Some(variant) = field_type.find_variant(word)
-            {
-                return Some(Symbol::Variant {
-                    owner: field_type,
-                    variant,
-                });
-            }
-        }
+        };
 
         // The name of a newtype variant holding a struct, the `One` of
         // `mode: One(port: 1)`: the fields in its parentheses are the held
@@ -984,12 +957,77 @@ impl Backend {
 
         // Nothing in the surrounding type accounts for the word, so it may name
         // a type outright.
-        self.rust_analyzer.get_written_type(word).map(Symbol::Type)
+        in_document.or_else(|| self.rust_analyzer.get_written_type(word).map(Symbol::Type))
+    }
+
+    /// What `word`, at `position`, refers to in a value whose fields `owner`
+    /// owns: one of its fields, one of its variants, the type itself, or a
+    /// variant of the type a value written inside it is declared as.
+    fn symbol_in<'a>(
+        &'a self,
+        owner: &'a rust_analyzer::TypeInfo,
+        word: &str,
+        tree: &tree_sitter::Tree,
+        content: &str,
+        position: Position,
+    ) -> Option<Symbol<'a>> {
+        let cursor_field = tree_sitter_parser::get_field_at_position(tree, content, position);
+
+        // The field the cursor is on, when the word is its name: a field of
+        // the enum variant being spelled out, or one of the type's own.
+        if cursor_field.as_deref() == Some(word) {
+            let in_variant =
+                tree_sitter_parser::find_current_variant_context(tree, content, position)
+                    .and_then(|variant_name| owner.find_variant(&variant_name))
+                    .and_then(|variant| variant.field_written_as(word));
+            if let Some(field) =
+                in_variant.or_else(|| self.rust_analyzer.field_written_as(owner, word))
+            {
+                return Some(Symbol::Field { owner, field });
+            }
+        }
+
+        // A variant of the enum the cursor is in — the `Detailed` of
+        // `Detailed(length: 1)`.
+        if let Some(variant) = owner.find_variant(word) {
+            return Some(Symbol::Variant { owner, variant });
+        }
+
+        // The name of the type itself.
+        if owner.name == word || owner.name.ends_with(&format!("::{}", word)) {
+            return Some(Symbol::Type(owner));
+        }
+
+        self.variant_of_value_at(owner, word, tree, content, position)
+    }
+
+    /// `word` as a variant of the type the value under the cursor is declared
+    /// as — the `Short` of `post_type: Short`, which `owner` is not the enum
+    /// for because the value names no variant to navigate into. The value may
+    /// sit inside containers the field's type declares — `mode: Some(Fast)`,
+    /// `modes: [Fast]`, `pair: (1, Fast)`, `by_mode: {Fast: 1}` — or in a
+    /// position of a tuple struct or a tuple variant, `Pair(1, Fast)`.
+    fn variant_of_value_at(
+        &self,
+        owner: &rust_analyzer::TypeInfo,
+        word: &str,
+        tree: &tree_sitter::Tree,
+        content: &str,
+        position: Position,
+    ) -> Option<Symbol<'_>> {
+        let value_type =
+            completion::value_type_at(tree, content, position, owner, &self.rust_analyzer)?;
+        let field_type = navigation::value_type(&self.rust_analyzer, &value_type)?;
+        let variant = field_type.find_variant(word)?;
+        Some(Symbol::Variant {
+            owner: field_type,
+            variant,
+        })
     }
 
     /// Resolve the TypeInfo that owns the fields at `position`: the document's
     /// root type navigated through the nested type contexts around the
-    /// position. Used by goto_definition, hover, completion and rename.
+    /// position. Used by rename.
     fn resolve_owner_type_at(
         &self,
         content: &str,
@@ -5377,14 +5415,9 @@ mod tests {
         }
     }
 
-    /// A root type whose fields are positional is written as values that
-    /// belong to no field: a newtype struct as the value it holds
-    /// (`unwrap_newtypes`), a tuple struct as its values in order. Completion
-    /// finds its way by the field a value is written for, so nothing was
-    /// offered anywhere in such a root value, and before it the newtype's own
-    /// name was, `Servers(..)`, which `ron` refuses.
-    #[tokio::test]
-    async fn completes_a_root_newtype_or_tuple_struct() {
+    /// An analyzer whose root type is `root`, one of the newtype and tuple
+    /// structs it registers around a `Server` struct and a `Mode` enum.
+    fn positional_root_analyzer(root: &str) -> RustAnalyzer {
         let field = |name: &str, type_name: &str| FieldInfo {
             name: name.to_string(),
             type_name: type_name.to_string(),
@@ -5401,33 +5434,53 @@ mod tests {
             ),
             ..Default::default()
         };
+        let mut analyzer = RustAnalyzer::with_root_type(root);
+        analyzer.add_type(TypeInfo {
+            name: "crate::Server".to_string(),
+            kind: TypeKind::Struct(vec![
+                FieldInfo {
+                    line: Some(7),
+                    ..field("host", "String")
+                },
+                field("port", "u16"),
+            ]),
+            source_file: Some(PathBuf::from("/src/config.rs")),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "crate::Mode".to_string(),
+            kind: TypeKind::Enum(vec![
+                EnumVariant {
+                    name: "Fast".to_string(),
+                    ..Default::default()
+                },
+                EnumVariant {
+                    name: "Slow".to_string(),
+                    fields: vec![field("level", "u8")],
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(tuple_struct("crate::Servers", &["Vec<Server>"]));
+        analyzer.add_type(tuple_struct("crate::ByName", &["HashMap<String, Server>"]));
+        analyzer.add_type(tuple_struct("crate::Wrap", &["Server"]));
+        analyzer.add_type(tuple_struct("crate::WrapMode", &["Mode"]));
+        analyzer.add_type(tuple_struct("crate::Modes", &["Vec<Mode>"]));
+        analyzer.add_type(tuple_struct("crate::Route", &["String", "Server"]));
+        analyzer
+    }
+
+    /// A root type whose fields are positional is written as values that
+    /// belong to no field: a newtype struct as the value it holds
+    /// (`unwrap_newtypes`), a tuple struct as its values in order. Completion
+    /// finds its way by the field a value is written for, so nothing was
+    /// offered anywhere in such a root value, and before it the newtype's own
+    /// name was, `Servers(..)`, which `ron` refuses.
+    #[tokio::test]
+    async fn completes_a_root_newtype_or_tuple_struct() {
         let labels = async |root: &str, marked: &str| {
-            let mut analyzer = RustAnalyzer::with_root_type(root);
-            analyzer.add_type(TypeInfo {
-                name: "crate::Server".to_string(),
-                kind: TypeKind::Struct(vec![field("host", "String"), field("port", "u16")]),
-                ..Default::default()
-            });
-            analyzer.add_type(TypeInfo {
-                name: "crate::Mode".to_string(),
-                kind: TypeKind::Enum(vec![
-                    EnumVariant {
-                        name: "Fast".to_string(),
-                        ..Default::default()
-                    },
-                    EnumVariant {
-                        name: "Slow".to_string(),
-                        fields: vec![field("level", "u8")],
-                        ..Default::default()
-                    },
-                ]),
-                ..Default::default()
-            });
-            analyzer.add_type(tuple_struct("crate::Servers", &["Vec<Server>"]));
-            analyzer.add_type(tuple_struct("crate::ByName", &["HashMap<String, Server>"]));
-            analyzer.add_type(tuple_struct("crate::Wrap", &["Server"]));
-            analyzer.add_type(tuple_struct("crate::WrapMode", &["Mode"]));
-            analyzer.add_type(tuple_struct("crate::Route", &["String", "Server"]));
+            let analyzer = positional_root_analyzer(root);
 
             let service = create_test_backend_with_analyzer(analyzer).await;
             let backend = service.inner();
@@ -5513,6 +5566,92 @@ mod tests {
         ] {
             assert_eq!(names(root, document).await, expected, "{root}: {document}");
         }
+    }
+
+    /// Hover and go-to-definition find their way by the struct values around
+    /// the cursor, the outermost of which they took for the root value. In a
+    /// root newtype or tuple struct it is no such thing — the `(host: "a")`
+    /// of a `Servers(Vec<Server>)` written `[(host: "a")]` is a `Server` —
+    /// so nothing written in one resolved.
+    #[tokio::test]
+    async fn resolves_symbols_in_a_root_newtype_or_tuple_struct() {
+        let at = async |root: &str, marked: &str| {
+            let service = create_test_backend_with_analyzer(positional_root_analyzer(root)).await;
+            let uri: Uri = "file:///test/root.ron".parse().unwrap();
+            let (before, after) = marked.split_once('|').expect("a `|` marks the cursor");
+            service
+                .inner()
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(format!("{before}{after}")));
+            let line = before.matches('\n').count() as u32;
+            let column = before.rsplit('\n').next().unwrap().chars().count() as u32;
+            let position = TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(line, column),
+            };
+            (service, position)
+        };
+        let hover = async |root: &str, marked: &str| -> String {
+            let (service, position) = at(root, marked).await;
+            let params = HoverParams {
+                text_document_position_params: position,
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            };
+            match service.inner().hover(params).await.unwrap() {
+                Some(Hover {
+                    contents: HoverContents::Markup(markup),
+                    ..
+                }) => markup.value,
+                _ => String::new(),
+            }
+        };
+
+        for (root, document, expected) in [
+            ("Servers", "[(ho|st: \"a\")]", "host: String"),
+            (
+                "Servers",
+                "// all of them\n[\n    (\n        po|rt: 1,\n    ),\n]",
+                "port: u16",
+            ),
+            ("Servers", "[Ser|ver(host: \"a\")]", "struct Server"),
+            ("ByName", "{\"a\": (po|rt: 1)}", "port: u16"),
+            ("Wrap", "(ho|st: \"a\")", "host: String"),
+            ("Wrap", "Server(po|rt: 1)", "port: u16"),
+            ("WrapMode", "Slow(le|vel: 1)", "level: u8"),
+            ("WrapMode", "Sl|ow(level: 1)", "**Variant:** `Slow`"),
+            // A value written for no struct at all.
+            ("WrapMode", "Fa|st", "**Variant:** `Fast`"),
+            ("Modes", "[Slow(level: 1), Fa|st]", "**Variant:** `Fast`"),
+            // A tuple struct, without its name and with it.
+            ("Route", "(\"a\", (ho|st: \"a\"))", "host: String"),
+            ("Route", "Route(\"a\", (ho|st: \"a\"))", "host: String"),
+            ("Route", "Ro|ute(\"a\", (host: \"a\"))", "struct Route"),
+            // A type named in a comment is still found by its name alone.
+            ("Servers", "// a Ser|ver each\n[]", "struct Server"),
+        ] {
+            let text = hover(root, document).await;
+            assert!(text.contains(expected), "{root}: {document}: {text:?}");
+        }
+        // A string is no name of anything.
+        assert_eq!(hover("Wrap", "(host: \"po|rt\")").await, "");
+
+        let (service, position) = at("Servers", "[(ho|st: \"a\")]").await;
+        let definition = service
+            .inner()
+            .goto_definition(GotoDefinitionParams {
+                text_document_position_params: position,
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+            })
+            .await
+            .unwrap();
+        let Some(GotoDefinitionResponse::Scalar(location)) = definition else {
+            panic!("no definition for a field of a root newtype's element: {definition:?}");
+        };
+        assert!(location.uri.as_str().ends_with("/src/config.rs"));
+        assert_eq!(location.range.start, Position::new(6, 0));
     }
 
     #[tokio::test]

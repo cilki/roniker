@@ -221,7 +221,10 @@ one opens that struct's source file at the field's line — the wrong place when
 the flattened struct is declared in another file. A field written straight in
 a `Some(..)` or a newtype variant's parentheses (`Some(host: ..)`,
 `Run(host: ..)`, see [RON extensions](#ron-extensions)) is the held struct's,
-and one in a value written for a newtype struct is the held type's.
+and one in a value written for a newtype struct is the held type's. A root
+type that is a newtype struct or a tuple struct is no exception: what its
+value holds resolves as it would in a field declared as the root type, so the
+`host` of `[(host: "a")]` is `Server`'s for a root `Servers(Vec<Server>)`.
 
 Go-to-definition is a debug-build feature. A server compiled without
 `debug_assertions` doesn't advertise `definitionProvider` and answers every
@@ -380,7 +383,12 @@ and without a word about what is inside, which `ron` never reads.
   `by_key[key Key()]`), and a position by its index the way Rust
   names a tuple's fields (`pair.1`, `op::Move.1`). The fields go into that value's
   own parentheses. Only the required-field form is offered here; there is no
-  *Add all* counterpart below the root
+  *Add all* counterpart below the root. A root newtype struct or tuple struct
+  has no named field of its own to add, and what it is written as is walked
+  like a field's value: `[(port: 1)]` for a root `Servers(Vec<Server>)` is
+  offered *Add 1 required field to [0]*, `("a", ())` for a root
+  `Route(String, Server)` *Add 1 required field to .1*, and `(port: 1)` for a
+  root `Wrap(Server)` *Add 1 required field*
 - *Change to '...'*, offered as the preferred quick-fix on an
   `unknown-field` or `unknown-variant` whose message carries a "did you
   mean", at whatever depth it was reported. It replaces the misspelled name
@@ -394,10 +402,12 @@ and without a word about what is inside, which `ron` never reads.
   `server: ServerConfig(host: "localhost")`. Each title spells out what it
   will insert, which for a field declared as a newtype struct is the name of
   the struct it holds: `Inner` for a `Wrap(Inner)`, as `ron` refuses
-  `Wrap(..)`. Unlike the missing-field actions these two don't descend: they
-  reach the root value and its own fields only, so an unnamed struct nested
-  deeper gets neither, and a document whose root value is an enum variant gets
-  neither at all
+  `Wrap(..)`. So it is for the root value of a root type that is such a
+  newtype, whose fields are then `Inner`'s; one that holds no struct, a
+  `Servers(Vec<Server>)`, gets neither. Unlike the missing-field actions these
+  two don't descend: they reach the root value and its own fields only, so an
+  unnamed struct nested deeper gets neither, and a document whose root value
+  is an enum variant gets neither at all
 
 ### Standard-library types
 
