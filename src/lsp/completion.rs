@@ -1077,6 +1077,45 @@ pub fn with_root_as_field(content: &str, position: Position) -> Option<(String, 
     ))
 }
 
+/// A document read as [`with_root_as_field`] writes it, and the type its
+/// outermost value is then a value of.
+pub struct RootAsField {
+    /// A struct of one field, [`ROOT_FIELD`], declared as the root type.
+    pub holder: TypeInfo,
+    pub content: String,
+    pub tree: Tree,
+    /// Where the cursor lands in `content`.
+    pub position: Position,
+}
+
+/// The document `content` read with its root value as a field's, when `root`
+/// — the root type — is one whose fields are positional and
+/// [`with_root_as_field`] has a copy to read it from. `None` for any other
+/// root type, which is found its way around as it is written.
+pub fn root_as_field(root: &TypeInfo, content: &str, position: Position) -> Option<RootAsField> {
+    let positional = root
+        .fields()
+        .is_some_and(|fields| !fields.is_empty() && fields.iter().all(FieldInfo::is_positional));
+    if !positional {
+        return None;
+    }
+    let (content, position) = with_root_as_field(content, position)?;
+    Some(RootAsField {
+        holder: TypeInfo {
+            name: ROOT_FIELD.to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: ROOT_FIELD.to_string(),
+                type_name: root.name.clone(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        },
+        tree: super::ts_utils::parse(&content),
+        content,
+        position,
+    })
+}
+
 /// The byte offset at which the root value of `content` starts: past the
 /// whitespace, the comments and the `#![enable(..)]` header in front of it.
 /// The end of `content` when nothing else is written.

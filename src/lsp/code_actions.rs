@@ -183,9 +183,6 @@ fn generate_missing_field_actions(
     analyzer: &RustAnalyzer,
     range: Range,
 ) -> Vec<CodeActionOrCommand> {
-    let Some(root) = root_struct_node(tree) else {
-        return Vec::new();
-    };
     let walk = NestedWalk {
         content,
         url,
@@ -195,6 +192,27 @@ fn generate_missing_field_actions(
             super::ts_utils::position_to_byte_offset(content, range.end),
         ),
     };
+    let mut actions = Vec::new();
+
+    // A root newtype struct is written as the value it holds
+    // (`unwrap_newtypes`) and a root tuple struct as its values in order, with
+    // or without its name: an array, a map, a tuple, or a value of another
+    // type altogether, none of which is a struct value with the root type's
+    // fields. It is walked as the value of a field declared as the root type
+    // is, and so offered what a nested value is.
+    let positional = type_info
+        .fields()
+        .is_some_and(|fields| !fields.is_empty() && fields.iter().all(FieldInfo::is_positional));
+    if positional {
+        if let Some(value) = super::ts_utils::find_main_value(tree) {
+            walk.walk_value(&value, &type_info.name, "", MAX_NESTING, &mut actions);
+        }
+        return actions;
+    }
+
+    let Some(root) = root_struct_node(tree) else {
+        return Vec::new();
+    };
     // The root is compared against the document's type the way every nested
     // value is compared against the type its field declares; it is just not
     // behind a field, so nothing resolves the type first and nothing names it.
@@ -202,7 +220,6 @@ fn generate_missing_field_actions(
         return Vec::new();
     };
 
-    let mut actions = Vec::new();
     if target.is_positional() {
         walk.walk_positions(&root, &target, MAX_NESTING, &mut actions);
         return actions;
@@ -646,6 +663,26 @@ fn generate_explicit_type_actions(
         return Vec::new();
     }
 
+    // A root newtype struct is written as the value it holds
+    // (`unwrap_newtypes`): the `(host: "a")` of a `Wrap(Server)` is a
+    // `Server`, which is the one name `ron` takes in front of it, and its
+    // fields are `Server`'s. One that holds no struct has no name to write.
+    let type_info = match type_info.newtype_field() {
+        Some(held) => {
+            let held = super::navigation::written_through(&held.type_name, analyzer, true);
+            match analyzer.get_type_info(&held) {
+                Some(held) => held,
+                None => return Vec::new(),
+            }
+        }
+        None => type_info,
+    };
+    // An enum's own name is never written: a value in parentheses that names
+    // no variant is a `type-mismatch`, which a name in front doesn't mend.
+    if type_info.fields().is_none() {
+        return Vec::new();
+    }
+
     let mut actions = Vec::new();
     if ts_utils::struct_name(&main_value, content).is_none() {
         let type_name = type_info.written_name();
@@ -658,9 +695,6 @@ fn generate_explicit_type_actions(
         ));
     }
 
-    if type_info.fields().is_none() {
-        return actions;
-    }
     for field_node in ts_utils::struct_fields(&main_value) {
         if let Some(field_name) = ts_utils::field_name(&field_node, content)
             && let Some(field) = analyzer.field_written_as(type_info, field_name)
@@ -2382,6 +2416,153 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(generate_default_value("Step", &analyzer), "Pair(0, false)");
+    }
+
+    /// A root newtype struct is written as the value it holds and a root
+    /// tuple struct as its values in order, neither of which is a struct value
+    /// with the root type's fields. Nothing was offered for a field missing
+    /// anywhere in one, and the struct a root newtype holds was offered the
+    /// newtype's own name, which `ron` refuses.
+    #[test]
+    fn test_actions_in_a_root_newtype_or_tuple_struct() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let tuple_struct = |name: &str, fields: &[&str]| TypeInfo {
+            name: name.to_string(),
+            kind: TypeKind::Struct(
+                fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, held)| field(&i.to_string(), held))
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_type(TypeInfo {
+            name: "Server".to_string(),
+            kind: TypeKind::Struct(vec![field("host", "String"), field("tls", "Option<Tls>")]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Tls".to_string(),
+            kind: TypeKind::Struct(vec![field("cert", "String")]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Mode".to_string(),
+            kind: TypeKind::Enum(vec![EnumVariant {
+                name: "Slow".to_string(),
+                fields: vec![field("level", "u8")],
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        let url = "file:///test.ron".parse::<Uri>().unwrap();
+
+        for (root, content, title, expected) in [
+            (
+                tuple_struct("Servers", &["Vec<Server>"]),
+                "[(tls: None), (host: \"b\")]",
+                "Add 1 required field to [0]",
+                "[(tls: None, host: \"\"), (host: \"b\")]",
+            ),
+            (
+                tuple_struct("ByName", &["HashMap<String, Server>"]),
+                "{\"a\": ()}",
+                "Add 1 required field to [\"a\"]",
+                "{\"a\": (host: \"\")}",
+            ),
+            (
+                tuple_struct("Wrap", &["Server"]),
+                "(tls: None)",
+                "Add 1 required field",
+                "(tls: None, host: \"\")",
+            ),
+            (
+                tuple_struct("Wrap", &["Server"]),
+                "(host: \"a\", tls: ())",
+                "Add 1 required field to tls",
+                "(host: \"a\", tls: (cert: \"\"))",
+            ),
+            (
+                tuple_struct("MaybeServer", &["Option<Server>"]),
+                "Some(tls: None)",
+                "Add 1 required field",
+                "Some(tls: None, host: \"\")",
+            ),
+            (
+                tuple_struct("WrapMode", &["Mode"]),
+                "Slow()",
+                "Add 1 required field to Slow",
+                "Slow(level: 0)",
+            ),
+            // A tuple struct, with its name and without.
+            (
+                tuple_struct("Route", &["String", "Server"]),
+                "(\"a\", ())",
+                "Add 1 required field to .1",
+                "(\"a\", (host: \"\"))",
+            ),
+            (
+                tuple_struct("Route", &["String", "Server"]),
+                "Route(\"a\", ())",
+                "Add 1 required field to .1",
+                "Route(\"a\", (host: \"\"))",
+            ),
+        ] {
+            analyzer.add_type(root.clone());
+            assert_eq!(
+                missing_field_actions(content, &root, &analyzer),
+                [(title.to_string(), expected.to_string())],
+                "{}: {content}",
+                root.name
+            );
+            let reported = super::super::diagnostics::validate_ron_with_analyzer(
+                expected, None, &root, &analyzer,
+            );
+            assert!(reported.is_empty(), "{expected}: {reported:?}");
+        }
+
+        // The name in front of what a root newtype holds is the held
+        // struct's, and its fields are named from that struct's.
+        let explicit = |root: &TypeInfo, content: &str| -> Vec<(String, String)> {
+            generate_explicit_type_actions(&parse(content), content, root, &url, &analyzer)
+                .into_iter()
+                .filter_map(|action| match action {
+                    CodeActionOrCommand::CodeAction(action) => {
+                        let edits = &action.edit?.changes?[&url];
+                        Some((action.title, apply(content, edits)))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let wrap = tuple_struct("Wrap", &["Server"]);
+        assert_eq!(
+            explicit(&wrap, "(host: \"a\", tls: (cert: \"c\"))"),
+            [
+                (
+                    "Make struct name explicit: Server".to_string(),
+                    "Server(host: \"a\", tls: (cert: \"c\"))".to_string()
+                ),
+                (
+                    "Make field type explicit: tls Tls".to_string(),
+                    "(host: \"a\", tls: Tls(cert: \"c\"))".to_string()
+                ),
+            ]
+        );
+        // One that holds no struct has no name to write, and neither has an
+        // enum, whose own name is never written.
+        let servers = tuple_struct("Servers", &["Vec<Server>"]);
+        assert_eq!(explicit(&servers, "(host: \"a\")"), []);
+        let wrap_mode = tuple_struct("WrapMode", &["Mode"]);
+        assert_eq!(explicit(&wrap_mode, "(level: 1)"), []);
+        let mode = analyzer.get_type_info("Mode").unwrap();
+        assert_eq!(explicit(mode, "(level: 1)"), []);
     }
 
     /// "Add all missing fields" is only worth offering when it adds something
