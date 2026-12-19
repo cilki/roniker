@@ -4,16 +4,18 @@
 //! This example parses a configuration type with two `Secret<String>` fields.
 //! Without arguments it serves an LSP server for it. Open
 //! `examples/data/secrets.ron` with it: one secret is already encrypted, the
-//! other is still plaintext and gets a warning.
+//! other is still plaintext.
 //!
 //! Run with: `cargo run --example secrets_lsp --features "analyze,lsp"`
 //!
-//! With `edit <file>` it opens the file in `$EDITOR` with every secret in
-//! plaintext, and writes it back with every secret encrypted. The passphrase
-//! of `examples/data/secrets.ron` is `roniker-demo`.
+//! With `edit <file>` it opens the file in `$VISUAL` or `$EDITOR` with every
+//! secret in plaintext, and writes it back with every secret encrypted. Helix
+//! and Neovim get this example as the file's language server for the session.
+//! The passphrase of `examples/data/secrets.ron` is `roniker-demo`.
 //!
 //! Run with: `cargo run --example secrets_lsp --features "analyze,lsp" -- edit examples/data/secrets.ron`
 
+use roniker::editor::{Editor, LanguageServer};
 use roniker::{RustAnalyzer, secret};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -43,15 +45,14 @@ fn serve() {
     eprintln!("Starting LSP server on stdin/stdout...");
     eprintln!("Configure your editor to use this as a language server for .ron files.");
 
-    // Start the LSP server. It needs no passphrase: it never decrypts, and
-    // only warns about a secret that is still in plaintext.
+    // Start the LSP server. It needs no passphrase: it never decrypts.
     tokio::runtime::Runtime::new()
         .expect("Failed to create Tokio runtime")
         .block_on(roniker::serve(analyzer, true));
 }
 
-/// Open `path` in `$EDITOR` with its secrets decrypted, and encrypt them all
-/// when the editor is done.
+/// Open `path` in the user's editor with its secrets decrypted, and encrypt
+/// them all when the editor is done.
 fn edit(path: &Path) -> anyhow::Result<()> {
     let original = std::fs::read_to_string(path)?;
 
@@ -83,9 +84,10 @@ fn edit(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Let the user edit `document` in a copy of `path` that only they can read.
-/// The copy keeps the file's name, which is what an editor picks the language
-/// server by.
+/// Let the user edit `document` in a copy of `path` that only they can read,
+/// in a directory of its own, which is where Helix is given its configuration
+/// for the session. The copy keeps the file's name, which is what an editor
+/// that isn't told picks the language server by.
 fn in_editor(path: &Path, document: &str) -> anyhow::Result<String> {
     let name = path
         .file_name()
@@ -99,14 +101,12 @@ fn in_editor(path: &Path, document: &str) -> anyhow::Result<String> {
     let copy = dir.join(name);
     let edited = (|| {
         std::fs::write(&copy, document)?;
-        let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
-        // Through the shell, so that `EDITOR="code --wait"` works.
-        let status = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("{editor} \"$1\""))
-            .arg("sh")
-            .arg(&copy)
-            .status()?;
+        // This example serves its LSP when run without arguments. Helix and
+        // Neovim are told to use it for the copy; any other editor is just
+        // run on it.
+        let server = LanguageServer::current_exe("secrets-lsp", [] as [&str; 0])?;
+        let editor = Editor::from_env();
+        let status = editor.command(&copy, &server)?.status()?;
         if !status.success() {
             anyhow::bail!("{editor} failed: {status}");
         }

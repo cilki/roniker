@@ -28,12 +28,17 @@ a language server over stdin/stdout.
   `Secret` deserializes from the plaintext form only, so the application
   decrypts the document before deserializing it. The plaintext is always a
   string, parsed into `T` with `FromStr`. The LSP never decrypts; it checks
-  the value's framing and flags plaintext (see [Secrets](#secrets)).
+  the value's framing, and that a plaintext parses into `T` (see
+  [Secrets](#secrets)).
+- `src/editor.rs` (`lsp` feature) runs the user's editor on a document with
+  the application's language server set up for that session (see
+  [Editor sessions](#editor-sessions)). It uses nothing but `std`.
 - `examples/` holds three runnable servers, `analyze_lsp` (types parsed from
   `examples/data/config_types.rs`), `simple_lsp` (types registered by hand) and
   `secrets_lsp` (types with `Secret` fields parsed from
   `examples/data/secret_types.rs`, which also has the `edit` subcommand of
-  [Secrets](#secrets)). Each comes with its own document to open:
+  [Secrets](#secrets), run through `editor`). Each comes with its own document
+  to open:
   `examples/data/example.ron` for `analyze_lsp`, `examples/data/simple.ron` for
   `simple_lsp`, `examples/data/secrets.ron` for `secrets_lsp`. Opening one of
   them against another server reports its fields as unknown. `secrets.ron`
@@ -189,7 +194,7 @@ is what makes it look like the server is healthy.
 ### Informational diagnostics
 
 The second argument to `serve` decides whether informational diagnostics are
-published alongside the warnings and errors. These are inline type annotations
+published alongside the errors. These are inline type annotations
 (`ephemeral: bool`) attached to the fields of the root value, and to those
 alone: a nested struct's fields never get one, and neither do the fields of a
 root value that is an enum variant. Within the root value, a field is annotated
@@ -197,8 +202,7 @@ only when its value names nothing itself — which excludes a named struct
 (`server: ServerConfig(...)`) and a bare name such as an enum variant
 (`log_level: Info`).
 
-Only the errors, the one warning (`plaintext-secret`, see
-[Secrets](#secrets)) and the one hint (`redundant-extension`, see
+Only the errors and the one hint (`redundant-extension`, see
 [RON extensions](#ron-extensions)) carry a code. The informational type
 annotations are published as diagnostics too and carry none, so their
 `Information` severity is all that tells them apart. The hint is published
@@ -332,9 +336,6 @@ Each error is tagged with a stable code so editors can filter them:
   `explicit_struct_names` (see [RON extensions](#ron-extensions)).
 - `redundant-extension` - a *hint*, not an error, tagged `Unnecessary`: the
   `#![enable(..)]` header lists an extension that is always on.
-- `plaintext-secret` - a *warning*, not an error: a `Secret<T>` field is
-  written as `Plaintext("...")`, waiting to be encrypted. See
-  [Secrets](#secrets).
 
 Where a mismatch inside a `Vec` is reported depends on the element type. A
 `Vec` of structs, enums or tuples is walked element by element, so each bad
@@ -497,10 +498,11 @@ age's reader checks before it needs one:
   a key rather than a passphrase is a `type-mismatch` carrying the reason
   (`invalid Secret<String>: not base64 (...)`). A well-formed ciphertext that
   the passphrase at hand doesn't decrypt is not something the server can tell.
-- `Plaintext("...")` is what the application reads as it is, and the state a
-  secret starts out in before it is encrypted. It gets a `plaintext-secret`
-  *warning* on the value — unless `T`'s `FromStr` refuses the string, which
-  the application then fails to load: that is a `type-mismatch` instead
+- `Plaintext("...")` is what the application reads as it is, the state a
+  secret starts out in before it is encrypted, and what every secret is while
+  the application's `edit` has the file open. Nothing is reported for it —
+  unless `T`'s `FromStr` refuses the string, which the application then fails
+  to load: that is a `type-mismatch`
   (`invalid Secret<u16>: the plaintext is not a valid u16`), checked the way
   `FromStr` reads it, not the way `ron` reads a field of `T` (`"+80"` is a
   `u16`, `"0x50"` is not). It is checked for the integer and float
@@ -573,11 +575,56 @@ the value. It serializes as `Encrypted("<redacted>")`, which doesn't load.
 
 The convention for an application with secrets is an `edit` subcommand, next
 to `lsp`: decrypt the file if it `has_encrypted` secrets (asking for the
-passphrase), open the plaintext in `$EDITOR` from a private temporary file,
-then `reencrypt` what was saved — or, for a file that had no encrypted secret
-and now `has_plaintext` ones, ask for a new passphrase and `encrypt`. The
-README and the module documentation describe it, and `examples/secrets_lsp.rs`
-implements it.
+passphrase), open the plaintext in the user's editor from a private temporary
+file (see [Editor sessions](#editor-sessions)), then `reencrypt` what was
+saved — or, for a file that had no encrypted secret and now `has_plaintext`
+ones, ask for a new passphrase and `encrypt`. The README and the module
+documentation describe it, and `examples/secrets_lsp.rs` implements it.
+
+### Editor sessions
+
+`editor::Editor` is the user's editor, a command line that may hold arguments
+(`code --wait`): `Editor::from_env()` reads `$VISUAL`, then `$EDITOR`, skipping
+a blank one, and falls back to `vi`; `Editor::new(command)` takes it from the
+application. `editor::LanguageServer` is the command the application serves its
+LSP with, usually `LanguageServer::current_exe(name, ["lsp"])`.
+
+`Editor::command(file, &server)` returns the `std::process::Command` that runs
+the editor on `file`, which it makes absolute. On Unix the editor's command
+line goes through `sh -c '<editor> "$@"'`; elsewhere it is split on
+whitespace. Which editor it is goes by the file stem of the command line's
+first word, so `/usr/bin/hx -w .` is Helix and `env TERM=xterm hx` is not:
+
+- `hx`, `helix`: a `.helix/languages.toml` is written next to `file`, and the
+  command's working directory is set to that directory, which is where Helix
+  looks for its workspace. It defines the server and gives the `ron` language
+  `language-servers = [<name>]` and
+  `file-types = ["ron", { glob = <file name> }]`, the glob so that a document
+  that isn't called `*.ron` is covered too. Helix merges it over the user's
+  own `languages.toml` by language name, so for the session the server
+  replaces whichever ones the user configured for `ron`, and everything else
+  of theirs applies. A `.helix/languages.toml` already there with the same
+  content is kept (the application may run the editor again); one with any
+  other content is left alone, and the editor is run as any other editor is.
+- `nvim`: a `-c 'lua vim.lsp.start({name=.., cmd={..}, root_dir=..})'`
+  argument goes in front of the file, which Neovim runs once the file is
+  loaded. Every byte of the strings in it but letters, digits and `/._-` is
+  written as a Lua decimal escape, so nothing in a path means anything to
+  Lua or to the Ex command line. Nothing is written to disk.
+- anything else: the editor on the file, nothing more.
+
+So `file` belongs in a directory the application made for the session: the
+`.helix` directory is not removed, and Helix's file picker opens there.
+
+The server is started by the editor, so it inherits the environment the
+application gives the returned command, which is how an application passes it
+what its own command line was given.
+
+This is checked against Helix 25.07.1 and Neovim 0.12. Helix's workspace trust,
+not in a release yet, loads a `.helix/languages.toml` only from a workspace
+the user has trusted; a session directory that is new each time is not, so
+there Helix asks, or runs without the server, until the user trusts the
+directories the application uses.
 
 ### Tuples and arrays
 

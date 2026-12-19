@@ -25,9 +25,6 @@ pub mod codes {
     pub const UNKNOWN_VARIANT: &str = "unknown-variant";
     pub const UNKNOWN_TYPE: &str = "unknown-type";
     pub const TYPE_MISMATCH: &str = "type-mismatch";
-    /// A warning rather than an error: a `Secret` written as `Plaintext(..)`,
-    /// waiting to be encrypted.
-    pub const PLAINTEXT_SECRET: &str = "plaintext-secret";
     /// An `#![enable(..)]` header turning on an extension that documents are
     /// never read with: `explicit_struct_names`.
     pub const UNSUPPORTED_EXTENSION: &str = "unsupported-extension";
@@ -48,8 +45,7 @@ fn code(code: &str) -> Option<NumberOrString> {
 }
 
 /// An error diagnostic: every problem the validator reports is one of these,
-/// told apart by its stable `code`, but for the one warning,
-/// [`codes::PLAINTEXT_SECRET`], and the one hint,
+/// told apart by its stable `code`, but for the one hint,
 /// [`codes::REDUNDANT_EXTENSION`].
 fn error(range: Range, error_code: &str, message: String) -> Diagnostic {
     Diagnostic {
@@ -2044,7 +2040,7 @@ pub(super) fn secret_plaintext_accepted(clean: &str, plaintext: &str) -> Option<
 /// what age's own reader checks before it needs one. A malformed one is a
 /// `type-mismatch`, since it will never decrypt. A `Plaintext` is what the
 /// application reads, and what a secret starts out as before it is encrypted:
-/// it gets the [`codes::PLAINTEXT_SECRET`] warning rather than an error.
+/// nothing is reported for one, unless `T` doesn't parse it.
 ///
 /// No message quotes a string or a number written here, which is as likely as
 /// not the secret itself.
@@ -2113,15 +2109,7 @@ fn validate_secret(node: &tree_sitter::Node, content: &str, clean: &str) -> Vec<
                 secret_plaintext_type(clean)
             ));
         }
-        return vec![Diagnostic {
-            range: first_line_range(node, content),
-            severity: Some(DiagnosticSeverity::WARNING),
-            code: code(codes::PLAINTEXT_SECRET),
-            message: format!(
-                "{clean} is in plaintext: open the file with the application's edit command to encrypt it"
-            ),
-            ..Default::default()
-        }];
+        return Vec::new();
     }
     let Some(ciphertext) = ts_utils::node_text(&value, content)
         .and_then(|text| crate::ron_options().from_str::<String>(text).ok())
@@ -8235,10 +8223,10 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh";
         }
     }
 
-    /// A secret starts out in plaintext, which the application reads as it is.
-    /// The server only warns about it, since it is waiting to be encrypted.
+    /// A secret starts out in plaintext, which the application reads as it is,
+    /// and is in plaintext whenever the application's `edit` has it open.
     #[test]
-    fn test_plaintext_secret_is_a_warning() {
+    fn test_plaintext_secret_is_accepted() {
         for (type_name, literal) in [
             ("Secret", r#"Plaintext("hunter2")"#),
             ("Secret<String>", r#"Plaintext(r"hunter2")"#),
@@ -8248,16 +8236,7 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh";
             ("Vec<Secret<String>>", r#"[Plaintext("a")]"#),
         ] {
             let found = secret_diagnostics(type_name, literal);
-            assert!(
-                matches!(
-                    found.as_slice(),
-                    [(code, DiagnosticSeverity::WARNING, message)]
-                        if code == codes::PLAINTEXT_SECRET
-                            && message.contains("plaintext")
-                            && !message.contains("hunter2")
-                ),
-                "{literal} for {type_name} should be one plaintext warning, got {found:?}"
-            );
+            assert!(found.is_empty(), "{literal} for {type_name} got {found:?}");
         }
     }
 
@@ -8304,13 +8283,7 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh";
             ("Secret<Url>", r#"Plaintext("not a url")"#),
         ] {
             let found = secret_diagnostics(type_name, literal);
-            assert!(
-                matches!(
-                    found.as_slice(),
-                    [(code, DiagnosticSeverity::WARNING, _)] if code == codes::PLAINTEXT_SECRET
-                ),
-                "{literal} for {type_name} should be one plaintext warning, got {found:?}"
-            );
+            assert!(found.is_empty(), "{literal} for {type_name} got {found:?}");
         }
     }
 

@@ -7,7 +7,9 @@
 //!
 //! - `analyze` - Parse Rust source files to extract type definitions
 //! - `lsp` - Serve an LSP server with hover, completions, diagnostics, and more.
-//!   Enables `secrets`, which it checks an encrypted `Secret` with
+//!   Enables `secrets`, which it checks an encrypted `Secret` with. See
+//!   [`editor`] for opening a document in the user's editor with that server
+//!   already set up
 //! - `secrets` - `Secret` fields, encrypted in the document with a passphrase.
 //!   See [`secret`] for the `edit` subcommand an application gives them
 //!
@@ -97,6 +99,9 @@ mod lsp;
 
 #[cfg(feature = "lsp")]
 pub use lsp::serve;
+
+#[cfg(feature = "lsp")]
+pub mod editor;
 
 #[cfg(feature = "secrets")]
 pub mod secret;

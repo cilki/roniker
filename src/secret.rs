@@ -51,13 +51,15 @@
 //!
 //! An application with secrets in its configuration should have an `edit`
 //! subcommand, which is how secrets get encrypted and how encrypted ones are
-//! changed. It opens the configuration in `$EDITOR` with every secret in
-//! plaintext, and writes it back with every secret encrypted:
+//! changed. It opens the configuration in the user's editor with every secret
+//! in plaintext, and writes it back with every secret encrypted:
 //!
 //! 1. Read the file. If it [`has_encrypted`] secrets, ask for the passphrase
 //!    and [`decrypt`] it, which fails on the wrong passphrase.
-//! 2. Write the decrypted document to a private temporary file and run the
-//!    editor on it.
+//! 2. Write the decrypted document to a private temporary file, in a directory
+//!    of its own, and run the editor on it. `roniker::editor` (feature `lsp`)
+//!    does that with the application's language server set up for the
+//!    session.
 //! 3. Encrypt what the editor left behind with [`Decrypted::reencrypt`], which
 //!    keeps the ciphertext of every secret that wasn't changed. A file that
 //!    had no encrypted secrets to begin with has nothing to check a passphrase

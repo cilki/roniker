@@ -49,12 +49,12 @@ You should only include the crate with exactly one of these features:
 ```toml
 [dependencies]
 # This is what serves the LSP
-roniker = { version = "0.5", features = ["lsp"] }
+roniker = { version = "0.7", features = ["lsp"] }
 serde_json = "1"
 
 [build-dependencies]
 # This is what analyzes the config structs
-roniker = { version = "0.5", features = ["analyze"] }
+roniker = { version = "0.7", features = ["analyze"] }
 serde_json = "1"
 ```
 
@@ -175,8 +175,8 @@ api_token: Encrypted("YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdCB..."),
 
 The plaintext is always written as a string and parsed into `T` with `FromStr`.
 The ciphertext is a regular [age](https://age-encryption.org) file in base64,
-so `base64 -d | age --decrypt` reads it too. The language server warns about a
-secret that is still in plaintext, and never needs the passphrase.
+so `base64 -d | age --decrypt` reads it too. The language server checks both
+forms, and never needs the passphrase.
 
 roniker doesn't go looking for a passphrase. Your application asks for it
 however suits it (a prompt, a file, a variable of its own) and hands it over.
@@ -208,8 +208,8 @@ ones are changed:
 custom edit custom.ron
 ```
 
-It opens the config in `$EDITOR` with every secret in plaintext, and writes it
-back with every secret encrypted:
+It opens the config in `$VISUAL` or `$EDITOR` with every secret in plaintext,
+and writes it back with every secret encrypted:
 
 ```rs
 let original = std::fs::read_to_string(path)?;
@@ -221,7 +221,8 @@ let opened = match secret::has_encrypted(&original) {
 };
 let plaintext = opened.as_ref().map_or(original.as_str(), |o| o.document());
 
-// Write `plaintext` to a private temporary file, run $EDITOR on it, read it back
+// Write `plaintext` to a private temporary file, run the editor on it (see
+// below), read it back
 let edited = run_editor(plaintext)?;
 
 let saved = match &opened {
@@ -234,6 +235,24 @@ let saved = match &opened {
 };
 std::fs::write(path, saved)?;
 ```
+
+Run the editor with `roniker::editor` (feature `lsp`), so that it comes up with
+your language server already attached:
+
+```rs
+use roniker::editor::{Editor, LanguageServer};
+
+// `copy` is the plaintext, in a private temporary directory of its own
+let server = LanguageServer::current_exe("custom-lsp", ["lsp"])?;
+let status = Editor::from_env().command(&copy, &server)?.status()?;
+```
+
+`Editor::from_env()` is `$VISUAL`, else `$EDITOR`, else `vi`. Helix and Neovim
+are told to use `custom lsp` for that one session, whether or not the user did
+step 4, and their own configuration isn't touched. Any other editor is run on
+the file and nothing more. For Helix the session's configuration is a `.helix`
+directory written next to the file, which is why the file gets a directory of
+its own.
 
 Every secret in a file shares one passphrase: `encrypt` and `reencrypt` fail if
 the passphrase doesn't decrypt the secrets already there.
@@ -265,9 +284,9 @@ Open `examples/data/example.ron` with `analyze_lsp`,
 with `secrets_lsp`.
 
 `secrets.ron` holds one secret that is already encrypted and one that is still
-plaintext, which gets a warning. The same example has the `edit` subcommand
-described under [Secrets](#secrets); the passphrase of `secrets.ron` is
-`roniker-demo`:
+plaintext. The same example has the `edit` subcommand described under
+[Secrets](#secrets), which needs no editor configuration in Helix or Neovim;
+the passphrase of `secrets.ron` is `roniker-demo`:
 
 ```sh
 cargo run --example secrets_lsp --features "analyze,lsp" -- edit examples/data/secrets.ron
