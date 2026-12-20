@@ -959,6 +959,29 @@ impl Backend {
             }
         }
 
+        // The name of a newtype variant holding a struct, the `One` of
+        // `mode: One(port: 1)`: the fields in its parentheses are the held
+        // struct's, so that is the type the value at `position` resolves to,
+        // and neither it nor any field of it names the variant. The variant is
+        // one of the values the type around it declares there, as on the name
+        // of any other value written with parentheses.
+        if tree_sitter_parser::on_struct_value_name(tree, content, position) {
+            let mut contexts =
+                tree_sitter_parser::find_type_context_at_position(tree, content, position);
+            contexts.pop();
+            if let Some(outer) = self.resolve_owner_of_contexts(content, tree, &contexts)
+                && let Some(value_type) =
+                    completion::value_type_at(tree, content, position, outer, &self.rust_analyzer)
+                && let Some(field_type) = navigation::value_type(&self.rust_analyzer, &value_type)
+                && let Some(variant) = field_type.find_variant(word)
+            {
+                return Some(Symbol::Variant {
+                    owner: field_type,
+                    variant,
+                });
+            }
+        }
+
         // Nothing in the surrounding type accounts for the word, so it may name
         // a type outright.
         self.rust_analyzer.get_written_type(word).map(Symbol::Type)
@@ -4915,6 +4938,94 @@ mod tests {
         };
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, vec!["Fast"], "{content}");
+    }
+
+    /// The name of a newtype variant holding a struct, `One(port: 1)`, is the
+    /// variant's, even though the fields in its parentheses are the held
+    /// struct's. The value resolved to that struct, which names no variant,
+    /// so hover and go-to-definition on the `One` came back with nothing
+    /// anywhere below the root value.
+    #[tokio::test]
+    async fn test_hover_on_the_name_of_a_newtype_variant_holding_a_struct() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let mut analyzer = RustAnalyzer::with_root_type("Config");
+        analyzer.add_type(TypeInfo {
+            name: "Config".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("mode", "Mode"),
+                field("modes", "Vec<Mode>"),
+                field("maybe", "Option<Mode>"),
+                field("by_name", "HashMap<String, Mode>"),
+                field("pair", "(u16, Mode)"),
+            ]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Server".to_string(),
+            kind: TypeKind::Struct(vec![field("port", "u16")]),
+            ..Default::default()
+        });
+        analyzer.add_type(TypeInfo {
+            name: "Mode".to_string(),
+            kind: TypeKind::Enum(vec![EnumVariant {
+                name: "One".to_string(),
+                docs: Some("Serve on one server".to_string()),
+                fields: vec![field("0", "Server")],
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+        let uri: Uri = "file:///test/config.ron".parse().unwrap();
+
+        for (marked, docs) in [
+            ("Config(mode: On|e(port: 1))", "Serve on one server"),
+            ("Config(modes: [On|e(port: 1)])", "Serve on one server"),
+            ("Config(maybe: Some(On|e(port: 1)))", "Serve on one server"),
+            ("Config(maybe: On|e(port: 1))", "Serve on one server"),
+            (
+                r#"Config(by_name: {"a": On|e(port: 1)})"#,
+                "Serve on one server",
+            ),
+            ("Config(pair: (1, On|e(port: 1)))", "Serve on one server"),
+            // The fields inside are still the held struct's
+            ("Config(mode: One(po|rt: 1))", "port: u16"),
+        ] {
+            let offset = marked.find('|').unwrap();
+            let content = marked.replacen('|', "", 1);
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content));
+            let hover = backend
+                .hover(HoverParams {
+                    text_document_position_params: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        position: Position::new(0, offset as u32),
+                    },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                })
+                .await
+                .unwrap();
+            let Some(Hover {
+                contents: HoverContents::Markup(markup),
+                ..
+            }) = hover
+            else {
+                panic!("hover at the | of {marked} returned nothing");
+            };
+            assert!(
+                markup.value.contains(docs),
+                "hover at the | of {marked} should show {docs:?}. Got: {}",
+                markup.value
+            );
+        }
     }
 
     /// A value written inside a wrapper — an element of a `Vec`, the contents
