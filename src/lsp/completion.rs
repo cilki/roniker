@@ -120,7 +120,7 @@ fn tuple_struct_fields<'a>(analyzer: &'a RustAnalyzer, type_name: &str) -> Optio
 }
 
 /// The declared type of the value at `position`, given `type_info`, the type
-/// owning the fields there (see `Backend::resolve_owner_type_at`): the type
+/// owning the fields there (see [`super::navigation::navigate_type_contexts`]): the type
 /// the field the value is written for declares, followed down through the
 /// containers the cursor is inside of, as completion follows it.
 ///

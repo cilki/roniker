@@ -729,11 +729,13 @@ impl LanguageServer for Backend {
             ),
             None => (root, tree, content.as_str(), position),
         };
+        let fields = self.fields_named(walk_root, walk_tree, walk_content, field_name);
 
-        // Resolve the type that owns the field being renamed, so occurrences of
-        // the same name under *other* types are left alone
-        let target_type =
-            self.resolve_owner_type_at(walk_root, walk_content, walk_tree, walk_position);
+        // The type that owns the field being renamed, so occurrences of the
+        // same name under *other* types are left alone
+        let target_type = field_name_node_at(walk_tree, walk_content, walk_position)
+            .and_then(|at| fields.iter().find(|(node, _)| node.id() == at.id()))
+            .and_then(|(_, owner)| *owner);
 
         // Collect the exact name-node ranges of matching fields. Every
         // occurrence is one byte-offset-to-position conversion, and a document
@@ -745,7 +747,7 @@ impl LanguageServer for Backend {
             None => offset,
         };
         let mut changes = Vec::new();
-        for (node, owner) in self.fields_named(walk_root, walk_tree, walk_content, field_name) {
+        for (node, owner) in fields {
             // When either side can't be resolved, fall back to matching by name
             if let (Some(target), Some(owner)) = (target_type, owner)
                 && target.name != owner.name
@@ -1055,23 +1057,9 @@ impl Backend {
         })
     }
 
-    /// Resolve the TypeInfo that owns the fields at `position`: `root`, the
-    /// type of the document's root value, navigated through the nested type
-    /// contexts around the position. Used by rename.
-    fn resolve_owner_type_at<'a>(
-        &'a self,
-        root: Option<&'a rust_analyzer::TypeInfo>,
-        content: &str,
-        tree: &tree_sitter::Tree,
-        position: Position,
-    ) -> Option<&'a rust_analyzer::TypeInfo> {
-        let contexts = tree_sitter_parser::find_type_context_at_position(tree, content, position);
-        navigation::navigate_type_contexts(&self.rust_analyzer, root, &contexts)
-    }
-
     /// The type a completion at `position` is answered from: the one owning
-    /// the fields there, as [`Backend::resolve_owner_type_at`] resolves it —
-    /// except on the name of a struct value, `Serv|erConfig(..)`. What is
+    /// the fields there, `root` navigated through the nested type contexts
+    /// around the position — except on the name of a struct value, `Serv|erConfig(..)`. What is
     /// completed there is the value's name, which the type the value sits in
     /// decides; the value's own type only has field names to offer, and none
     /// of them is the field being completed, so every type in the workspace
@@ -1099,8 +1087,8 @@ impl Backend {
     /// being the type of the document's root value. A `None` type means the
     /// value the field belongs to could not be resolved.
     ///
-    /// This is [`Backend::resolve_owner_type_at`] for a whole document at once,
-    /// and is what a caller wanting more than one position should use.
+    /// This is [`navigation::navigate_type_contexts`] for a whole document at
+    /// once, and is what a caller wanting more than one position should use.
     /// Resolving positions one at a time re-walks the nesting path up to the
     /// root and re-resolves every step of it for each of them, so a pass over
     /// the document costs time proportional to its size *squared*. The type of
@@ -1131,10 +1119,10 @@ impl Backend {
         )];
 
         while let Some((node, enclosing, place)) = stack.pop() {
-            // A `Some(..)` resolves to no type of its own: what it wraps sits
-            // in the value the `Some` sits in.
-            let enclosing = if node.kind() == "struct" && !ts_utils::is_some_wrapper(&node, content)
-            {
+            // The struct values are the steps hover and completion resolve a
+            // position through, so that a field is owned by the same type here
+            // as there.
+            let enclosing = if tree_sitter_parser::is_struct_value(&node, content) {
                 let owner = match enclosing.map(|id| owners[&id]) {
                     // One step down from the value this one sits in.
                     Some(Some(outer)) => navigation::step_type_context(
@@ -4342,6 +4330,65 @@ mod tests {
         assert_eq!(renamed(1, 8).await, keys);
         assert_eq!(renamed(1, 24).await, keys);
         assert_eq!(renamed(2, 13).await, values);
+    }
+
+    /// A tuple held by a `Some(..)` is written straight in its parentheses
+    /// (`unwrap_variant_newtypes`), and the `Some(..)` is then no struct value
+    /// of its own. Rename's walk took it for one, resolved it to no type, and
+    /// with no owner for the fields inside it renamed the `host` of the `Db`
+    /// along with the `Server`'s it was asked for.
+    #[tokio::test]
+    async fn test_rename_in_a_tuple_written_in_some() {
+        let mut analyzer = RustAnalyzer::with_root_type("crate::Config");
+        for (name, field, type_name) in [
+            ("crate::Config", "pair", "Option<(Server, Db)>"),
+            ("crate::Server", "host", "String"),
+            ("crate::Db", "host", "String"),
+        ] {
+            analyzer.add_type(TypeInfo {
+                name: name.to_string(),
+                kind: TypeKind::Struct(vec![FieldInfo {
+                    name: field.to_string(),
+                    type_name: type_name.to_string(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+        }
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+
+        let content = "Config(pair: Some((host: \"a\"), (host: \"b\")))";
+        let uri = "file:///test.ron".parse::<Uri>().unwrap();
+        backend
+            .documents
+            .write()
+            .await
+            .insert(uri.to_string(), Document::new(content.to_string()));
+        let renamed = |character: u32| {
+            let uri = uri.clone();
+            async move {
+                let edit = backend
+                    .rename(RenameParams {
+                        text_document_position: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier { uri: uri.clone() },
+                            position: Position::new(0, character),
+                        },
+                        new_name: "addr".to_string(),
+                        work_done_progress_params: Default::default(),
+                    })
+                    .await
+                    .unwrap()
+                    .expect("rename should produce an edit");
+                edit.changes.unwrap()[&uri]
+                    .iter()
+                    .map(|edit| edit.range.start.character)
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        assert_eq!(renamed(20).await, vec![19]);
+        assert_eq!(renamed(33).await, vec![32]);
     }
 
     /// A root newtype or tuple struct is written as values that belong to no

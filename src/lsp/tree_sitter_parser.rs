@@ -155,13 +155,7 @@ pub fn find_type_context_at_position(
     let mut place = ValuePlace::default();
     let chain = ancestor_chain(tree, current);
     for (i, node) in chain.iter().enumerate() {
-        // A `Some(..)` is no step of the path: the value inside it is the
-        // value of the field the `Some` is written for, and so are the values
-        // of a tuple written straight in it (`unwrap_variant_newtypes`), each
-        // in its position. One holding named fields is that struct value
-        // itself, without parentheses of its own, and so a step like an
-        // unnamed struct (see [`struct_type_context`]).
-        if node.kind() == "struct" && (!is_some(node, content) || writes_fields(node, content)) {
+        if is_struct_value(node, content) {
             contexts.push(struct_type_context(node, content, &place));
         }
         if let Some(child) = chain.get(i + 1) {
@@ -172,6 +166,17 @@ pub fn find_type_context_at_position(
         }
     }
     contexts
+}
+
+/// Whether `node` is a struct value, one step of the nesting path a
+/// [`TypeContext`] describes. A `Some(..)` is not: the value inside it is the
+/// value of the field the `Some` is written for, and so are the values of a
+/// tuple written straight in it (`unwrap_variant_newtypes`), each in its
+/// position. One holding named fields is that struct value itself, without
+/// parentheses of its own, and so a step like an unnamed struct (see
+/// [`struct_type_context`]).
+pub fn is_struct_value(node: &Node, content: &str) -> bool {
+    node.kind() == "struct" && (!is_some(node, content) || writes_fields(node, content))
 }
 
 /// Whether the struct value `node` writes named fields, counting one whose
