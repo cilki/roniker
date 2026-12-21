@@ -1058,7 +1058,9 @@ pub const ROOT_FIELD: &str = "__roniker_root__";
 /// first; it holds no line break, so it moves only the cursor's column, and
 /// only when the cursor is on the line it went into. The closing parenthesis
 /// goes on a line of its own at the end, out of reach of a line comment.
-pub fn with_root_as_field(content: &str, position: Position) -> Option<(String, Position)> {
+///
+/// The byte offset of `content` the prefix went in at comes last.
+pub fn with_root_as_field(content: &str, position: Position) -> Option<(String, Position, usize)> {
     let cursor = super::ts_utils::position_to_byte_offset(content, position);
     if matches!(
         root_slot(content, cursor),
@@ -1067,14 +1069,23 @@ pub fn with_root_as_field(content: &str, position: Position) -> Option<(String, 
         return None;
     }
     let at = root_value_start(content).min(cursor);
-    let prefix = format!("({ROOT_FIELD}: ");
-    let wrapped = format!("{}{prefix}{}\n)", &content[..at], &content[at..]);
+    let wrapped = format!("{}{}{}\n)", &content[..at], root_prefix(), &content[at..]);
     let on_its_line = !content[at..cursor].contains('\n');
-    let moved = if on_its_line { prefix.len() as u32 } else { 0 };
+    let moved = if on_its_line {
+        root_prefix().len() as u32
+    } else {
+        0
+    };
     Some((
         wrapped,
         Position::new(position.line, position.character + moved),
+        at,
     ))
+}
+
+/// What [`with_root_as_field`] writes in front of the root value.
+fn root_prefix() -> String {
+    format!("({ROOT_FIELD}: ")
 }
 
 /// A document read as [`with_root_as_field`] writes it, and the type its
@@ -1086,6 +1097,21 @@ pub struct RootAsField {
     pub tree: Tree,
     /// Where the cursor lands in `content`.
     pub position: Position,
+    /// The byte offset of the original document the prefix went in at.
+    inserted_at: usize,
+}
+
+impl RootAsField {
+    /// The byte offset of the original document that `offset`, one of
+    /// `content`'s, copies. The prefix holds no line break, so the row is the
+    /// same in both.
+    pub fn original_offset(&self, offset: usize) -> usize {
+        let prefix = root_prefix().len();
+        match offset.checked_sub(prefix) {
+            Some(original) if original >= self.inserted_at => original,
+            _ => offset.min(self.inserted_at),
+        }
+    }
 }
 
 /// The document `content` read with its root value as a field's, when `root`
@@ -1099,8 +1125,9 @@ pub fn root_as_field(root: &TypeInfo, content: &str, position: Position) -> Opti
     if !positional {
         return None;
     }
-    let (content, position) = with_root_as_field(content, position)?;
+    let (content, position, inserted_at) = with_root_as_field(content, position)?;
     Some(RootAsField {
+        inserted_at,
         holder: TypeInfo {
             name: ROOT_FIELD.to_string(),
             kind: TypeKind::Struct(vec![FieldInfo {

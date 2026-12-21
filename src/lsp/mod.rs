@@ -711,17 +711,41 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
 
+        // A root newtype or tuple struct is written as values that belong to
+        // no field, so the struct values among them are not the root value
+        // the owners are resolved from: in a `Pairs(Vec<Pair>)` written
+        // `[(server: (host: "a"), db: (host: "b"))]`, both `host`s were owned
+        // by nothing, and renaming one renamed the other. They are resolved
+        // in the copy that writes the root value as a field's, as hover and
+        // completion resolve them.
+        let root = self.resolve_root_type_info(content, tree);
+        let as_field = root.and_then(|root| completion::root_as_field(root, content, position));
+        let (walk_root, walk_tree, walk_content, walk_position) = match &as_field {
+            Some(copy) => (
+                Some(&copy.holder),
+                &copy.tree,
+                copy.content.as_str(),
+                copy.position,
+            ),
+            None => (root, tree, content.as_str(), position),
+        };
+
         // Resolve the type that owns the field being renamed, so occurrences of
         // the same name under *other* types are left alone
-        let target_type = self.resolve_owner_type_at(content, tree, position);
+        let target_type =
+            self.resolve_owner_type_at(walk_root, walk_content, walk_tree, walk_position);
 
         // Collect the exact name-node ranges of matching fields. Every
         // occurrence is one byte-offset-to-position conversion, and a document
         // can hold as many occurrences as it is long, so the long rows are
         // indexed once instead of being scanned again for every edit.
         let lines = ts_utils::LineIndex::new(content);
+        let original = |offset| match &as_field {
+            Some(copy) => copy.original_offset(offset),
+            None => offset,
+        };
         let mut changes = Vec::new();
-        for (node, owner) in self.fields_named(tree, content, field_name) {
+        for (node, owner) in self.fields_named(walk_root, walk_tree, walk_content, field_name) {
             // When either side can't be resolved, fall back to matching by name
             if let (Some(target), Some(owner)) = (target_type, owner)
                 && target.name != owner.name
@@ -729,8 +753,14 @@ impl LanguageServer for Backend {
                 continue;
             }
 
+            // A field name holds no line break, and neither does the copy's
+            // prefix, so the rows are the original's.
+            let row = node.start_position().row;
             changes.push(TextEdit {
-                range: lines.node_range(&node, content),
+                range: Range {
+                    start: lines.position(content, original(node.start_byte()), row),
+                    end: lines.position(content, original(node.end_byte()), row),
+                },
                 new_text: new_name.clone(),
             });
         }
@@ -1025,17 +1055,17 @@ impl Backend {
         })
     }
 
-    /// Resolve the TypeInfo that owns the fields at `position`: the document's
-    /// root type navigated through the nested type contexts around the
-    /// position. Used by rename.
-    fn resolve_owner_type_at(
-        &self,
+    /// Resolve the TypeInfo that owns the fields at `position`: `root`, the
+    /// type of the document's root value, navigated through the nested type
+    /// contexts around the position. Used by rename.
+    fn resolve_owner_type_at<'a>(
+        &'a self,
+        root: Option<&'a rust_analyzer::TypeInfo>,
         content: &str,
         tree: &tree_sitter::Tree,
         position: Position,
-    ) -> Option<&rust_analyzer::TypeInfo> {
+    ) -> Option<&'a rust_analyzer::TypeInfo> {
         let contexts = tree_sitter_parser::find_type_context_at_position(tree, content, position);
-        let root = self.resolve_root_type_info(content, tree);
         navigation::navigate_type_contexts(&self.rust_analyzer, root, &contexts)
     }
 
@@ -1065,8 +1095,9 @@ impl Backend {
     }
 
     /// Every field in the document whose name is spelled `field_name`, as
-    /// `(name node, the type that owns it)` pairs in document order. A `None`
-    /// type means the value the field belongs to could not be resolved.
+    /// `(name node, the type that owns it)` pairs in document order, `root`
+    /// being the type of the document's root value. A `None` type means the
+    /// value the field belongs to could not be resolved.
     ///
     /// This is [`Backend::resolve_owner_type_at`] for a whole document at once,
     /// and is what a caller wanting more than one position should use.
@@ -1077,11 +1108,11 @@ impl Backend {
     /// the document downwards instead resolves each of them exactly once.
     fn fields_named<'a, 't>(
         &'a self,
+        root: Option<&'a rust_analyzer::TypeInfo>,
         tree: &'t tree_sitter::Tree,
         content: &str,
         field_name: &str,
     ) -> Vec<(tree_sitter::Node<'t>, Option<&'a rust_analyzer::TypeInfo>)> {
-        let root = self.resolve_root_type_info(content, tree);
         // The type owning each struct value's fields, by node id, filled in as
         // the walk descends. Nodes carry the id of the struct value enclosing
         // them rather than the type itself, which keeps what the walk passes
@@ -4311,6 +4342,93 @@ mod tests {
         assert_eq!(renamed(1, 8).await, keys);
         assert_eq!(renamed(1, 24).await, keys);
         assert_eq!(renamed(2, 13).await, values);
+    }
+
+    /// A root newtype or tuple struct is written as values that belong to no
+    /// field, so the struct values among them were each taken for the root
+    /// value itself. No field resolved to an owner there, and renaming a
+    /// `host` renamed every `host` in the document, whichever struct it
+    /// belongs to.
+    #[tokio::test]
+    async fn test_rename_in_a_root_newtype_or_tuple_struct() {
+        let renamed = |root: &'static str, content: &'static str, at: Position| async move {
+            let mut analyzer = RustAnalyzer::with_root_type(root);
+            let types: [(&str, &[(&str, &str)]); 5] = [
+                ("crate::Server", &[("host", "String")]),
+                ("crate::Db", &[("host", "String")]),
+                ("crate::Entry", &[("server", "Server"), ("db", "Db")]),
+                ("crate::Entries", &[("0", "Vec<Entry>")]),
+                ("crate::Named", &[("0", "String"), ("1", "Entry")]),
+            ];
+            for (name, fields) in types {
+                analyzer.add_type(TypeInfo {
+                    name: name.to_string(),
+                    kind: TypeKind::Struct(
+                        fields
+                            .iter()
+                            .map(|(name, type_name)| FieldInfo {
+                                name: name.to_string(),
+                                type_name: type_name.to_string(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    ),
+                    ..Default::default()
+                });
+            }
+            let service = create_test_backend_with_analyzer(analyzer).await;
+            let backend = service.inner();
+            let uri = "file:///test.ron".parse::<Uri>().unwrap();
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content.to_string()));
+            let edit = backend
+                .rename(RenameParams {
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        position: at,
+                    },
+                    new_name: "addr".to_string(),
+                    work_done_progress_params: Default::default(),
+                })
+                .await
+                .unwrap()
+                .expect("rename should produce an edit");
+            let mut ranges: Vec<_> = edit.changes.unwrap()[&uri]
+                .iter()
+                .map(|edit| edit.range)
+                .collect();
+            ranges.sort_by_key(|range| (range.start.line, range.start.character));
+            ranges
+        };
+        let range =
+            |line, start, end| Range::new(Position::new(line, start), Position::new(line, end));
+
+        // Every server's `host`, and no db's: the cursor on the first line,
+        // where the copy's prefix moves the columns, and on the next.
+        let entries = "// servers\n[(server: (host: \"a\"), db: (host: \"b\")),\n (server: (host: \"c\"), db: (host: \"d\"))]";
+        let servers = vec![range(1, 11, 15), range(2, 11, 15)];
+        assert_eq!(
+            renamed("Entries", entries, Position::new(1, 12)).await,
+            servers
+        );
+        assert_eq!(
+            renamed("Entries", entries, Position::new(2, 12)).await,
+            servers
+        );
+        // And every db's from a db's.
+        assert_eq!(
+            renamed("Entries", entries, Position::new(1, 29)).await,
+            vec![range(1, 28, 32), range(2, 28, 32)]
+        );
+
+        let named = "(\"x\", (server: (host: \"a\"), db: (host: \"b\")))";
+        assert_eq!(
+            renamed("Named", named, Position::new(0, 17)).await,
+            vec![range(0, 16, 20)]
+        );
     }
 
     /// A self-nesting type, for the rename tests that care about how the cost
