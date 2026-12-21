@@ -905,32 +905,41 @@ impl Backend {
         // `Servers`, which has no `host`. It is resolved from the copy
         // completion reads, where the root value is a field's.
         let as_field = root.and_then(|root| completion::root_as_field(root, content, position));
-        let in_document = match &as_field {
-            Some(copy) => {
-                let (tree, content, position) = (&copy.tree, copy.content.as_str(), copy.position);
-                let contexts =
-                    tree_sitter_parser::find_type_context_at_position(tree, content, position);
-                // The first context is the struct the copy wrote around the
-                // root value. With no other, the cursor is on a value written
-                // for its one field with no struct value in between: `Fast`,
-                // `[Fast]`.
-                match contexts.get(1..).unwrap_or_default() {
-                    [] => self.variant_of_value_at(&copy.holder, word, tree, content, position),
-                    below => navigation::navigate_type_contexts(
-                        &self.rust_analyzer,
-                        navigation::step_type_context(&self.rust_analyzer, &copy.holder, &below[0]),
-                        below,
-                    )
-                    .and_then(|owner| self.symbol_in(owner, word, tree, content, position)),
+        let (tree, content, position) = match &as_field {
+            Some(copy) => (&copy.tree, copy.content.as_str(), copy.position),
+            None => (tree, content, position),
+        };
+
+        // What the word refers to in the value `contexts` lead down to: a
+        // variant of the type that value is declared as when `name_only`,
+        // otherwise anything [`Backend::symbol_in`] finds in it.
+        let resolve_in = |contexts: &[tree_sitter_parser::TypeContext], name_only: bool| {
+            let owner = match (&as_field, contexts) {
+                // The first context of the copy is the struct it wrote around
+                // the root value. With no other, the cursor is on a value
+                // written for its one field with no struct value in between:
+                // `Fast`, `[Fast]`.
+                (Some(copy), [_]) => {
+                    return self.variant_of_value_at(&copy.holder, word, tree, content, position);
                 }
-            }
-            None => {
-                let contexts =
-                    tree_sitter_parser::find_type_context_at_position(tree, content, position);
-                navigation::navigate_type_contexts(&self.rust_analyzer, root, &contexts)
-                    .and_then(|owner| self.symbol_in(owner, word, tree, content, position))
+                (Some(copy), [_, below @ ..]) => navigation::navigate_type_contexts(
+                    &self.rust_analyzer,
+                    navigation::step_type_context(&self.rust_analyzer, &copy.holder, &below[0]),
+                    below,
+                ),
+                (Some(_), []) => None,
+                (None, _) => {
+                    navigation::navigate_type_contexts(&self.rust_analyzer, root, contexts)
+                }
+            }?;
+            if name_only {
+                self.variant_of_value_at(owner, word, tree, content, position)
+            } else {
+                self.symbol_in(owner, word, tree, content, position)
             }
         };
+
+        let contexts = tree_sitter_parser::find_type_context_at_position(tree, content, position);
 
         // The name of a newtype variant holding a struct, the `One` of
         // `mode: One(port: 1)`: the fields in its parentheses are the held
@@ -938,26 +947,17 @@ impl Backend {
         // and neither it nor any field of it names the variant. The variant is
         // one of the values the type around it declares there, as on the name
         // of any other value written with parentheses.
-        if tree_sitter_parser::on_struct_value_name(tree, content, position) {
-            let mut contexts =
-                tree_sitter_parser::find_type_context_at_position(tree, content, position);
-            contexts.pop();
-            if let Some(outer) = self.resolve_owner_of_contexts(content, tree, &contexts)
-                && let Some(value_type) =
-                    completion::value_type_at(tree, content, position, outer, &self.rust_analyzer)
-                && let Some(field_type) = navigation::value_type(&self.rust_analyzer, &value_type)
-                && let Some(variant) = field_type.find_variant(word)
-            {
-                return Some(Symbol::Variant {
-                    owner: field_type,
-                    variant,
-                });
-            }
+        if tree_sitter_parser::on_struct_value_name(tree, content, position)
+            && let Some((_, outer)) = contexts.split_last()
+            && let Some(variant) = resolve_in(outer, true)
+        {
+            return Some(variant);
         }
 
         // Nothing in the surrounding type accounts for the word, so it may name
         // a type outright.
-        in_document.or_else(|| self.rust_analyzer.get_written_type(word).map(Symbol::Type))
+        resolve_in(&contexts, false)
+            .or_else(|| self.rust_analyzer.get_written_type(word).map(Symbol::Type))
     }
 
     /// What `word`, at `position`, refers to in a value whose fields `owner`
@@ -1035,7 +1035,8 @@ impl Backend {
         position: Position,
     ) -> Option<&rust_analyzer::TypeInfo> {
         let contexts = tree_sitter_parser::find_type_context_at_position(tree, content, position);
-        self.resolve_owner_of_contexts(content, tree, &contexts)
+        let root = self.resolve_root_type_info(content, tree);
+        navigation::navigate_type_contexts(&self.rust_analyzer, root, &contexts)
     }
 
     /// The type a completion at `position` is answered from: the one owning
@@ -1061,18 +1062,6 @@ impl Backend {
             contexts.pop();
         }
         navigation::navigate_type_contexts(&self.rust_analyzer, Some(root), &contexts)
-    }
-
-    /// The document's root type navigated through `contexts`, the nested type
-    /// contexts leading from the root value down to the value in question.
-    fn resolve_owner_of_contexts(
-        &self,
-        content: &str,
-        tree: &tree_sitter::Tree,
-        contexts: &[tree_sitter_parser::TypeContext],
-    ) -> Option<&rust_analyzer::TypeInfo> {
-        let root = self.resolve_root_type_info(content, tree)?;
-        navigation::navigate_type_contexts(&self.rust_analyzer, Some(root), contexts)
     }
 
     /// Every field in the document whose name is spelled `field_name`, as
@@ -4982,7 +4971,8 @@ mod tests {
     /// variant's, even though the fields in its parentheses are the held
     /// struct's. The value resolved to that struct, which names no variant,
     /// so hover and go-to-definition on the `One` came back with nothing
-    /// anywhere below the root value.
+    /// anywhere below the root value — and, once that was fixed, still did in
+    /// a root newtype struct, which is resolved from a copy of the document.
     #[tokio::test]
     async fn test_hover_on_the_name_of_a_newtype_variant_holding_a_struct() {
         let field = |name: &str, type_name: &str| FieldInfo {
@@ -4990,7 +4980,7 @@ mod tests {
             type_name: type_name.to_string(),
             ..Default::default()
         };
-        let mut analyzer = RustAnalyzer::with_root_type("Config");
+        let mut analyzer = RustAnalyzer::new();
         analyzer.add_type(TypeInfo {
             name: "Config".to_string(),
             kind: TypeKind::Struct(vec![
@@ -5002,6 +4992,13 @@ mod tests {
             ]),
             ..Default::default()
         });
+        for (name, held) in [("Modes", "Vec<Mode>"), ("WrapMode", "Mode")] {
+            analyzer.add_type(TypeInfo {
+                name: name.to_string(),
+                kind: TypeKind::Struct(vec![field("0", held)]),
+                ..Default::default()
+            });
+        }
         analyzer.add_type(TypeInfo {
             name: "Server".to_string(),
             kind: TypeKind::Struct(vec![field("port", "u16")]),
@@ -5017,23 +5014,51 @@ mod tests {
             }]),
             ..Default::default()
         });
-        let service = create_test_backend_with_analyzer(analyzer).await;
-        let backend = service.inner();
         let uri: Uri = "file:///test/config.ron".parse().unwrap();
 
-        for (marked, docs) in [
-            ("Config(mode: On|e(port: 1))", "Serve on one server"),
-            ("Config(modes: [On|e(port: 1)])", "Serve on one server"),
-            ("Config(maybe: Some(On|e(port: 1)))", "Serve on one server"),
-            ("Config(maybe: On|e(port: 1))", "Serve on one server"),
+        for (root, marked, docs) in [
             (
+                "Config",
+                "Config(mode: On|e(port: 1))",
+                "Serve on one server",
+            ),
+            (
+                "Config",
+                "Config(modes: [On|e(port: 1)])",
+                "Serve on one server",
+            ),
+            (
+                "Config",
+                "Config(maybe: Some(On|e(port: 1)))",
+                "Serve on one server",
+            ),
+            (
+                "Config",
+                "Config(maybe: On|e(port: 1))",
+                "Serve on one server",
+            ),
+            (
+                "Config",
                 r#"Config(by_name: {"a": On|e(port: 1)})"#,
                 "Serve on one server",
             ),
-            ("Config(pair: (1, On|e(port: 1)))", "Serve on one server"),
+            (
+                "Config",
+                "Config(pair: (1, On|e(port: 1)))",
+                "Serve on one server",
+            ),
             // The fields inside are still the held struct's
-            ("Config(mode: One(po|rt: 1))", "port: u16"),
+            ("Config", "Config(mode: One(po|rt: 1))", "port: u16"),
+            // In a root newtype struct, written as the value it holds
+            ("Modes", "[On|e(port: 1)]", "Serve on one server"),
+            ("Modes", "[One(po|rt: 1)]", "port: u16"),
+            ("WrapMode", "On|e(port: 1)", "Serve on one server"),
+            ("WrapMode", "One(po|rt: 1)", "port: u16"),
         ] {
+            let mut analyzer = analyzer.clone();
+            analyzer.root_type = Some(root.to_string());
+            let service = create_test_backend_with_analyzer(analyzer).await;
+            let backend = service.inner();
             let offset = marked.find('|').unwrap();
             let content = marked.replacen('|', "", 1);
             backend
