@@ -2,7 +2,7 @@ use super::tree_sitter_parser;
 use super::type_utils::{
     MAP_WRAPPERS, NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type,
     is_number_type, is_wrapped_by, map_entry_types, missing_fields, newtype_payload,
-    normalize_type, ron_identifier, tuple_element_types, wrapped_type,
+    normalize_type, ron_identifier, tuple_element_types, variant_written_fields, wrapped_type,
 };
 use crate::rust_analyzer::{
     EnumVariant, FieldInfo, RustAnalyzer, StdShape, TypeInfo, TypeKind, std_type,
@@ -165,12 +165,7 @@ fn owner_fields<'a>(
         TypeKind::Enum(_) => {
             tree_sitter_parser::find_current_variant_context(tree, content, position)
                 .and_then(|variant_name| type_info.find_variant(&variant_name))
-                .map(|variant| {
-                    Cow::Owned(
-                        newtype_variant_fields(variant, analyzer)
-                            .unwrap_or_else(|| variant.effective_fields()),
-                    )
-                })
+                .map(|variant| variant_written_fields(type_info, variant, analyzer).0)
         }
     }
 }
@@ -1340,8 +1335,7 @@ fn variant_completions(
                 Some(docs) => format!("```rust\n{}\n```\n\n{}", name, docs),
                 None => format!("```rust\n{}\n```", name),
             };
-            let fields = newtype_variant_fields(variant, analyzer)
-                .unwrap_or_else(|| variant.effective_fields());
+            let (fields, _) = variant_written_fields(type_info, variant, analyzer);
             let fields: Vec<_> = fields.iter().map(|(n, f)| (n, f)).collect();
             let (insert_text, insert_text_format) = if variant.is_unit() {
                 (ron_identifier(&name).into_owned(), None)
@@ -1370,25 +1364,6 @@ fn variant_completions(
             }
         })
         .collect()
-}
-
-/// The fields a newtype variant's parentheses are filled with when what it
-/// holds is a struct or a tuple, written there with no parentheses of its own
-/// (`unwrap_variant_newtypes`), as `(serialized_name, field)` pairs: the
-/// struct's named fields, or the tuple's positions. `None` for any other
-/// variant, whose parentheses take its own fields.
-pub fn newtype_variant_fields(
-    variant: &EnumVariant,
-    analyzer: &RustAnalyzer,
-) -> Option<Vec<(String, FieldInfo)>> {
-    match newtype_payload(&variant.newtype_field()?.type_name, analyzer) {
-        NewtypePayload::Struct(inner) => Some(analyzer.effective_fields(inner).into_owned()),
-        NewtypePayload::Tuple { fields, .. } => {
-            Some(fields.into_iter().map(|f| (f.name.clone(), f)).collect())
-        }
-        NewtypePayload::Unit(_) => Some(Vec::new()),
-        _ => None,
-    }
 }
 
 /// The values a field declared as the workspace type `type_info` takes: an

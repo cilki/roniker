@@ -577,8 +577,12 @@ impl<'a> NestedWalk<'a> {
         value: &tree_sitter::Node,
         path: &str,
     ) -> Option<NestedTarget<'a>> {
-        let (fields, path) = match &info.kind {
-            TypeKind::Struct(_) => (self.analyzer.effective_fields(info), path.to_string()),
+        let (fields, has_default, path) = match &info.kind {
+            TypeKind::Struct(_) => (
+                self.analyzer.effective_fields(info),
+                info.has_default,
+                path.to_string(),
+            ),
             TypeKind::Enum(_) => {
                 // A variant with fields is spelled `Variant(...)`, which parses
                 // as a `struct` node named after the variant. The root is named
@@ -590,42 +594,15 @@ impl<'a> NestedWalk<'a> {
                     true => variant_name.to_string(),
                     false => format!("{path}::{variant_name}"),
                 };
-                // A newtype variant holding a struct or a tuple is written with
-                // what it holds straight in its parentheses
-                // (`unwrap_variant_newtypes`): `Run(a: 1)`, `Pair(1, 2)`.
-                if let Some(held) = variant.newtype_field() {
-                    use super::type_utils::{NewtypePayload, newtype_payload};
-                    match newtype_payload(&held.type_name, self.analyzer) {
-                        NewtypePayload::Struct(inner) => {
-                            return Some(NestedTarget {
-                                fields: self.analyzer.effective_fields(inner),
-                                has_default: inner.has_default,
-                                path,
-                            });
-                        }
-                        NewtypePayload::Tuple {
-                            fields,
-                            has_default,
-                            ..
-                        } => {
-                            return Some(NestedTarget {
-                                fields: Cow::Owned(
-                                    fields.into_iter().map(|f| (f.name.clone(), f)).collect(),
-                                ),
-                                has_default,
-                                path,
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-                (Cow::Owned(variant.effective_fields()), path)
+                let (fields, has_default) =
+                    super::type_utils::variant_written_fields(info, variant, self.analyzer);
+                (fields, has_default, path)
             }
         };
 
         Some(NestedTarget {
             fields,
-            has_default: info.has_default,
+            has_default,
             path,
         })
     }

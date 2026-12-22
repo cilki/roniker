@@ -1,5 +1,5 @@
 //! Shared helpers for working with Rust type names extracted by the analyzer.
-use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
+use crate::rust_analyzer::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo};
 use std::borrow::Cow;
 
 /// Get the last path segment of a fully-qualified type name.
@@ -247,6 +247,39 @@ pub fn newtype_payload<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> Newty
         return NewtypePayload::Unknown;
     }
     NewtypePayload::Value
+}
+
+/// What is written in the parentheses of `variant`, a variant of the enum
+/// `info`, as `(serialized_name, field)` pairs, and whether a container-level
+/// `#[serde(default)]` lets any of them be left out.
+///
+/// A newtype variant holding a struct, a tuple or a unit is written with what
+/// it holds straight in its parentheses (`unwrap_variant_newtypes`, see
+/// [`NewtypePayload`]): `Run(a: 1)` takes the struct's named fields,
+/// `Pair(1, 2)` the tuple's positions, and `Mark()` nothing, each under the
+/// held type's own default. Any other variant takes its own fields.
+pub fn variant_written_fields<'a>(
+    info: &TypeInfo,
+    variant: &EnumVariant,
+    analyzer: &'a RustAnalyzer,
+) -> (Cow<'a, [(String, FieldInfo)]>, bool) {
+    let own = || (Cow::Owned(variant.effective_fields()), info.has_default);
+    let Some(held) = variant.newtype_field() else {
+        return own();
+    };
+    match newtype_payload(&held.type_name, analyzer) {
+        NewtypePayload::Struct(inner) => (analyzer.effective_fields(inner), inner.has_default),
+        NewtypePayload::Tuple {
+            fields,
+            has_default,
+            ..
+        } => (
+            fields.into_iter().map(|f| (f.name.clone(), f)).collect(),
+            has_default,
+        ),
+        NewtypePayload::Unit(_) => (Cow::Owned(Vec::new()), false),
+        NewtypePayload::Value | NewtypePayload::Unknown => own(),
+    }
 }
 
 /// Whether a value declared as `clean`, an already-normalized type name, is
