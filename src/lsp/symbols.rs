@@ -32,20 +32,25 @@ pub fn document_symbols(tree: &Tree, content: &str) -> Vec<DocumentSymbol> {
 /// struct's or tuple variant's payload, `Remote(Backend(host: ..))` — are
 /// outlined as that struct's children like its fields are, and an `Option`'s
 /// `Some(..)` is seen straight through to the value it wraps, so a struct
-/// nested in one of those still shows up in the outline with its fields.
+/// nested in one of those still shows up in the outline with its fields. When
+/// there are several of them they are a tuple's positions, outlined as a
+/// tuple's elements are.
 fn value_symbols(node: &Node, content: &str, lines: &LineIndex) -> Vec<DocumentSymbol> {
     match node.kind() {
         "struct" => {
             let fields = ts_utils::struct_fields(node);
             let values = ts_utils::struct_values(node, content);
+            // Two or more values are a tuple's positions, and are outlined
+            // like a tuple's elements are, so that unnamed structs among
+            // them don't run together; a single value is seen through.
+            let positional = |(i, value): (usize, &Node)| match values.len() {
+                1 => value_symbols(value, content, lines),
+                _ => element_symbols(value, &i.to_string(), content, lines),
+            };
             let children: Vec<DocumentSymbol> = fields
                 .iter()
                 .filter_map(|f| field_symbol(f, content, lines))
-                .chain(
-                    values
-                        .iter()
-                        .flat_map(|value| value_symbols(value, content, lines)),
-                )
+                .chain(values.iter().enumerate().flat_map(positional))
                 .collect();
 
             match written_name(node, content) {
@@ -385,6 +390,53 @@ mod tests {
 
         let pairs = &symbols[0].children.as_ref().unwrap()[3];
         assert_eq!(pairs.children.as_ref().unwrap()[0].kind, SymbolKind::ARRAY);
+    }
+
+    /// The values of a tuple struct or a tuple variant, and the ones a
+    /// `Some(..)` holds straight in its parentheses, are a tuple's positions
+    /// and are outlined as a tuple's elements are: an unnamed struct among
+    /// them under its position. They used to be hoisted like a lone value
+    /// is, so the two structs of `Route((host: "a"), (host: "b"))` ran
+    /// together into `host`, `host`. A single value is still seen through.
+    #[test]
+    fn test_positional_values_are_outlined_by_position() {
+        let content = "Config(\n    route: Route((host: \"a\"), (host: \"b\")),\n    mode: Pair(1, (x: 2), Point(x: 3)),\n    spare: Some((host: \"c\"), Server(host: \"d\")),\n    lone: Some((host: \"e\")),\n)";
+        let symbols = document_symbols(&parse(content), content);
+
+        assert_eq!(
+            outline(&symbols),
+            [
+                "Config",
+                "  route",
+                "    Route",
+                "      0",
+                "        host",
+                "      1",
+                "        host",
+                "  mode",
+                "    Pair",
+                "      1",
+                "        x",
+                "      Point",
+                "        x",
+                "  spare",
+                "    0",
+                "      host",
+                "    Server",
+                "      host",
+                "  lone",
+                "    host",
+            ]
+        );
+
+        let route = &symbols[0].children.as_ref().unwrap()[0]
+            .children
+            .as_ref()
+            .unwrap()[0];
+        let first = &route.children.as_ref().unwrap()[0];
+        assert_eq!(first.kind, SymbolKind::OBJECT);
+        assert_eq!(first.range.start, Position::new(1, 17));
+        assert_eq!(first.range.end, Position::new(1, 28));
     }
 
     /// Each entry of a map is outlined under its key, as written, with the
