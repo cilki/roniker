@@ -35,12 +35,6 @@ pub fn document_symbols(tree: &Tree, content: &str) -> Vec<DocumentSymbol> {
 /// nested in one of those still shows up in the outline with its fields.
 fn value_symbols(node: &Node, content: &str, lines: &LineIndex) -> Vec<DocumentSymbol> {
     match node.kind() {
-        "struct" if ts_utils::is_some_wrapper(node, content) => {
-            ts_utils::struct_values(node, content)
-                .iter()
-                .flat_map(|value| value_symbols(value, content, lines))
-                .collect()
-        }
         "struct" => {
             let fields = ts_utils::struct_fields(node);
             let values = ts_utils::struct_values(node, content);
@@ -54,7 +48,7 @@ fn value_symbols(node: &Node, content: &str, lines: &LineIndex) -> Vec<DocumentS
                 )
                 .collect();
 
-            match ts_utils::struct_name(node, content) {
+            match written_name(node, content) {
                 Some(name) => vec![symbol(
                     name.to_string(),
                     SymbolKind::STRUCT,
@@ -107,13 +101,10 @@ fn element_symbols(
 
     // `Some(..)` is seen through, so it is the struct it wraps that decides.
     let mut value = *element;
-    while ts_utils::is_some_wrapper(&value, content) {
-        match ts_utils::struct_values(&value, content).first() {
-            Some(inner) => value = *inner,
-            None => break,
-        }
+    while let Some(inner) = ts_utils::unwrap_some(&value, content) {
+        value = inner;
     }
-    if ts_utils::struct_name(&value, content).is_some() || children.is_empty() {
+    if written_name(&value, content).is_some() || children.is_empty() {
         return children;
     }
     let kind = match value.kind() {
@@ -130,6 +121,14 @@ fn element_symbols(
         content,
         lines,
     )]
+}
+
+/// The name a struct value is outlined under. A `Some(..)` has none: it is the
+/// `Option`'s spelling, whatever it holds — one value, `Some(Db(..))`, or
+/// what `unwrap_variant_newtypes` writes straight in it, `Some(host: ..)`,
+/// `Some(1, 2)` — and is outlined as the unnamed struct it stands for.
+fn written_name<'a>(node: &Node, content: &'a str) -> Option<&'a str> {
+    ts_utils::struct_name(node, content).filter(|_| !ts_utils::is_some(node, content))
 }
 
 /// Symbol for one `key: value` entry of a map, named by the key as written
@@ -312,15 +311,32 @@ mod tests {
 
     /// `Some(..)` is how an `Option` field holding a struct is written, and the
     /// struct inside it is outlined directly under the field, the `Some` seen
-    /// through rather than standing in for the value it wraps.
+    /// through rather than standing in for the value it wraps. So is a `Some`
+    /// that holds a struct's fields or a tuple's values straight in its
+    /// parentheses (`unwrap_variant_newtypes`), which used to be outlined as a
+    /// struct named `Some`.
     #[test]
     fn test_some_is_seen_through() {
-        let content = "Config(\n    db: Some(Database(host: \"h\")),\n    limit: Some(3),\n)";
+        let content = "Config(\n    db: Some(Database(host: \"h\")),\n    limit: Some(3),\n    cache: Some(host: \"c\"),\n    pair: Some(1, Inner(x: 2)),\n    spares: [Some(host: \"s\")],\n)";
         let symbols = document_symbols(&parse(content), content);
 
         assert_eq!(
             outline(&symbols),
-            ["Config", "  db", "    Database", "      host", "  limit"]
+            [
+                "Config",
+                "  db",
+                "    Database",
+                "      host",
+                "  limit",
+                "  cache",
+                "    host",
+                "  pair",
+                "    Inner",
+                "      x",
+                "  spares",
+                "    [0]",
+                "      host",
+            ]
         );
     }
 
