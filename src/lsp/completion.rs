@@ -199,7 +199,10 @@ fn value_steps<'a>(
                     .into_iter()
                     .find(contains),
             ),
-            "struct" if ts_utils::is_some_wrapper(&current, content) => (
+            // A `Some(..)` holding a tuple's values (`Some(1, |)`) is stepped
+            // into like one holding a single value, at the position the
+            // cursor is at.
+            "struct" if !tree_sitter_parser::is_struct_value(&current, content) => (
                 ValueStep::Some(element_index(&current, cursor)),
                 ts_utils::struct_values(&current, content)
                     .into_iter()
@@ -659,9 +662,7 @@ fn get_completion_context(tree: &Tree, content: &str, position: Position) -> Com
 fn inside_struct_body(node: &tree_sitter::Node, content: &str, position: Position) -> bool {
     use super::ts_utils;
 
-    node.kind() == "struct"
-        && (!ts_utils::is_some_wrapper(node, content)
-            || tree_sitter_parser::writes_fields(node, content))
+    tree_sitter_parser::is_struct_value(node, content)
         // The grammar gives every `struct` its `(`, so there is always one to find.
         && ts_utils::child_by_kind(node, "(").is_some_and(|open| {
             ts_utils::position_to_byte_offset(content, position) >= open.end_byte()
@@ -785,12 +786,10 @@ fn value_context(
     content: &str,
     cursor: usize,
 ) -> CompletionContext {
-    use super::ts_utils;
-
     // On the name of a struct value or variant that already has its
     // parentheses.
     let on_name = innermost.is_some_and(|value| {
-        !ts_utils::is_some_wrapper(&value, content)
+        tree_sitter_parser::is_struct_value(&value, content)
             && tree_sitter_parser::cursor_on_struct_name(&value, cursor)
     });
     match on_name {

@@ -5382,6 +5382,12 @@ mod tests {
             ("Config(step: Run(port: 1, |))", vec!["host"]),
             ("Config(step: Pair(1, |))", vec!["Fast", "Slow"]),
             ("Config(tup: Some(1, |))", vec!["Fast", "Slow"]),
+            // A word half typed there, or already written out, is offered
+            // what the empty position is, and the `Some` in front of a
+            // tuple's values what the `Some` of any other `Option` is.
+            ("Config(tup: Some(1, Fa|))", vec!["Fast", "Slow"]),
+            ("Config(tup: Some(1, F|ast))", vec!["Fast", "Slow"]),
+            ("Config(tup: So|me(1, Fast))", vec!["Some(...)", "None"]),
             ("Config(tup: Some(|))", vec!["0"]),
             ("Config(port: |)", vec!["0"]),
         ] {

@@ -182,7 +182,7 @@ pub fn is_struct_value(node: &Node, content: &str) -> bool {
 /// Whether the struct value `node` writes named fields, counting one whose
 /// value isn't typed yet: `region: ` with no value parses as an identifier
 /// followed by a stray `:`, which is no `field` node at all.
-pub fn writes_fields(node: &Node, content: &str) -> bool {
+fn writes_fields(node: &Node, content: &str) -> bool {
     if !struct_fields(node).is_empty() {
         return true;
     }
@@ -297,14 +297,12 @@ pub fn cursor_on_struct_name(struct_node: &Node, cursor: usize) -> bool {
 
 /// Whether `position` is on the name of the innermost struct value around it,
 /// as [`cursor_on_struct_name`] decides. A `Some(..)` is no value of its own
-/// (see [`is_some_wrapper`]), so the cursor on a `Some` is not counted.
+/// (see [`is_struct_value`]), so the cursor on a `Some` is not counted.
 pub fn on_struct_value_name(tree: &Tree, content: &str, position: Position) -> bool {
     let cursor = position_to_byte_offset(content, position);
     node_at_position(tree, content, position)
         .and_then(|current| innermost_of_kind(tree, current, "struct"))
-        .is_some_and(|node| {
-            !is_some_wrapper(&node, content) && cursor_on_struct_name(&node, cursor)
-        })
+        .is_some_and(|node| is_struct_value(&node, content) && cursor_on_struct_name(&node, cursor))
 }
 
 /// Find the current variant context (enum variant name) at a position
@@ -321,10 +319,7 @@ pub fn find_current_variant_context(
     let cursor = position_to_byte_offset(content, position);
     let current = node_at_position(tree, content, position)?;
     ancestors(tree, current).find_map(|node| {
-        if node.kind() != "struct"
-            || is_some_wrapper(&node, content)
-            || cursor_on_struct_name(&node, cursor)
-        {
+        if !is_struct_value(&node, content) || cursor_on_struct_name(&node, cursor) {
             return None;
         }
         // Whatever the name's case: serde spells a variant renamed by
