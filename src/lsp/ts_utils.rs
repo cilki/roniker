@@ -996,6 +996,28 @@ pub fn is_some_wrapper(node: &Node, content: &str) -> bool {
         && struct_values(node, content).len() <= 1
 }
 
+/// The `None` or `Some(..)` written in the parentheses of `node`, a newtype
+/// variant's or a `Some(..)`'s, when the value `held` there is an `Option`:
+/// the `Option`'s own spelling, which `ron` looks for before it unwraps
+/// anything (`O(None)`, `O(Some(a: 1))`). `None` when what is written is what
+/// the `Option` holds (`O(a: 1)`), or `held` is no `Option`.
+pub fn option_spelled_in<'a>(node: &Node<'a>, content: &str, held: &str) -> Option<Node<'a>> {
+    use super::type_utils::{is_option_through_wrappers, normalize_type};
+
+    if !struct_fields(node).is_empty() {
+        return None;
+    }
+    match struct_values(node, content).as_slice() {
+        [only]
+            if (node_text(only, content) == Some("None") || is_some(only, content))
+                && is_option_through_wrappers(&normalize_type(held)) =>
+        {
+            Some(*only)
+        }
+        _ => None,
+    }
+}
+
 /// The enum variant a value names, and where that name is written.
 #[derive(Debug, Clone)]
 pub struct ParsedEnumVariant {

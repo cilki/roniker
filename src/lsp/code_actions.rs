@@ -502,6 +502,12 @@ impl<'a> NestedWalk<'a> {
     ) {
         use super::ts_utils;
 
+        // A value written in order where named fields belong (`Run(Inner())`)
+        // is a mismatch of its own, and `ron` parses no field next to one.
+        if !ts_utils::struct_values(value, self.content).is_empty() {
+            return;
+        }
+
         // Only the value's own fields count as supplied. Descending into them
         // would credit it with field names belonging to a nested type, which is
         // how a required field could be considered present because something
@@ -594,8 +600,18 @@ impl<'a> NestedWalk<'a> {
                     true => variant_name.to_string(),
                     false => format!("{path}::{variant_name}"),
                 };
-                let (fields, has_default) =
-                    super::type_utils::variant_written_fields(info, variant, self.analyzer);
+                // An `Option`'s own `None` or `Some(..)` is the one value the
+                // variant holds, not the fields of what the `Option` does.
+                let spells_option = variant.newtype_field().is_some_and(|held| {
+                    super::ts_utils::option_spelled_in(value, self.content, &held.type_name)
+                        .is_some()
+                });
+                let (fields, has_default) = match spells_option {
+                    true => (Cow::Owned(variant.effective_fields()), info.has_default),
+                    false => {
+                        super::type_utils::variant_written_fields(info, variant, self.analyzer)
+                    }
+                };
                 (fields, has_default, path)
             }
         };
@@ -2393,6 +2409,78 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(generate_default_value("Step", &analyzer), "Pair(0, false)");
+    }
+
+    /// A newtype variant holding an `Option` takes the `Option`'s own `None` and
+    /// `Some(..)` as well as what it holds. The fields of the struct in there
+    /// were offered next to either, which made a correct document one `ron`
+    /// can't parse; they belong in the `Some(..)`, and nowhere in a `None`.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_fields_are_added_inside_an_option_spelled_in_a_variant() {
+        let mut analyzer = RustAnalyzer::new();
+        let source = r#"
+            pub struct Cfg { step: Step }
+            pub enum Step {
+                Run(Server),
+                Maybe(Option<Box<Server>>),
+                Pair(Option<(u8, Server)>),
+            }
+            pub struct Server { host: String }
+        "#;
+        analyzer.add_source_with_prefix("crate", source).unwrap();
+        let root = analyzer.get_type_info("Cfg").unwrap();
+        let step = analyzer.get_type_info("Step").unwrap();
+
+        for (written, fixed) in [
+            ("Maybe(None)", None),
+            ("Maybe(Some(host: \"a\"))", None),
+            ("Maybe()", Some(("::Maybe", "Maybe(host: \"\")"))),
+            (
+                "Maybe(Some())",
+                Some(("::Maybe.0", "Maybe(Some(host: \"\"))")),
+            ),
+            ("Pair(None)", None),
+            ("Pair(1, ())", Some(("::Pair.1", "Pair(1, (host: \"\"))"))),
+            (
+                "Pair(Some(1, ()))",
+                Some(("::Pair.0.1", "Pair(Some(1, (host: \"\")))")),
+            ),
+            // Refused as it is, and no better with a field added after it.
+            ("Run(Server())", None),
+        ] {
+            let nested: Vec<_> = fixed
+                .iter()
+                .map(|(path, fixed)| {
+                    (
+                        format!("Add 1 required field to step{path}"),
+                        format!("Cfg(step: {fixed})"),
+                    )
+                })
+                .collect();
+            let content = format!("Cfg(step: {written})");
+            assert_eq!(
+                missing_field_actions(&content, root, &analyzer),
+                nested,
+                "{content}"
+            );
+
+            // The same value as the document's root.
+            let at_root: Vec<_> = fixed
+                .iter()
+                .map(|(path, fixed)| {
+                    (
+                        format!("Add 1 required field to {}", &path[2..]),
+                        fixed.to_string(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                missing_field_actions(written, step, &analyzer),
+                at_root,
+                "{written}"
+            );
+        }
     }
 
     /// A root newtype struct is written as the value it holds and a root

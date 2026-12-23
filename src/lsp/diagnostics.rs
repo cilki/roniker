@@ -1,7 +1,7 @@
 use super::type_utils::{
     MAP_WRAPPERS, NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, closest_name,
-    extract_inner_type, is_custom_type, is_identifier, is_option_through_wrappers, is_wrapped_by,
-    map_entry_types, missing_required_fields, newtype_payload, normalize_type, short_name,
+    extract_inner_type, is_custom_type, is_identifier, is_wrapped_by, map_entry_types,
+    missing_required_fields, newtype_payload, normalize_type, short_name,
     single_value_wrapped_type, tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{
@@ -1097,14 +1097,8 @@ fn validate_newtype_payload(
     let values = ts_utils::struct_values(node, content);
     let mismatch = |tail: String| vec![type_mismatch(node, content, &tail)];
 
-    // `None` and `Some(..)` are an `Option`'s own spelling, which `ron` looks
-    // for before it unwraps anything: `O(None)`, `O(Some(a: 1))`.
-    if named.is_empty()
-        && let [only] = values.as_slice()
-        && is_option_through_wrappers(&normalize_type(&held.type_name))
-        && (ts_utils::node_text(only, content) == Some("None") || ts_utils::is_some(only, content))
-    {
-        return validate_field_value(only, content, held, analyzer);
+    if let Some(option) = ts_utils::option_spelled_in(node, content, &held.type_name) {
+        return validate_field_value(&option, content, held, analyzer);
     }
 
     match newtype_payload(&held.type_name, analyzer) {

@@ -382,7 +382,11 @@ and without a word about what is inside, which `ron` never reads.
   `mode::Prod`, `certs[1]`, `backends["main"]`, and a key as
   `by_key[key Key()]`), and a position by its index the way Rust
   names a tuple's fields (`pair.1`, `op::Move.1`). The fields go into that value's
-  own parentheses. Only the required-field form is offered here; there is no
+  own parentheses: for a variant holding an `Option` written with its own
+  `Some(..)`, `Maybe(Some())`, into the `Some(..)` (`mode::Maybe.0`), and a
+  `Maybe(None)` is missing nothing. A value written in order where named fields
+  belong (`Run(Server())`) is offered none, as `ron` reads no field next to one.
+  Only the required-field form is offered here; there is no
   *Add all* counterpart below the root. A root newtype struct or tuple struct
   has no named field of its own to add, and what it is written as is walked
   like a field's value: `[(port: 1)]` for a root `Servers(Vec<Server>)` is
