@@ -2,7 +2,7 @@
 use super::tree_sitter_parser::{Step, TypeContext};
 use super::type_utils::{
     NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type, map_entry_types,
-    newtype_payload, normalize_type, single_value_wrapped_type, tuple_element_types, wrapped_type,
+    newtype_payload, normalize_type, tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
 
@@ -100,7 +100,7 @@ pub fn step_type_context<'a>(
 /// position `[0]` of a `(Inner, u8)`, or of an `Option<Vec<(Inner, u8)>>`, or
 /// of a tuple struct `Pair(Inner, u8)`, and `Key` for the map key of a
 /// `HashMap<Key, u8>`. With no positions it is the value's own type, as for
-/// [`field_value_type`].
+/// [`struct_value_type`].
 ///
 /// An unnamed struct value written in a position used to resolve to nothing
 /// when no field was around it — the `(secs: 1, |)` of `Rate(5, (secs: 1, |))`
@@ -111,7 +111,7 @@ fn positional_value_type<'a>(
     type_name: &str,
     positions: &[Step],
 ) -> Option<&'a TypeInfo> {
-    let mut current = normalize_type(type_name).into_owned();
+    let mut current = type_name.to_string();
     for &step in positions {
         current = match step {
             Step::Position(position) => position_type(analyzer, &current, position)?,
@@ -119,36 +119,67 @@ fn positional_value_type<'a>(
             Step::MapValue => map_types(analyzer, &current)?.1,
         };
     }
-    value_type_by(&current, |name| struct_value_type(analyzer, name))
+    struct_value_type(analyzer, &current)
+}
+
+/// How far [`layers`] sees into a type. Each sees through everything the ones
+/// before it do.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Through {
+    /// What a document never writes: the [`TRANSPARENT_WRAPPERS`] and the
+    /// registered newtype structs (`unwrap_newtypes`).
+    Unwritten,
+    /// An `Option`, to what it holds.
+    Option,
+    /// A sequence or a set, to its elements.
+    Elements,
+    /// A map, to its values.
+    MapValues,
+}
+
+/// Deepest a chain of wrappers is followed by [`layers`]. No declared type
+/// nests further than this by hand, and the bound ends the walk of a newtype
+/// struct that holds itself.
+const MAX_WRAPPER_DEPTH: usize = 16;
+
+/// `type_name`, then the type it wraps, then the type that one wraps, and so
+/// on inwards for as long as `through` sees through what is there: for an
+/// `Option<Box<Inner>>`, itself, `Box<Inner>` and `Inner`.
+///
+/// Each is normalized in turn. The type arguments keep the module paths the
+/// source wrote, which only the outermost name is stripped of: an
+/// `Option<std::collections::HashMap<String, Server>>` holds a map that is
+/// recognised as one only once it is normalized itself.
+fn layers(
+    analyzer: &RustAnalyzer,
+    type_name: &str,
+    through: Through,
+) -> impl Iterator<Item = String> {
+    let outermost = normalize_type(type_name).into_owned();
+    std::iter::successors(Some(outermost), move |clean| {
+        let inner = newtype_held(analyzer, clean)
+            .or_else(|| wrapped_type(clean, &TRANSPARENT_WRAPPERS))
+            .or_else(|| extract_inner_type(clean, "Option<").filter(|_| through >= Through::Option))
+            .or_else(|| array_element_type(clean).filter(|_| through >= Through::Elements))
+            .or_else(|| {
+                map_entry_types(clean)
+                    .filter(|_| through >= Through::MapValues)
+                    .map(|(_, value)| value)
+            })?;
+        Some(normalize_type(inner).into_owned())
+    })
+    .take(MAX_WRAPPER_DEPTH)
 }
 
 /// The declared types of the key and the value of an entry in the map a value
-/// of `type_name` is written as, both normalized, seen through the wrappers a
-/// map sits in — an `Option`, a `Box`, a `Vec`'s elements, a newtype struct —
-/// but not through another map's values, which a step of their own accounts
-/// for: a map nested in another's values is described by its own types, not
-/// the outer map's.
+/// of `type_name` is written as, seen through the wrappers a map sits in — an
+/// `Option`, a `Box`, a `Vec`'s elements, a newtype struct — but not through
+/// another map's values, which a step of their own accounts for: a map nested
+/// in another's values is described by its own types, not the outer map's.
 pub fn map_types(analyzer: &RustAnalyzer, type_name: &str) -> Option<(String, String)> {
-    let mut current = normalize_type(type_name).into_owned();
-    for _ in 0..MAX_WRAPPER_DEPTH {
-        if let Some((key, value)) = map_entry_types(&current) {
-            return Some((
-                normalize_type(key).into_owned(),
-                normalize_type(value).into_owned(),
-            ));
-        }
-        // A newtype struct is written as the map it holds (`unwrap_newtypes`).
-        if let Some(held) = newtype_held(analyzer, &current) {
-            current = normalize_type(held).into_owned();
-            continue;
-        }
-        // Normalized again, as in `position_type`: the
-        // `std::collections::HashMap<..>` of an `Option<std::..>` keeps its
-        // module path until it is stepped into.
-        let inner = single_value_wrapped_type(&current).or_else(|| array_element_type(&current))?;
-        current = normalize_type(inner).into_owned();
-    }
-    None
+    layers(analyzer, type_name, Through::Elements).find_map(|clean| {
+        map_entry_types(&clean).map(|(key, value)| (key.to_string(), value.to_string()))
+    })
 }
 
 /// The type the one field of `clean` is declared as, when `clean` — an already
@@ -173,48 +204,31 @@ fn newtype_held<'a>(analyzer: &'a RustAnalyzer, clean: &str) -> Option<&'a str> 
 ///
 /// [`TRANSPARENT_WRAPPERS`]: super::type_utils::TRANSPARENT_WRAPPERS
 pub fn written_through(type_name: &str, analyzer: &RustAnalyzer, through_option: bool) -> String {
-    let mut current = normalize_type(type_name).into_owned();
-    for _ in 0..MAX_WRAPPER_DEPTH {
-        let inner = newtype_held(analyzer, &current)
-            .or_else(|| wrapped_type(&current, &TRANSPARENT_WRAPPERS))
-            .or_else(|| extract_inner_type(&current, "Option<").filter(|_| through_option));
-        match inner {
-            Some(inner) => current = normalize_type(inner).into_owned(),
-            None => break,
-        }
-    }
-    current
+    let through = match through_option {
+        true => Through::Option,
+        false => Through::Unwritten,
+    };
+    layers(analyzer, type_name, through)
+        .last()
+        .unwrap_or_default()
 }
 
-/// The declared type of `position` in a value of `clean`, an already
-/// normalized type name: an element of a tuple or a fixed-size array, or a
-/// field of a registered tuple struct, seen through the wrappers a value of
-/// that type sits in — an `Option`, a `Box`, a `Vec`'s elements, a map's
-/// values.
-pub fn position_type(analyzer: &RustAnalyzer, clean: &str, position: usize) -> Option<String> {
-    let mut current = clean.to_string();
-    for _ in 0..MAX_WRAPPER_DEPTH {
-        if let Some(elements) = tuple_element_types(&current) {
-            return Some(normalize_type(elements.get(position)?).into_owned());
+/// The declared type of `position` in a value of `type_name`: an element of a
+/// tuple or a fixed-size array, or a field of a registered tuple struct, seen
+/// through the wrappers a value of that type sits in — an `Option`, a `Box`, a
+/// `Vec`'s elements, a map's values, a newtype struct.
+pub fn position_type(analyzer: &RustAnalyzer, type_name: &str, position: usize) -> Option<String> {
+    for clean in layers(analyzer, type_name, Through::MapValues) {
+        if let Some(elements) = tuple_element_types(&clean) {
+            return elements.get(position).map(|element| element.to_string());
         }
-        if let Some(info) = analyzer.get_type_info(&current) {
-            // A newtype struct is written as what it holds (`unwrap_newtypes`),
-            // so its positions are that value's.
-            if let Some(held) = info.newtype_field() {
-                current = normalize_type(&held.type_name).into_owned();
-                continue;
-            }
+        if let Some(info) = analyzer.get_type_info(&clean)
+            && info.newtype_field().is_none()
+        {
             let position = position.to_string();
             let field = info.fields()?.iter().find(|field| field.name == position)?;
-            return Some(normalize_type(&field.type_name).into_owned());
+            return Some(field.type_name.clone());
         }
-        // Normalized again: only the outermost name lost its module path, so
-        // the `std::collections::HashMap<..>` of an `Option<std::..>` still has
-        // its own.
-        let inner = single_value_wrapped_type(&current)
-            .or_else(|| array_element_type(&current))
-            .or_else(|| map_entry_types(&current).map(|(_, value)| value))?;
-        current = normalize_type(inner).into_owned();
     }
     None
 }
@@ -263,24 +277,19 @@ fn written_for<'a, 'f>(
 ) -> Option<&'a TypeInfo> {
     fields
         .into_iter()
-        .filter_map(|field| field_value_type(analyzer, field))
+        .filter_map(|field| struct_value_type(analyzer, &field.type_name))
         .find(|declared| declared.find_variant(name).is_some() || declared.written_name() == name)
 }
 
-/// The type a struct value written for `field` belongs to, through whatever
-/// wrappers the field's type is declared with — see [`value_type`].
-fn field_value_type<'a>(analyzer: &'a RustAnalyzer, field: &FieldInfo) -> Option<&'a TypeInfo> {
-    value_type_by(&field.type_name, |name| struct_value_type(analyzer, name))
-}
-
 /// The type whose fields a struct value written for a field declared as
-/// `type_name` (already normalized, wrappers removed) is made of: a registered
-/// type, or failing that one of the standard-library types `ron` reads as a
-/// struct of their own — see [`std_record_type`].
+/// `type_name` is made of: the registered type [`value_type`] finds, or failing
+/// that the standard-library type inside the same wrappers, when it is one
+/// `ron` reads as a struct of its own — see [`std_record_type`].
 fn struct_value_type<'a>(analyzer: &'a RustAnalyzer, type_name: &str) -> Option<&'a TypeInfo> {
-    analyzer
-        .get_type_info(type_name)
-        .or_else(|| std_record_type(type_name))
+    value_type(analyzer, type_name).or_else(|| {
+        let innermost = layers(analyzer, type_name, Through::MapValues).last()?;
+        std_record_type(&innermost)
+    })
 }
 
 /// The fields of a standard-library type that `ron` reads as a struct of its
@@ -362,11 +371,6 @@ pub fn std_record_type(type_name: &str) -> Option<&'static TypeInfo> {
     }
 }
 
-/// Deepest a chain of wrappers is followed by [`value_type`]. No declared type
-/// nests further than this by hand, and the bound keeps a malformed name from
-/// costing more than a few lookups.
-const MAX_WRAPPER_DEPTH: usize = 16;
-
 /// The registered type a struct or enum value written for a field declared as
 /// `type_name` belongs to, seeing through every wrapper on the way down — the
 /// way diagnostics recurse into a field's value.
@@ -377,39 +381,14 @@ const MAX_WRAPPER_DEPTH: usize = 16;
 /// a value of `Inner`, `Backend` and `Limits` respectively. Stripping a single
 /// generic layer stopped at `Box<Inner>`, and a map's `String,Limits` named no
 /// type at all, so hover, completion and go-to-definition found nothing there.
+///
+/// A newtype struct is not an answer, being written as what it holds
+/// (`unwrap_newtypes`): the `(a: 1)` of a field declared `Wrap(Inner)` is an
+/// `Inner`.
 pub fn value_type<'a>(analyzer: &'a RustAnalyzer, type_name: &str) -> Option<&'a TypeInfo> {
-    value_type_by(type_name, |name| analyzer.get_type_info(name))
-}
-
-/// [`value_type`], with the type a struct value's fields belong to looked up
-/// by `lookup` rather than in the analyzer alone.
-fn value_type_by<'a>(
-    type_name: &str,
-    lookup: impl Fn(&str) -> Option<&'a TypeInfo>,
-) -> Option<&'a TypeInfo> {
-    let mut current = normalize_type(type_name).into_owned();
-    for _ in 0..MAX_WRAPPER_DEPTH {
-        if let Some(info) = lookup(&current) {
-            // A newtype struct is written as what it holds (`unwrap_newtypes`):
-            // the `(a: 1)` of a field declared `Wrap(Inner)` is an `Inner`.
-            match info.newtype_field() {
-                Some(held) => {
-                    current = normalize_type(&held.type_name).into_owned();
-                    continue;
-                }
-                None => return Some(info),
-            }
-        }
-        let inner = single_value_wrapped_type(&current)
-            .or_else(|| array_element_type(&current))
-            .or_else(|| map_entry_types(&current).map(|(_, value)| value))?;
-        // The type arguments keep the module paths the source wrote, which
-        // only the outermost name is stripped of: an
-        // `Option<std::collections::HashMap<String, Server>>` holds a map that
-        // is recognised as one only once it is normalized in turn.
-        current = normalize_type(inner).into_owned();
-    }
-    None
+    layers(analyzer, type_name, Through::MapValues)
+        .filter_map(|clean| analyzer.get_type_info(&clean))
+        .find(|info| info.newtype_field().is_none())
 }
 
 // The types are read from Rust source, as a build script reads them.

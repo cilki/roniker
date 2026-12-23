@@ -286,16 +286,9 @@ pub fn variant_written_fields<'a>(
 /// an `Option` once the [`TRANSPARENT_WRAPPERS`] around it are seen through,
 /// at whatever depth: whether `None` and `Some(..)` are spellings of it.
 pub fn is_option_through_wrappers(clean: &str) -> bool {
-    let mut current = Cow::Borrowed(clean);
-    loop {
-        if current.starts_with("Option<") {
-            return true;
-        }
-        match wrapped_type(&current, &TRANSPARENT_WRAPPERS) {
-            Some(inner) => current = Cow::Owned(normalize_type(inner).into_owned()),
-            None => return false,
-        }
-    }
+    clean.starts_with("Option<")
+        || wrapped_type(clean, &TRANSPARENT_WRAPPERS)
+            .is_some_and(|inner| is_option_through_wrappers(&normalize_type(inner)))
 }
 
 /// Whether an already-normalized type name is one of Rust's numeric

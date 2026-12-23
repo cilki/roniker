@@ -416,13 +416,12 @@ impl<'a> NestedWalk<'a> {
             _ => None,
         };
         if let Some(elements) = elements {
-            let declared = super::type_utils::normalize_type(declared_type);
             for (index, element) in elements.iter().enumerate() {
                 if !self.touches(element) {
                     continue;
                 }
                 let Some(element_type) =
-                    super::navigation::position_type(self.analyzer, &declared, index)
+                    super::navigation::position_type(self.analyzer, declared_type, index)
                 else {
                     continue;
                 };
