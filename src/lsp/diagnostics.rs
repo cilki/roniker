@@ -125,7 +125,18 @@ struct ExpectedStruct<'a> {
     at_root: bool,
 }
 
-impl ExpectedStruct<'_> {
+impl<'a> ExpectedStruct<'a> {
+    /// What a value of the struct `info` contains.
+    fn of(info: &TypeInfo, analyzer: &'a RustAnalyzer, at_root: bool) -> Self {
+        Self {
+            fields: analyzer.effective_fields(info),
+            allow_unknown_fields: info.has_unresolved_flatten(analyzer),
+            has_default: info.has_default,
+            variant: None,
+            at_root,
+        }
+    }
+
     /// `" in variant 'V'"` when this value is an enum variant, else empty.
     fn in_variant(&self) -> String {
         match self.variant {
@@ -430,10 +441,12 @@ fn validate_typed_value(
     declared_type: &str,
     analyzer: &RustAnalyzer,
 ) -> Vec<Diagnostic> {
+    let declared = normalize_type(declared_type);
+
     // A suffixed number names its own type, and nothing below looks at the
     // suffix: the tree calls `5u8` an integer and `ron::Value` keeps only its
     // value, so it has to be settled here, before either is asked.
-    if let Some(tail) = number_suffix_mismatch(value_node, content, declared_type) {
+    if let Some(tail) = number_suffix_mismatch(value_node, content, &declared) {
         return vec![type_mismatch(value_node, content, &tail)];
     }
 
@@ -441,29 +454,23 @@ fn validate_typed_value(
     // configuration file is made of — needs none of the work below: the parse
     // tree has already classified the literal, and a kind that satisfies the
     // declared type settles the question on its own.
-    if literal_satisfies(value_node, content, declared_type) {
+    if tree_satisfies(value_node, content, &declared) {
         return Vec::new();
     }
 
     // A `ron::Value` or `serde_json::Value` reads whatever is written for it.
-    if crate::rust_analyzer::is_any_value(&normalize_type(declared_type)) {
+    if crate::rust_analyzer::is_any_value(&declared) {
         return Vec::new();
     }
 
-    // Deep validation: Vec<T>, Option<T>, plain custom structs/enums.
-    // validate_nested_value handles all generic-wrapper cases uniformly, so
-    // there are no per-container special cases here.
-    let deep = validate_nested_value(value_node, content, declared_type, analyzer);
-    if !deep.diagnostics.is_empty() {
-        return deep.diagnostics;
-    }
-    // The walk above went through the value itself and reported whatever it
-    // found there, value by value and at each value's own position, so there is
-    // nothing left for the surface check to learn — and learning it would mean
-    // deserializing the value all over again, which for the long array of
-    // structs a large config file mostly consists of is the whole document.
-    if deep.settled {
-        return Vec::new();
+    // Deep validation: Vec<T>, Option<T>, plain custom structs/enums. Where the
+    // walk goes through the value itself, it reports whatever it finds there at
+    // each value's own position, and the surface check below would only
+    // deserialize the value all over again to learn nothing more.
+    if let Some(diagnostics) =
+        validate_nested_value(value_node, content, declared_type, &declared, analyzer)
+    {
+        return diagnostics;
     }
 
     // Primitive / surface-level type check. The value's own source text carries
@@ -478,14 +485,15 @@ fn validate_typed_value(
     let Ok(value) = crate::ron_options().from_str::<Value>(text) else {
         return Vec::new();
     };
-    check_declared_type(&value, declared_type, text)
+    check_declared_type(&value, &declared, text)
         .map(|tail| type_mismatch(value_node, content, &tail))
         .into_iter()
         .collect()
 }
 
-/// What is wrong with the spelling of a number literal written for
-/// `declared_type`, worded as the tail of a "Type mismatch: ..." message.
+/// What is wrong with the spelling of a number literal written for `declared`,
+/// an already-normalized type name, worded as the tail of a "Type mismatch:
+/// ..." message.
 ///
 /// `ron` reads a suffixed literal only into the type its suffix names, however
 /// well the value would fit another: `5u8` for a `u16` is "Expected an 16-bit
@@ -505,7 +513,7 @@ fn validate_typed_value(
 fn number_suffix_mismatch(
     node: &tree_sitter::Node,
     content: &str,
-    declared_type: &str,
+    declared: &str,
 ) -> Option<String> {
     let text = super::ts_utils::node_text(node, content)?;
     let suffix = match node.kind() {
@@ -513,12 +521,11 @@ fn number_suffix_mismatch(
         "char" if is_byte_literal(text) => Some("u8"),
         _ => return None,
     };
-    let declared = normalize_type(declared_type);
     let Some(suffix) = suffix else {
-        return (has_radix_prefix(text) && matches!(declared.as_ref(), "f32" | "f64"))
+        return (has_radix_prefix(text) && matches!(declared, "f32" | "f64"))
             .then(|| format!("expected {declared}, got {text}, which reads only as an integer"));
     };
-    let required = required_number_suffix(&declared)?;
+    let required = required_number_suffix(declared)?;
     (suffix != required)
         .then(|| format!("expected {declared}, got {text}, which reads only as {suffix}"))
 }
@@ -558,8 +565,8 @@ fn required_number_suffix(declared: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether the parse tree on its own settles that this value fits
-/// `declared_type`.
+/// Whether the parse tree on its own settles that this value fits `declared`,
+/// an already-normalized type name.
 ///
 /// Tree-sitter has already classified every literal in the document, so a
 /// literal whose kind plainly satisfies the primitive it is written into needs
@@ -571,12 +578,6 @@ fn required_number_suffix(declared: &str) -> Option<&'static str> {
 /// Answering `false` is always safe: the value then goes through
 /// [`validate_nested_value`] and [`check_declared_type`] exactly as before, so
 /// this can only ever skip a check that would have found nothing.
-fn literal_satisfies(node: &tree_sitter::Node, content: &str, declared_type: &str) -> bool {
-    tree_satisfies(node, content, &normalize_type(declared_type))
-}
-
-/// [`literal_satisfies`] on an already-normalized type name, so that the
-/// recursion through generic wrappers doesn't renormalize at every layer.
 ///
 /// The wrappers are seen *through*: a document writes `Option<T>` as `Some(v)`,
 /// `None` or a bare `v`, and `Box<T>`/`Rc<T>`/`Arc<T>` as the inner value
@@ -617,12 +618,12 @@ fn tree_satisfies(node: &tree_sitter::Node, content: &str, declared: &str) -> bo
     // field holds a string. The integer ones fall through to the
     // `integer` arm below, which has the range the literal must fit, and the
     // record ones to the full check. An address is a string with a syntax of
-    // its own, which only the full check reads, and so is a byte string, which
-    // the tree calls a string too. So is a `&str` whose string has an escape in
-    // it, which `ron` can't lend out of the document.
+    // its own (which is why it doesn't take `""`), left to the full check. So
+    // is a byte string, which the tree calls a string too, and a `&str` whose
+    // string has an escape in it, which `ron` can't lend out of the document.
     if std_type(declared).map(|std| std.shape) == Some(StdShape::Text) {
         return node.kind() == "string"
-            && address_parser(declared).is_none()
+            && from_str_accepts(declared, "") == Some(true)
             && !is_byte_string(node, content)
             && !(declared == "&str"
                 && super::ts_utils::node_text(node, content).is_some_and(|t| t.contains('\\')));
@@ -636,7 +637,7 @@ fn tree_satisfies(node: &tree_sitter::Node, content: &str, declared: &str) -> bo
             super::ts_utils::node_text(node, content).is_some_and(|text| !is_byte_literal(text))
         }
         // An integer literal in a float field is fine — serde widens it — and
-        // [`check_type_mismatch`] deliberately lets it through — as long as it
+        // [`check_declared_type`] deliberately lets it through — as long as it
         // is decimal, since `ron` reads a float's digits as a float. Either way
         // a suffix has to name the field's own type: `ron` reads `1.5f64` and
         // `5u8` only as an `f64` and a `u8`, never as an `f32`.
@@ -686,44 +687,32 @@ fn struct_name_range(node: &tree_sitter::Node, content: &str) -> Range {
     first_line_range(&anchor, content)
 }
 
-/// What recursing into a value turned up.
-struct Nested {
-    diagnostics: Vec<Diagnostic>,
-    /// Whether the walk went through the value itself, leaving the surface
-    /// check in [`validate_typed_value`] nothing to add. Set only where the
-    /// walk reached the value the document actually wrote — the elements of an
-    /// array written for a `Vec`, the value inside an explicit `Some(..)` —
-    /// since that is what makes the surface check redundant rather than merely
-    /// expensive: it would have to deserialize the whole subtree to conclude
-    /// what the walk has just reported value by value, at each value's own
-    /// position.
-    settled: bool,
-}
-
 /// Recurse into a value whose declared type is a custom struct/enum, or a
 /// generic wrapper around one.
 ///
 /// This is the single place that decides how to unwrap generic wrappers
-/// (Vec<T>, Option<T>, …). Nothing is reported for a type we don't recurse
-/// into — the caller ([`validate_typed_value`]) checks those against the
-/// value's own shape instead.
+/// (Vec<T>, Option<T>, …).
+///
+/// `None` when there was nothing to recurse into — a primitive or a
+/// standard-library type, or a value that isn't written the way its wrapper is
+/// — which the caller ([`validate_typed_value`]) then checks by the value's own
+/// shape. `Some` settles the value, whether or not anything was reported.
+///
+/// `clean` is `field_type` normalized; `field_type` itself, spelled as the
+/// source has it, is only for a message to quote.
 fn validate_nested_value<'a>(
     value_node: &tree_sitter::Node<'a>,
     content: &str,
     field_type: &str,
+    clean: &str,
     analyzer: &RustAnalyzer,
-) -> Nested {
-    let mut diagnostics = Vec::new();
-    let mut settled = false;
-    let field_type_normalized = normalize_type(field_type);
-
-    // Helper closure to emit an "Unknown type" diagnostic at the value node
-    let unknown_type_diag = |inner: &str| {
-        error(
+) -> Option<Vec<Diagnostic>> {
+    let unknown_type = |inner: &str| {
+        Some(vec![error(
             super::ts_utils::node_to_lsp_range(value_node, content),
             codes::UNKNOWN_TYPE,
             format!("Unknown type '{}'", inner),
-        )
+        )])
     };
 
     // A wrapper around a custom type the analyzer never registered is reported
@@ -731,29 +720,26 @@ fn validate_nested_value<'a>(
     let unregistered =
         |inner: &str| is_custom_type(inner) && analyzer.get_type_info(inner).is_none();
 
-    if let Some(inner_type) = array_element_type(&field_type_normalized) {
+    if let Some(inner_type) = array_element_type(clean) {
         // A `Vec<T>` (or a `HashSet<T>`, which RON writes the same way)
         // written as an array: every element is validated against
         // `T` exactly the way a field's value is validated against the field's
         // type, so an element of the wrong shape is reported where it is
         // written rather than at the array as a whole — and an element that is
-        // itself a wrapper, a map or a struct is recursed into in turn. Having
-        // been through the array, we also know it is one, which is all the
-        // surface check in [`validate_typed_value`] still wants from it.
+        // itself a wrapper, a map or a struct is recursed into in turn.
         //
         // An array of plain literals that all fit never gets here: the tree
         // check in [`validate_typed_value`] has already settled it.
         if unregistered(inner_type) {
-            diagnostics.push(unknown_type_diag(inner_type));
-        } else if value_node.kind() == "array" {
-            for element in super::ts_utils::array_elements(value_node) {
-                diagnostics.extend(validate_typed_value(
-                    &element, content, inner_type, analyzer,
-                ));
-            }
-            settled = true;
+            return unknown_type(inner_type);
         }
-    } else if let Some(inner_type) = single_value_wrapped_type(&field_type_normalized) {
+        (value_node.kind() == "array").then(|| {
+            super::ts_utils::array_elements(value_node)
+                .iter()
+                .flat_map(|element| validate_typed_value(element, content, inner_type, analyzer))
+                .collect()
+        })
+    } else if let Some(inner_type) = single_value_wrapped_type(clean) {
         // A single-element wrapper. An `Option` field is usually written
         // `Some(value)`, and what is inside is checked against the inner type
         // exactly the way a field's value is checked against the field's type
@@ -775,38 +761,28 @@ fn validate_nested_value<'a>(
         // Only an `Option` has one: a `Some(..)` written for a `Box` is held to
         // the type inside like any other value, and `ron` refuses it.
         if unregistered(inner_type) {
-            diagnostics.push(unknown_type_diag(inner_type));
-        } else {
-            let is_option = field_type_normalized.starts_with("Option<");
-            if is_option && super::ts_utils::is_some(value_node, content) {
-                let held = FieldInfo {
-                    name: "0".to_string(),
-                    type_name: inner_type.to_string(),
-                    ..Default::default()
-                };
-                diagnostics.extend(validate_newtype_payload(
-                    value_node, content, "Some", &held, analyzer,
-                ));
-            } else if !(is_option
-                && super::ts_utils::node_text(value_node, content) == Some("None"))
-            {
-                diagnostics.extend(validate_typed_value(
-                    value_node, content, inner_type, analyzer,
-                ));
-            }
-            settled = true;
+            return unknown_type(inner_type);
         }
-    } else if let Some(element_types) = tuple_element_types(&field_type_normalized) {
+        let is_option = clean.starts_with("Option<");
+        let diagnostics = if is_option && super::ts_utils::is_some(value_node, content) {
+            let held = FieldInfo {
+                name: "0".to_string(),
+                type_name: inner_type.to_string(),
+                ..Default::default()
+            };
+            validate_newtype_payload(value_node, content, "Some", &held, analyzer)
+        } else if is_option && super::ts_utils::node_text(value_node, content) == Some("None") {
+            Vec::new()
+        } else {
+            validate_typed_value(value_node, content, inner_type, analyzer)
+        };
+        Some(diagnostics)
+    } else if let Some(element_types) = tuple_element_types(clean) {
         // A tuple or a fixed-size array, which RON writes the same way: a
         // parenthesized list of a fixed number of values, each with a type of
         // its own.
-        if let Some(found) =
-            validate_tuple_value(value_node, content, field_type, &element_types, analyzer)
-        {
-            settled = true;
-            diagnostics.extend(found);
-        }
-    } else if let Some((key_type, entry_type)) = map_entry_types(&field_type_normalized) {
+        validate_tuple_value(value_node, content, field_type, &element_types, analyzer)
+    } else if let Some((key_type, entry_type)) = map_entry_types(clean) {
         // A `HashMap`/`BTreeMap` written as a map: every key and every value is
         // checked against the type the map declares for it, exactly the way a
         // `Vec`'s elements are above, and reported where it is written. The
@@ -814,11 +790,12 @@ fn validate_nested_value<'a>(
         // without this a `{"main": Listener(prt: 80)}` passed silently and
         // then failed to load.
         if value_node.kind() == "map" {
+            let mut diagnostics = Vec::new();
             for (key, value) in super::ts_utils::map_entries(value_node) {
                 diagnostics.extend(validate_typed_value(&key, content, key_type, analyzer));
                 diagnostics.extend(validate_typed_value(&value, content, entry_type, analyzer));
             }
-            settled = true;
+            Some(diagnostics)
         } else if !super::ts_utils::struct_fields(value_node).is_empty() {
             // The struct spelling, `(main: Listener(..))`, with or without a
             // name in front: the mirror image of the `{..}` written for a
@@ -829,15 +806,17 @@ fn validate_nested_value<'a>(
             // that looks most like a correct one passed as clean. The tree
             // keeps the two apart. Nothing inside is looked at, since `ron`
             // never gets that far.
-            diagnostics.push(type_mismatch(
+            Some(vec![type_mismatch(
                 value_node,
                 content,
-                &format!("{field_type_normalized} is written as a map, in braces, not as a struct"),
-            ));
+                &format!("{clean} is written as a map, in braces, not as a struct"),
+            )])
+        } else {
+            // Anything else that isn't written as a map — a literal, an array,
+            // a tuple — is left to that surface check, which says so.
+            None
         }
-        // Anything else that isn't written as a map — a literal, an array, a
-        // tuple — is left to that surface check, which says so.
-    } else if let Some(nested_type_info) = analyzer.get_type_info(&field_type_normalized) {
+    } else if let Some(nested_type_info) = analyzer.get_type_info(clean) {
         // A plain struct/enum the workspace defines — validate the node
         // directly. Asked before the standard-library table below, so a
         // configuration crate that defines a `Duration` or a `Path` of its own
@@ -846,34 +825,29 @@ fn validate_nested_value<'a>(
         //
         // That judges the value whole — what it is, what it names and what is
         // inside it — so the surface check in [`validate_typed_value`], which
-        // only knows the standard library's types, has nothing to add: hence
-        // `settled`. Left to it, a correct `V4` written for an `IpAddr` enum
-        // of the workspace's own came back as a string missing its quotes.
-        diagnostics.extend(validate_node_with_type_info(
+        // only knows the standard library's types, has nothing to add. Left to
+        // it, a correct `V4` written for an `IpAddr` enum of the workspace's
+        // own came back as a string missing its quotes.
+        Some(validate_node_with_type_info(
             value_node,
             content,
             nested_type_info,
             analyzer,
             false,
-        ));
-        settled = true;
-    } else if std_type(&field_type_normalized).map(|std| std.shape) == Some(StdShape::Secret) {
+        ))
+    } else if std_type(clean).map(|std| std.shape) == Some(StdShape::Secret) {
         // After the analyzer, so a `Secret` of the workspace's own keeps its
         // own meaning. Judged whole here: the surface check knows neither of
         // the two names a secret is written under.
-        diagnostics.extend(validate_secret(value_node, content, &field_type_normalized));
-        settled = true;
-    } else if is_custom_type(&field_type_normalized) {
+        Some(validate_secret(value_node, content, clean))
+    } else if is_custom_type(clean) {
         // Unknown custom type — report an error at the value node. A
         // standard-library type is not one of these: it is absent from the
         // analyzer because it is not defined in the workspace the analyzer
         // read, which says nothing about the build script.
-        diagnostics.push(unknown_type_diag(&field_type_normalized));
-    }
-
-    Nested {
-        diagnostics,
-        settled,
+        unknown_type(clean)
+    } else {
+        None
     }
 }
 
@@ -1136,13 +1110,7 @@ fn validate_newtype_payload(
                     .map(&mismatch)
                     .unwrap_or_default();
             }
-            let expected = ExpectedStruct {
-                fields: analyzer.effective_fields(inner),
-                allow_unknown_fields: inner.has_unresolved_flatten(analyzer),
-                has_default: inner.has_default,
-                variant: None,
-                at_root: false,
-            };
+            let expected = ExpectedStruct::of(inner, analyzer, false);
             validate_struct_node(node, content, &expected, analyzer)
         }
         NewtypePayload::Tuple {
@@ -1290,15 +1258,13 @@ fn validate_node_with_type_info<'a>(
             if let Some(diagnostic) = struct_spelling_error(node, content, type_info) {
                 return vec![diagnostic];
             }
-            // The names serde accepts: serialized names, `skip` excluded,
-            // `flatten` expanded when the analyzer can resolve the target.
-            let fields = analyzer.effective_fields(type_info);
-            if is_positional(&fields) {
+            let expected = ExpectedStruct::of(type_info, analyzer, at_root);
+            if is_positional(&expected.fields) {
                 return validate_positional_values(
                     node,
                     content,
                     type_info.written_name(),
-                    &fields,
+                    &expected.fields,
                     type_info.has_default,
                     analyzer,
                 );
@@ -1307,13 +1273,6 @@ fn validate_node_with_type_info<'a>(
             {
                 return vec![diagnostic];
             }
-            let expected = ExpectedStruct {
-                fields,
-                allow_unknown_fields: type_info.has_unresolved_flatten(analyzer),
-                has_default: type_info.has_default,
-                variant: None,
-                at_root,
-            };
             validate_struct_node(node, content, &expected, analyzer)
         }
         TypeKind::Enum(_) => validate_enum_node(node, content, type_info, analyzer),
@@ -1340,8 +1299,7 @@ fn values_in_order_error(
         "tuple" => true,
         _ => false,
     };
-    let mut cursor = node.walk();
-    if !in_order || node.children(&mut cursor).any(|child| child.is_error()) {
+    if !in_order || has_parse_error(node) {
         return None;
     }
     Some(type_mismatch(
@@ -1483,19 +1441,14 @@ fn validate_enum_node(
     }
 
     let expected = variant.effective_fields();
+    let label = format!("variant '{}'", named.name);
 
     // A newtype variant holds one value, filled into its parentheses the way
     // `unwrap_variant_newtypes` has it: `Run(a: 1)` for a `Run(Inner)`.
     if let [(_, held)] = expected.as_slice()
         && held.is_positional()
     {
-        return validate_newtype_payload(
-            node,
-            content,
-            &format!("variant '{}'", named.name),
-            held,
-            analyzer,
-        );
+        return validate_newtype_payload(node, content, &label, held, analyzer);
     }
     // A tuple variant's fields are named by position ("0", "1", ...), so they
     // are matched to the payload values in order rather than by name.
@@ -1503,13 +1456,12 @@ fn validate_enum_node(
         return validate_positional_values(
             node,
             content,
-            &format!("variant '{}'", named.name),
+            &label,
             &expected,
             type_info.has_default,
             analyzer,
         );
     }
-    let label = format!("variant '{}'", named.name);
     if let Some(diagnostic) = values_in_order_error(node, content, &label) {
         return vec![diagnostic];
     }
@@ -1631,52 +1583,98 @@ fn is_byte_string(node: &tree_sitter::Node<'_>, content: &str) -> bool {
 }
 
 /// What is wrong with a value declared to be the primitive or
-/// standard-library type `expected_type`, worded as the tail of a "Type
-/// mismatch: ..." message, or `None` when nothing is.
+/// standard-library type `clean`, an already-normalized name, worded as the
+/// tail of a "Type mismatch: ..." message, or `None` when nothing is.
 ///
-/// Judged from `value`, the value parsed as RON, and from `value_text`, its
-/// own source text, for the two things a `ron::Value` does not keep: a bare
-/// name, and the name and brackets of a struct. A struct or an enum of the
-/// workspace's own never gets here: [`validate_node_with_type_info`] judges it
-/// from the parse tree.
-fn check_declared_type(value: &Value, expected_type: &str, value_text: &str) -> Option<String> {
-    // `ron` reads a bare name — `localhost`, `tru`, `Production` — into `()`,
-    // so the shape check below would answer "got ()" for a value that
-    // contains no parentheses at all. Name what was written instead.
-    if matches!(value, Value::Unit) && is_identifier(value_text.trim()) {
-        return bare_name_mismatch(value_text.trim(), expected_type);
-    }
-    // Only a value written as a struct is read as the record; any other shape
-    // keeps the plainer "expected Duration, got string" below.
-    if matches!(value, Value::Map(_))
-        && let Some(tail) = std_record_mismatch(&normalize_type(expected_type), value_text, value)
-    {
+/// Judged from `value`, the value parsed as RON, and from `text`, its own
+/// source text, for the things a `ron::Value` does not keep: a bare name, the
+/// name and brackets of a struct, and an integer too long for it. A struct or
+/// an enum of the workspace's own never gets here, and neither does an
+/// `Option` or one of the [`TRANSPARENT_WRAPPERS`]: [`validate_nested_value`]
+/// settles each from the parse tree.
+fn check_declared_type(value: &Value, clean: &str, text: &str) -> Option<String> {
+    if let Some(tail) = unborrowable_mismatch(clean, value, text) {
         return Some(tail);
     }
-    // `ron` parses a decimal integer too long for even a `u128` or an `i128`
-    // into a float, so the shape check below would answer "got float" for a
-    // value with no decimal point in it. Deserializing it into an integer field
-    // fails with "Integer is out of bounds", which is what to say instead, and
-    // any other field but a float one is told it got a number, as for an
-    // integer that fits.
-    if matches!(
-        value,
-        Value::Number(ron::Number::F32(_) | ron::Number::F64(_))
-    ) && is_decimal_integer(value_text.trim())
-    {
-        let clean = normalize_type(expected_type);
-        if integer_bounds(&clean).is_some() {
-            let literal = value_text.trim().trim_start_matches('+');
-            return Some(format!("{literal} is out of range for {clean}"));
+    let std_shape = std_type(clean).map(|std| std.shape);
+
+    let found = match value {
+        // `ron` reads a bare name — `localhost`, `tru`, `Production` — into
+        // `()`. Name what was written instead of a value with parentheses that
+        // the document doesn't contain.
+        Value::Unit if is_identifier(text) => return Some(bare_name_mismatch(text, clean)),
+        Value::Unit if clean != "()" => "()",
+        Value::Bool(_) if clean != "bool" => "bool",
+        // A char literal (`'a'`) only ever deserializes into a `char`: `ron`
+        // refuses it for a string, a number or a bool alike.
+        Value::Char(_) if clean != "char" => "char",
+        // Any number fits a float field: serde widens an integer into one.
+        Value::Number(_) if matches!(clean, "f32" | "f64") => return None,
+        Value::Number(n) => {
+            let literal = IntegerValue::of(n);
+            // `ron` parses a decimal integer too long for even a `u128` or an
+            // `i128` into a float, which is an integer out of range all the
+            // same.
+            let is_integer = literal.is_some() || is_decimal_integer(text);
+            match integer_bounds(clean) {
+                // `ron` will not truncate a float literal into an integer.
+                _ if !is_integer => "float",
+                None => "number",
+                Some(bounds) if literal.is_some_and(|n| n.within(bounds)) => return None,
+                // `ron` refuses the document with "Integer is out of bounds",
+                // so it looks fine in the editor and then fails to load.
+                Some(_) => {
+                    let literal = literal.map_or_else(
+                        || text.trim_start_matches('+').to_string(),
+                        |literal| literal.to_string(),
+                    );
+                    return Some(format!("{literal} is out of range for {clean}"));
+                }
+            }
         }
-        if !matches!(clean.as_ref(), "f32" | "f64") {
-            return Some(format!("expected {clean}, got number"));
+        // A string fits the types RON writes as one: a `String`, a path, an
+        // address. An address is handed to the type's `FromStr`, and a
+        // document whose string doesn't parse fails to load ("invalid IP
+        // address syntax") however much it looks like a string field.
+        Value::String(string) if std_shape == Some(StdShape::Text) => {
+            return (from_str_accepts(clean, string) == Some(false))
+                .then(|| format!("\"{string}\" is not a valid {clean}"));
         }
-    }
-    if let Some(tail) = unborrowable_mismatch(&normalize_type(expected_type), value, value_text) {
-        return Some(tail);
-    }
-    check_type_mismatch(value, expected_type)
+        Value::String(_) => "string",
+        // A byte string, `b"..."`, is read only where serde asks for bytes:
+        // a borrowed `&[u8]`, or a field read through `serde_bytes`, which is
+        // never checked at all. `ron` refuses one for a `String` ("Expected
+        // string") and for a `Vec<u8>` ("Expected opening `[`") alike.
+        Value::Bytes(_) if clean != "&[u8]" => "byte string",
+        // [`validate_nested_value`] walks a `Vec`, a set or a slice written as
+        // an array element by element and never falls back on this, so the
+        // `Seq` here is the tuple spelling — `(1, 2)` — which `ron` refuses
+        // for each ("Expected opening `[`").
+        Value::Seq(_) if array_element_type(clean).is_some() => {
+            return Some(format!("{clean} is written as an array, not a tuple"));
+        }
+        // A `Result`'s `Ok(..)` and `Err(..)` are read as sequences. For a
+        // fixed-size array or a tuple, [`validate_tuple_value`] has checked
+        // what the type fixes from the parse tree, which can tell RON's tuple
+        // spelling from its array spelling where a `Value` cannot.
+        Value::Seq(_) if clean.starts_with("Result<") || clean.starts_with(['[', '(', '&']) => {
+            return None;
+        }
+        Value::Seq(_) => "array",
+        // `{..}` and `(name: ..)` both reach here as a `Map`, which fits a map
+        // or a std type written as a struct (`Duration`), the latter as far as
+        // the real type reads it. Nothing else: `ron` refuses a map for a
+        // `String`, a `Vec` or a set ("Expected string" / "Expected opening
+        // `[`").
+        Value::Map(_) if std_shape == Some(StdShape::Record) => {
+            return std_record_mismatch(clean, text, value);
+        }
+        Value::Map(_) if !is_wrapped_by(clean, &MAP_WRAPPERS) => "map/struct",
+        Value::Option(Some(_)) => "Some(...)",
+        Value::Option(None) => "None",
+        _ => return None,
+    };
+    Some(format!("expected {clean}, got {found}"))
 }
 
 /// What is wrong with `text`, a string or a byte string written for the
@@ -1690,7 +1688,6 @@ fn check_declared_type(value: &Value, expected_type: &str, value_text: &str) -> 
 /// and `ron` refuses the document ("Expected a borrowed string but found the
 /// string ... instead"). A raw string has no escapes, so it is always fine.
 fn unborrowable_mismatch(clean: &str, value: &Value, text: &str) -> Option<String> {
-    let text = text.trim();
     let (escapable, what) = match (clean, value) {
         ("&str", Value::String(_)) => (text.starts_with('"'), "string"),
         ("&[u8]", Value::Bytes(_)) => (text.starts_with("b\""), "byte string"),
@@ -1711,25 +1708,24 @@ fn is_decimal_integer(text: &str) -> bool {
 }
 
 /// What is wrong with the bare name `name` written for the non-custom type
-/// `expected_type`, worded as the tail of a "Type mismatch: ..." message.
+/// `clean`, worded as the tail of a "Type mismatch: ..." message.
 ///
 /// The usual causes are a string missing its quotes and a misspelled `true` or
 /// `false`, so those two get a hint at the fix.
-fn bare_name_mismatch(name: &str, expected_type: &str) -> Option<String> {
-    let clean_type = normalize_type(expected_type);
+fn bare_name_mismatch(name: &str, clean: &str) -> String {
     // `ron` reads a bare name into the same `Value::Unit` as `()`, but the
     // unit type itself is only ever written `()`: `nothing: Unit` fails to
     // load with "Expected unit".
-    let hint = if clean_type == "()" {
+    let hint = if clean == "()" {
         " (the unit value is written ())".to_string()
-    } else if std_type(&clean_type).map(|std| std.shape) == Some(StdShape::Text) {
+    } else if std_type(clean).map(|std| std.shape) == Some(StdShape::Text) {
         format!(" (strings are written in quotes: \"{name}\")")
-    } else if clean_type == "bool" {
+    } else if clean == "bool" {
         did_you_mean(name, ["true", "false"])
     } else {
         String::new()
     };
-    Some(format!("expected {clean_type}, got '{name}'{hint}"))
+    format!("expected {clean}, got '{name}'{hint}")
 }
 
 /// What is wrong with `text`, the value written for the standard-library
@@ -1823,159 +1819,24 @@ impl std::fmt::Display for IntegerValue {
     }
 }
 
-/// Check if a RON value matches the expected Rust type.
+/// Whether `s` parses with the `FromStr` of `target`, an already-normalized
+/// type name, or `None` when `target` is a type whose `FromStr` the server
+/// doesn't know: one of the consumer's own, say.
 ///
-/// Never asked of an `Option<T>`, a `Box<T>` or any other of the
-/// [`TRANSPARENT_WRAPPERS`]: [`validate_nested_value`] always looks through
-/// those to the value inside, reporting what it finds there, so
-/// [`validate_typed_value`] never falls back on this for one.
-fn check_type_mismatch(value: &Value, expected_type: &str) -> Option<String> {
-    let clean_type = normalize_type(expected_type);
-    // Use clean_type for error messages to avoid extra spaces
-    let display_type = &clean_type;
-
-    // What a standard-library type with no generic arguments accepts. These are
-    // judged by shape alone: the analyzer has no definition of a `PathBuf` to
-    // check a value against, only the knowledge that RON writes one as a
-    // string.
-    let std_shape = std_type(&clean_type).map(|std| std.shape);
-
-    match value {
-        Value::Bool(_) if clean_type != "bool" => {
-            return Some(format!("expected {}, got bool", display_type));
-        }
-        // A char literal (`'a'`) only ever deserializes into a `char`: `ron`
-        // refuses it for a string, a number or a bool alike.
-        Value::Char(_) if clean_type != "char" => {
-            return Some(format!("expected {}, got char", display_type));
-        }
-        Value::Number(n) => {
-            let is_float_value = matches!(n, ron::Number::F32(_) | ron::Number::F64(_));
-            let is_float_type = matches!(clean_type.as_ref(), "f32" | "f64");
-            let bounds = integer_bounds(&clean_type);
-
-            if is_float_value {
-                // A float literal only goes into a float field; `ron` will not
-                // truncate it into an integer one.
-                if !is_float_type {
-                    return Some(format!("expected {}, got float", display_type));
-                }
-            } else if bounds.is_none() && !is_float_type {
-                // Not a numeric field at all.
-                return Some(format!("expected {}, got number", display_type));
-            } else if let Some(bounds) = bounds
-                && let Some(literal) = IntegerValue::of(n)
-                && !literal.within(bounds)
-            {
-                // An integer literal the field's type cannot hold: `ron`
-                // refuses the document with "Integer is out of bounds", so the
-                // config looks fine in the editor and then fails to load. Note
-                // that an integer literal in a *float* field is fine — serde
-                // widens it — which is why that case falls through to `None`.
-                return Some(format!("{} is out of range for {}", literal, display_type));
-            }
-        }
-        // A string fits the types RON writes as one: a `String`, a path, an
-        // address.
-        Value::String(_) if std_shape != Some(StdShape::Text) => {
-            return Some(format!("expected {}, got string", display_type));
-        }
-        // An address is a string `ron` hands to the type's `FromStr`, and a
-        // document whose string doesn't parse fails to load ("invalid IP
-        // address syntax") however much it looks like a string field.
-        Value::String(text) => {
-            return address_parser(&clean_type)
-                .filter(|accepts| !accepts(text))
-                .map(|_| format!("\"{text}\" is not a valid {display_type}"));
-        }
-        // A byte string, `b"..."`, is read only where serde asks for bytes:
-        // a borrowed `&[u8]`, or a field read through `serde_bytes`, which is
-        // never checked at all. `ron` refuses one for a `String` ("Expected
-        // string") and for a `Vec<u8>` ("Expected opening `[`") alike.
-        Value::Bytes(_) if clean_type != "&[u8]" => {
-            return Some(format!("expected {display_type}, got byte string"));
-        }
-        Value::Seq(_) => {
-            if array_element_type(&clean_type).is_some() {
-                // [`validate_nested_value`] walks a `Vec`, a set or a slice
-                // written as an array element by element and never falls back
-                // on this, so the `Seq` here is the tuple spelling — `(1, 2)`
-                // — which `ron` refuses for each ("Expected opening `[`").
-                return Some(format!(
-                    "{display_type} is written as an array, not a tuple"
-                ));
-            } else if clean_type.starts_with("Result<") {
-                // Result variants like Ok(...) and Err(...) are serialized as tuples/arrays
-                return None;
-            } else if clean_type.starts_with(['[', '(', '&']) {
-                // A fixed-size array or a tuple. Where the type fixes the arity
-                // — `[T; N]` and `(A, B)` — that is checked from the parse
-                // tree in [`validate_tuple_value`], which can tell RON's
-                // tuple spelling from its array spelling where a `Value`
-                // cannot: both arrive here as the same `Seq`.
-                return None;
-            } else {
-                return Some(format!("expected {}, got array", display_type));
-            }
-        }
-        Value::Map(_) => {
-            // `{..}` and `(name: ..)` both reach here as a `Map`. Either fits a
-            // map, a struct the analyzer may know, or a std type written as a
-            // struct (`Duration`). Nothing else: `ron` refuses a map for a
-            // `String`, a `Vec` or a set ("Expected string" / "Expected
-            // opening `[`"), however uppercase the type's name is.
-            if is_wrapped_by(&clean_type, &MAP_WRAPPERS)
-                || is_custom_type(&clean_type)
-                || std_shape == Some(StdShape::Record)
-            {
-                return None;
-            }
-            return Some(format!("expected {}, got map/struct", display_type));
-        }
-        Value::Option(Some(_)) => {
-            return Some(format!("expected {}, got Some(...)", display_type));
-        }
-        Value::Option(None) => {
-            return Some(format!("expected {}, got None", display_type));
-        }
-        Value::Unit if clean_type != "()" => {
-            return Some(format!("expected {}, got ()", display_type));
-        }
-        _ => {}
-    }
-
-    None
-}
-
-/// Whether a string is a valid value of the address type `clean` — an
-/// already-normalized name — or `None` when `clean` is no address type.
-///
-/// serde reads these from a human-readable format through the type's own
-/// `FromStr`, so that is what decides: `"127.0.0.1"` is an `IpAddr` but not a
-/// `SocketAddr`, and `"[::1]:80"` a `SocketAddr` but not an `IpAddr`.
-fn address_parser(clean: &str) -> Option<fn(&str) -> bool> {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-    Some(match clean {
-        "IpAddr" => |s| s.parse::<IpAddr>().is_ok(),
-        "Ipv4Addr" => |s| s.parse::<Ipv4Addr>().is_ok(),
-        "Ipv6Addr" => |s| s.parse::<Ipv6Addr>().is_ok(),
-        "SocketAddr" => |s| s.parse::<SocketAddr>().is_ok(),
-        "SocketAddrV4" => |s| s.parse::<SocketAddrV4>().is_ok(),
-        "SocketAddrV6" => |s| s.parse::<SocketAddrV6>().is_ok(),
-        _ => return None,
-    })
-}
-
-/// Whether `s` parses with the `FromStr` of `target` — an already-normalized
-/// type name, the `T` of a `Secret<T>` — or `None` when `target` is a type
-/// whose `FromStr` the server doesn't know: one of the consumer's own, say.
+/// That is what decides the `T` of a `Secret<T>`, and an address wherever it is
+/// written, since serde reads one through its `FromStr`: `"127.0.0.1"` is an
+/// `IpAddr` but not a `SocketAddr`, and `"[::1]:80"` the other way around.
 fn from_str_accepts(target: &str, s: &str) -> Option<bool> {
+    use std::net::*;
     use std::num::*;
     macro_rules! parses {
         ($($name:literal $(| $alias:literal)* => $ty:ty),* $(,)?) => {
             match target {
-                $($name $(| $alias)* => return Some(s.parse::<$ty>().is_ok()),)*
-                _ => {}
+                $($name $(| $alias)* => Some(s.parse::<$ty>().is_ok()),)*
+                // `String`, `PathBuf`, `OsString`: any string at all.
+                _ => std_type(target)
+                    .filter(|std| std.shape == StdShape::Text)
+                    .map(|_| true),
             }
         };
     }
@@ -1997,14 +1858,10 @@ fn from_str_accepts(target: &str, s: &str) -> Option<bool> {
         "NonZeroI64" | "NonZero<i64>" => NonZeroI64,
         "NonZeroI128" | "NonZero<i128>" => NonZeroI128,
         "NonZeroIsize" | "NonZero<isize>" => NonZeroIsize,
+        "IpAddr" => IpAddr, "Ipv4Addr" => Ipv4Addr, "Ipv6Addr" => Ipv6Addr,
+        "SocketAddr" => SocketAddr, "SocketAddrV4" => SocketAddrV4,
+        "SocketAddrV6" => SocketAddrV6,
     }
-    if let Some(parse) = address_parser(target) {
-        return Some(parse(s));
-    }
-    // `String`, `PathBuf`, `OsString`: any string at all.
-    std_type(target)
-        .filter(|std| std.shape == StdShape::Text)
-        .map(|_| true)
 }
 
 /// The `T` of roniker's `Secret<T>` (`clean`, already normalized), which the
@@ -2088,16 +1945,17 @@ fn validate_secret(node: &tree_sitter::Node, content: &str, clean: &str) -> Vec<
         ));
     }
 
+    let Some(secret) = ts_utils::node_text(&value, content)
+        .and_then(|text| crate::ron_options().from_str::<String>(text).ok())
+    else {
+        return Vec::new();
+    };
     if name == "Plaintext" {
         // The application parses the plaintext into `T` with `FromStr`, so a
         // `Plaintext("eighty")` for a `Secret<u16>` fails to load however it
         // is written. Once encrypted it can't be told any more, so this is
         // the one chance to catch it.
-        let plaintext = ts_utils::node_text(&value, content)
-            .and_then(|text| crate::ron_options().from_str::<String>(text).ok());
-        if let Some(plaintext) = plaintext
-            && secret_plaintext_accepted(clean, &plaintext) == Some(false)
-        {
+        if secret_plaintext_accepted(clean, &secret) == Some(false) {
             return mismatch(format!(
                 "invalid {clean}: the plaintext is not a valid {}",
                 secret_plaintext_type(clean)
@@ -2105,12 +1963,7 @@ fn validate_secret(node: &tree_sitter::Node, content: &str, clean: &str) -> Vec<
         }
         return Vec::new();
     }
-    let Some(ciphertext) = ts_utils::node_text(&value, content)
-        .and_then(|text| crate::ron_options().from_str::<String>(text).ok())
-    else {
-        return Vec::new();
-    };
-    match crate::secret::ciphertext_error(&ciphertext) {
+    match crate::secret::ciphertext_error(&secret) {
         Some(reason) => mismatch(format!(
             "invalid {clean}: {}",
             reason.trim_start_matches("invalid secret: ")
