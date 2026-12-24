@@ -954,7 +954,8 @@ What gets offered depends on where in the value the cursor sits:
   newtype struct (`[|]` for a `Modes(Vec<Mode>)`). What a `Some(|)` wraps follows
   [RON extensions](#ron-extensions): a struct's fields (`host`, `port` for an
   `Option<Server>`), the type of the position the cursor is at for a tuple
-  (`Some(1, |)`), and nothing for a unit.
+  (`Some(1, |)`), and nothing for a unit, a struct without fields or a cursor
+  past a tuple's last position.
 - On the name of a value whose parentheses are already written
   (`server: Serv|erConfig(..)`, `mode: Cu|stom(level: 1)`): the names that fit
   there — the struct the field is declared as, or the enum's variants — and

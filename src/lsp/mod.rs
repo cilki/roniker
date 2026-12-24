@@ -5272,6 +5272,14 @@ mod tests {
             kind: TypeKind::Struct(vec![field("0", "u16")]),
             ..Default::default()
         });
+        for (name, unit) in [("crate::Marker", true), ("crate::Empty", false)] {
+            analyzer.add_type(TypeInfo {
+                name: name.to_string(),
+                kind: TypeKind::Struct(Vec::new()),
+                unit,
+                ..Default::default()
+            });
+        }
         analyzer.add_type(TypeInfo {
             name: "crate::Config".to_string(),
             kind: TypeKind::Struct(vec![
@@ -5279,6 +5287,9 @@ mod tests {
                 field("step", "Step"),
                 field("port", "Port"),
                 field("tup", "Option<(u8, Mode)>"),
+                field("marker", "Option<Marker>"),
+                field("unit", "Option<()>"),
+                field("empty", "Option<Empty>"),
             ]),
             ..Default::default()
         });
@@ -5343,6 +5354,13 @@ mod tests {
             ("Config(tup: Some(1, F|ast))", vec!["Fast", "Slow"]),
             ("Config(tup: So|me(1, Fast))", vec!["Some(...)", "None"]),
             ("Config(tup: Some(|))", vec!["0"]),
+            // Nothing more can be written in these, which is not to say that
+            // nothing is known of what goes there.
+            ("Config(tup: Some(1, Fast, |))", vec![]),
+            ("Config(tup: (1, Fast, |))", vec![]),
+            ("Config(marker: Some(|))", vec![]),
+            ("Config(unit: Some(|))", vec![]),
+            ("Config(empty: Some(|))", vec![]),
             ("Config(port: |)", vec!["0"]),
         ] {
             assert_eq!(labels(document).await, expected, "{document}");

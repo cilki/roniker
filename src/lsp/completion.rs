@@ -894,25 +894,22 @@ fn value_completions(
         // Not a value: answered by `generate_field_completions`.
         CompletionContext::FieldName => Vec::new(),
         CompletionContext::FieldValue(slot) => {
-            let in_some = match slot.steps.last() {
-                Some(ValueStep::Some(index)) => Some(*index),
-                _ => None,
+            let last = slot.steps.last().copied();
+            let container = ValueSlot {
+                field: slot.field.clone(),
+                steps: slot.steps[..slot.steps.len().saturating_sub(1)].to_vec(),
             };
-            let completions = match (field_type(slot), in_some) {
-                (Some(t), Some(index)) => some_payload_completions(&t, index, analyzer),
-                (Some(t), None) => generate_value_completions_by_type(&t, analyzer),
-                (None, _) => Vec::new(),
-            };
-
-            // Only fall back to offering every workspace type when the field
-            // type couldn't be resolved to concrete value completions.
-            // Otherwise the type-directed suggestions above are the right
-            // (and only) ones — appending all types just buries them under,
-            // e.g., unrelated struct constructors for a `bool` or enum field.
-            if completions.is_empty() {
-                get_all_workspace_types(analyzer)
-            } else {
-                completions
+            match (field_type(slot), last) {
+                (Some(t), Some(ValueStep::Some(index))) => {
+                    some_payload_completions(&t, index, analyzer)
+                }
+                (Some(t), _) => value_or_any_completions(&t, analyzer),
+                // A tuple whose type is known has no type for a position only
+                // when the cursor is past its last one.
+                (None, Some(ValueStep::TupleElement(_))) if field_type(container).is_some() => {
+                    Vec::new()
+                }
+                (None, _) => get_all_workspace_types(analyzer),
             }
         }
         CompletionContext::ValueName(slot) => field_type(slot.clone())
@@ -925,6 +922,21 @@ fn value_completions(
     }
 }
 
+/// The values of `type_name`, or those of every workspace type when it is one
+/// nothing is known about.
+///
+/// Only then: next to the type-directed suggestions, which are the right (and
+/// only) ones, every type would just bury them under, e.g., unrelated struct
+/// constructors for a `bool` or enum field.
+fn value_or_any_completions(type_name: &str, analyzer: &RustAnalyzer) -> Vec<CompletionItem> {
+    let completions = generate_value_completions_by_type(type_name, analyzer);
+    if completions.is_empty() {
+        get_all_workspace_types(analyzer)
+    } else {
+        completions
+    }
+}
+
 /// Completions in the parentheses of an `Option`'s `Some(..)` holding a value
 /// of `held`, at the `index`-th position among the values written there.
 ///
@@ -932,7 +944,9 @@ fn value_completions(
 /// `Some` takes no parentheses of its own (see [`NewtypePayload`]): what goes
 /// in `Some(|)` for an `Option<Server>` is `Server`'s fields, as it would be
 /// in `Server(|)`, and for an `Option<(u8, Mode)>` the values of each position
-/// in turn. Anything else is a single value, completed as one.
+/// in turn. Anything else is a single value, completed as one. Nothing is
+/// offered where nothing more can be written: in the `Some()` of a unit, or
+/// past the last value.
 fn some_payload_completions(
     held: &str,
     index: usize,
@@ -946,11 +960,11 @@ fn some_payload_completions(
             .collect(),
         NewtypePayload::Tuple { fields, .. } => fields
             .get(index)
-            .map(|field| generate_value_completions_by_type(&field.type_name, analyzer))
+            .map(|field| value_or_any_completions(&field.type_name, analyzer))
             .unwrap_or_default(),
         NewtypePayload::Unit(_) => Vec::new(),
         NewtypePayload::Value | NewtypePayload::Unknown if index == 0 => {
-            generate_value_completions_by_type(held, analyzer)
+            value_or_any_completions(held, analyzer)
         }
         NewtypePayload::Value | NewtypePayload::Unknown => Vec::new(),
     }
