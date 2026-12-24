@@ -1309,155 +1309,126 @@ fn expand_type_aliases(
     if depth == 0 {
         return None;
     }
+    replace_paths(type_name, |path, after| {
+        let (arguments, past) = generic_arguments(after).unwrap_or((Vec::new(), after));
+        let (params, target) = lookup_alias(path, arguments.len(), aliases)?;
+        let target = replace_paths(target, |token, after| {
+            let index = params.iter().position(|param| *param == token)?;
+            Some((arguments[index].clone(), after))
+        })
+        .unwrap_or_else(|| target.to_string());
+        let expanded = expand_type_aliases(&target, aliases, depth - 1).unwrap_or(target);
+        Some((expanded, past))
+    })
+}
+
+/// `type_name` with paths in it replaced, or `None` when none was. `replace`
+/// is given each path and what follows it, and answers with what to write in
+/// the path's place and where to carry on from, or `None` to leave it.
+fn replace_paths<'a>(
+    type_name: &'a str,
+    replace: impl Fn(&'a str, &'a str) -> Option<(String, &'a str)>,
+) -> Option<String> {
+    let is_path_char = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
 
     let mut out = String::with_capacity(type_name.len());
     let mut changed = false;
     let mut rest = type_name;
     while let Some(start) = rest.find(is_path_char) {
-        out.push_str(&rest[..start]);
-        let after_start = &rest[start..];
-        let end = after_start
-            .find(|c: char| !is_path_char(c))
-            .unwrap_or(after_start.len());
-        let (path, after) = after_start.split_at(end);
-        rest = after;
-
-        let target = match generic_arguments(after) {
-            Some((arguments, past)) => {
-                let target = instantiate_generic_alias(path, &arguments, aliases);
-                if target.is_some() {
-                    rest = past;
-                }
-                target.map(Cow::Owned)
-            }
-            None => lookup_alias(path, aliases).map(Cow::Borrowed),
-        };
-        match target {
-            Some(target) => {
+        let (before, from_path) = rest.split_at(start);
+        let end = from_path
+            .find(|c| !is_path_char(c))
+            .unwrap_or(from_path.len());
+        let (path, after) = from_path.split_at(end);
+        out.push_str(before);
+        match replace(path, after) {
+            Some((replacement, past)) => {
                 changed = true;
-                match expand_type_aliases(&target, aliases, depth - 1) {
-                    Some(expanded) => out.push_str(&expanded),
-                    None => out.push_str(&target),
-                }
+                out.push_str(&replacement);
+                rest = past;
             }
-            None => out.push_str(path),
+            None => {
+                out.push_str(path);
+                rest = after;
+            }
         }
     }
     out.push_str(rest);
     changed.then_some(out)
 }
 
-/// Whether `c` can be part of a path in a type name.
-fn is_path_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == ':'
-}
-
 /// The generic arguments `after` opens with, lifetimes dropped, and what
 /// follows their closing `>`; `None` when it doesn't open with `<`.
 fn generic_arguments(after: &str) -> Option<(Vec<String>, &str)> {
     let list = after.trim_start().strip_prefix('<')?;
+    let (arguments, rest) = split_top_level(list, ',');
+    let arguments = arguments
+        .into_iter()
+        .map(|argument| strip_lifetimes(argument.trim()).trim().to_string())
+        .filter(|argument| !argument.is_empty())
+        .collect();
+    Some((arguments, rest.strip_prefix('>')?))
+}
+
+/// The parts of a list of type names split at each `separator`, leaving alone
+/// the ones nested inside a generic argument list, a tuple or an array —
+/// `Vec<(u8, u8)>, u16` has two parts, not three. The list ends at the bracket
+/// that closes it, when there is one, and what is left from there on comes
+/// second.
+pub(crate) fn split_top_level(list: &str, separator: char) -> (Vec<&str>, &str) {
+    let mut parts = Vec::new();
     let mut depth = 0usize;
-    let mut arguments = Vec::new();
     let mut start = 0;
+    let mut end = list.len();
     for (offset, c) in list.char_indices() {
         match c {
             '<' | '(' | '[' => depth += 1,
-            ')' | ']' => depth = depth.saturating_sub(1),
-            '>' if depth > 0 => depth -= 1,
-            ',' if depth == 0 => {
-                arguments.push(&list[start..offset]);
-                start = offset + 1;
+            '>' | ')' | ']' if depth == 0 => {
+                end = offset;
+                break;
             }
-            '>' => {
-                arguments.push(&list[start..offset]);
-                let arguments = arguments
-                    .into_iter()
-                    .map(|argument| strip_lifetimes(argument.trim()).trim().to_string())
-                    .filter(|argument| !argument.is_empty())
-                    .collect();
-                return Some((arguments, &list[offset + 1..]));
+            '>' | ')' | ']' => depth -= 1,
+            _ if c == separator && depth == 0 => {
+                parts.push(&list[start..offset]);
+                start = offset + c.len_utf8();
             }
             _ => {}
         }
     }
-    None
+    parts.push(&list[start..end]);
+    (parts, &list[end..])
 }
 
-/// The target of the generic alias `path` names, with `arguments` put in
-/// place of its parameters; `None` when no alias registered under `path` (or a
-/// tail of its path, as in [`lookup_alias`]) takes that many parameters.
-///
-/// An alias that takes only lifetimes is registered without parameters, so a
-/// use of one whose arguments were all lifetimes falls back to the plain
-/// lookup.
-fn instantiate_generic_alias(
+/// The parameters and the target of the alias `path` names that takes `arity`
+/// type and const parameters: the one registered under exactly that path, or
+/// else one whose path ends in it at a `::` boundary, the way a field
+/// declaration names a type by a tail of its path. An alias that takes only
+/// lifetimes is registered without parameters, and so has an arity of zero.
+fn lookup_alias<'a>(
     path: &str,
-    arguments: &[String],
-    aliases: &HashMap<String, String>,
-) -> Option<String> {
-    if arguments.is_empty() {
-        return lookup_alias(path, aliases).map(str::to_string);
-    }
+    arity: usize,
+    aliases: &'a HashMap<String, String>,
+) -> Option<(Vec<&'a str>, &'a str)> {
     let path = path.trim_start_matches("::");
     if path.is_empty() {
         return None;
     }
-    let (params, target) = aliases
-        .iter()
-        .filter_map(|(alias, target)| {
-            let (name, params) = alias.strip_suffix('>')?.split_once('<')?;
-            let matches = name == path
-                || name
-                    .strip_suffix(path)
-                    .is_some_and(|prefix| prefix.ends_with("::"));
-            let params: Vec<&str> = params.split(',').map(str::trim).collect();
-            (matches && params.len() == arguments.len()).then_some((name, params, target))
-        })
-        // Two aliases sharing the tail resolve to the same one every time.
-        .min_by_key(|(name, _, _)| *name)
-        .map(|(_, params, target)| (params, target))?;
-
-    let mut out = String::with_capacity(target.len());
-    let mut rest = target.as_str();
-    while let Some(start) = rest.find(is_path_char) {
-        out.push_str(&rest[..start]);
-        let after_start = &rest[start..];
-        let end = after_start
-            .find(|c: char| !is_path_char(c))
-            .unwrap_or(after_start.len());
-        let token = &after_start[..end];
-        match params.iter().position(|param| *param == token) {
-            Some(index) => out.push_str(&arguments[index]),
-            None => out.push_str(token),
-        }
-        rest = &after_start[end..];
-    }
-    out.push_str(rest);
-    Some(out)
-}
-
-/// The target of the alias `path` names: the alias registered under exactly
-/// that path, or else one whose path ends in it at a `::` boundary, the way a
-/// field declaration names a type by a tail of its path.
-fn lookup_alias<'a>(path: &str, aliases: &'a HashMap<String, String>) -> Option<&'a str> {
-    let path = path.trim_start_matches("::");
-    if path.is_empty() {
-        return None;
-    }
-    if let Some(target) = aliases.get(path) {
-        return Some(target);
-    }
-    // Two aliases sharing the tail resolve to the same one every time, rather
-    // than to whichever the map iterates first.
     aliases
         .iter()
-        .filter(|(alias, _)| {
-            alias
-                .strip_suffix(path)
-                .is_some_and(|prefix| prefix.ends_with("::"))
+        .filter_map(|(alias, target)| {
+            let generic = alias.strip_suffix('>').and_then(|a| a.split_once('<'));
+            let (name, params) = match generic {
+                Some((name, params)) => (name, params.split(',').map(str::trim).collect()),
+                None => (alias.as_str(), Vec::new()),
+            };
+            let prefix = name.strip_suffix(path)?;
+            let matches = prefix.is_empty() || prefix.ends_with("::");
+            (matches && params.len() == arity).then_some((name, params, target.as_str()))
         })
-        .min_by_key(|(alias, _)| alias.as_str())
-        .map(|(_, target)| target.as_str())
+        // Two aliases sharing the tail resolve to the same one every time,
+        // rather than to whichever the map iterates first.
+        .min_by_key(|(name, _, _)| (*name != path, *name))
+        .map(|(_, params, target)| (params, target))
 }
 
 #[cfg(feature = "analyze")]

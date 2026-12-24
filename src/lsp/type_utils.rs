@@ -1,5 +1,5 @@
 //! Shared helpers for working with Rust type names extracted by the analyzer.
-use crate::rust_analyzer::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo};
+use crate::rust_analyzer::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, split_top_level};
 use std::borrow::Cow;
 
 /// Get the last path segment of a fully-qualified type name.
@@ -111,16 +111,8 @@ pub fn array_element_type(clean: &str) -> Option<&str> {
         // A `;` outside any nested brackets is the length of a `[T; N]`; one
         // inside them belongs to the element, as in a slice of arrays
         // `[[u8;2]]`.
-        let mut depth = 0usize;
-        for character in inner.chars() {
-            match character {
-                '<' | '(' | '[' => depth += 1,
-                '>' | ')' | ']' => depth = depth.saturating_sub(1),
-                ';' if depth == 0 => return None,
-                _ => {}
-            }
-        }
-        (!inner.is_empty()).then_some(inner)
+        let is_slice = !inner.is_empty() && split_top_level(inner, ';').0.len() == 1;
+        is_slice.then_some(inner)
     })
 }
 
@@ -349,7 +341,8 @@ pub fn tuple_element_types(clean: &str) -> Option<Vec<&str>> {
         // A one-element tuple keeps the trailing comma Rust needs to tell
         // `(T,)` from a parenthesized `T`, which leaves an empty last part.
         return Some(
-            split_top_level(inner)
+            split_top_level(inner, ',')
+                .0
                 .into_iter()
                 .filter(|part| !part.is_empty())
                 .collect(),
@@ -376,34 +369,10 @@ pub const MAP_WRAPPERS: [&str; 2] = ["HashMap<", "BTreeMap<"];
 /// its first two).
 pub fn map_entry_types(clean: &str) -> Option<(&str, &str)> {
     let inner = wrapped_type(clean, &MAP_WRAPPERS)?;
-    match split_top_level(inner).as_slice() {
+    match split_top_level(inner, ',').0.as_slice() {
         [key, value, ..] if !key.is_empty() && !value.is_empty() => Some((key, value)),
         _ => None,
     }
-}
-
-/// Split a comma-separated list of type names, leaving alone the commas nested
-/// inside a generic argument list, a tuple or an array — `(Vec<(u8, u8)>, u16)`
-/// has two elements, not four.
-fn split_top_level(list: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0;
-
-    for (offset, character) in list.char_indices() {
-        match character {
-            '<' | '(' | '[' => depth += 1,
-            '>' | ')' | ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                parts.push(&list[start..offset]);
-                start = offset + character.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    parts.push(&list[start..]);
-
-    parts
 }
 
 /// Largest absolute edit distance we ever treat as a plausible typo. Real
