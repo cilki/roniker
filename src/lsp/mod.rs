@@ -10,6 +10,7 @@ mod type_utils;
 
 use crate::rust_analyzer::{self, RustAnalyzer};
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
@@ -311,25 +312,25 @@ impl LanguageServer for Backend {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        let uri = params.text_document.uri.to_string();
+        let url = params.text_document.uri;
         let doc = Document::new(params.text_document.text);
 
         self.documents
             .write()
             .await
-            .insert(uri.clone(), doc.clone());
+            .insert(url.to_string(), doc.clone());
 
         // Publish diagnostics using root type from rust_analyzer
-        self.publish_diagnostics(&uri, &doc).await;
+        self.publish_diagnostics(url, &doc).await;
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        let uri = params.text_document.uri.to_string();
+        let url = params.text_document.uri;
 
         let doc = {
             let mut documents = self.documents.write().await;
             let doc = documents
-                .entry(uri.clone())
+                .entry(url.to_string())
                 .or_insert_with(|| Document::new(String::new()));
             for change in params.content_changes {
                 doc.apply_change(change);
@@ -338,17 +339,14 @@ impl LanguageServer for Backend {
         };
 
         // Publish diagnostics using root type from rust_analyzer
-        self.publish_diagnostics(&uri, &doc).await;
+        self.publish_diagnostics(url, &doc).await;
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        let uri = params.text_document.uri.to_string();
-        let doc = {
-            let documents = self.documents.read().await;
-            documents.get(&uri).cloned()
-        };
+        let url = params.text_document.uri;
+        let doc = self.documents.read().await.get(url.as_str()).cloned();
         if let Some(doc) = doc {
-            self.publish_diagnostics(&uri, &doc).await;
+            self.publish_diagnostics(url, &doc).await;
         }
     }
 
@@ -416,103 +414,80 @@ impl LanguageServer for Backend {
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let uri = params.text_document_position.text_document.uri.to_string();
-        let position = params.text_document_position.position;
 
         let documents = self.documents.read().await;
         let Some(doc) = documents.get(&uri) else {
             return Ok(None);
         };
 
-        // A document still being typed has delimiters it hasn't closed yet,
-        // which leaves tree-sitter nothing to say where the cursor is. It is
-        // completed from a copy that closes them at its end instead.
-        let closed = completion::with_closed_delimiters(&doc.content).map(|content| {
-            let tree = ts_utils::parse(&content);
-            (content, tree)
-        });
-        let (content, tree) = match &closed {
-            Some((content, tree)) => (content.as_str(), tree),
-            None => (doc.content.as_str(), &doc.tree),
-        };
+        // The document is completed as it is written, or from a copy in which
+        // what is still being typed parses: each step below that has something
+        // to rewrite replaces the copy with its own.
+        let mut content = Cow::Borrowed(doc.content.as_str());
+        let mut tree = doc.tree.clone();
+        let mut position = params.text_document_position.position;
 
-        let Some(root) = self.resolve_root_type_info(content, tree) else {
+        // A document still being typed has delimiters it hasn't closed yet,
+        // which leaves tree-sitter nothing to say where the cursor is. The
+        // copy closes them at its end.
+        if let Some(closed) = completion::with_closed_delimiters(&content) {
+            tree = ts_utils::parse(&closed);
+            content = Cow::Owned(closed);
+        }
+
+        let holder;
+        let Some(mut root) = self.resolve_root_type_info(&content, &tree) else {
             return Ok(None);
         };
 
         // A root newtype or tuple struct is written as values that belong to
-        // no field, which is what completion finds its way by. It is completed
-        // from a copy that writes it as the value of a field declared as the
-        // root type, in a struct of that one field.
-        let as_field = completion::root_as_field(root, content, position);
-        let (root, content, tree, position) = match &as_field {
-            Some(copy) => (
-                &copy.holder,
-                copy.content.as_str(),
-                &copy.tree,
-                copy.position,
-            ),
-            None => (root, content, tree, position),
-        };
-
-        // Nor does a tuple with more than one of its positions still empty,
-        // which is what accepting this server's own `(...)` snippet leaves:
-        // `(|, , )`. The other positions are given a value in the copy.
-        let filled =
-            completion::with_filled_positions(content, position).map(|(content, position)| {
-                let tree = ts_utils::parse(&content);
-                (content, tree, position)
-            });
-        let (content, tree, position) = match &filled {
-            Some((content, tree, position)) => (content.as_str(), tree, *position),
-            None => (content, tree, position),
-        };
-
-        // Parentheses just opened for an unnamed struct don't parse as one, so
-        // they are completed from a copy of the document in which they do —
-        // when the value written there really is a struct with named fields.
-        // A unit struct's `()` is already complete, and a tuple's or a tuple
-        // struct's parentheses take values, not field names.
-        if let Some(patched) = completion::with_open_unnamed_struct(content, position) {
-            let tree = ts_utils::parse(&patched);
-            if let Some(type_info) = self
-                .resolve_completion_owner_at(root, &patched, &tree, position)
-                .filter(|info| {
-                    info.fields().is_some_and(|fields| {
-                        !fields.is_empty() && !fields.iter().any(|f| f.is_positional())
-                    })
-                })
-            {
-                return Ok(Some(CompletionResponse::Array(self.for_client(
-                    completion::generate_completions_for_type(
-                        &tree,
-                        &patched,
-                        position,
-                        type_info,
-                        &self.rust_analyzer,
-                    ),
-                ))));
-            }
+        // no field, which is what completion finds its way by. The copy writes
+        // it as the value of a field declared as the root type, in a struct of
+        // that one field.
+        if let Some(copy) = completion::root_as_field(root, &content, position) {
+            holder = copy.holder;
+            root = &holder;
+            (content, tree, position) = (Cow::Owned(copy.content), copy.tree, copy.position);
         }
 
-        // Any other value's parentheses hold values, and are completed from a
-        // copy in which they parse as a tuple: the `( )` an editor leaves after
-        // `(` and Enter doesn't parse at all.
-        let tupled = completion::with_open_unnamed_tuple(content, position).map(|content| {
-            let tree = ts_utils::parse(&content);
-            (content, tree)
-        });
-        let (content, tree) = match &tupled {
-            Some((content, tree)) => (content.as_str(), tree),
-            None => (content, tree),
-        };
+        // Nor does a tuple parse with more than one of its positions still
+        // empty, which is what accepting this server's own `(...)` snippet
+        // leaves: `(|, , )`. The copy gives the other positions a value.
+        if let Some((filled, moved)) = completion::with_filled_positions(&content, position) {
+            tree = ts_utils::parse(&filled);
+            (content, position) = (Cow::Owned(filled), moved);
+        }
 
-        let Some(type_info) = self.resolve_completion_owner_at(root, content, tree, position)
+        // Parentheses just opened for an unnamed value don't parse as what
+        // they will hold. The copy makes a struct of them when the value
+        // written there really is a struct with named fields, and otherwise a
+        // tuple: a unit struct's `()` is already complete, a tuple's or a tuple
+        // struct's parentheses take values rather than field names, and the
+        // `( )` an editor leaves after `(` and Enter doesn't parse at all.
+        let opened = completion::with_open_unnamed_struct(&content, position)
+            .map(|patched| (ts_utils::parse(&patched), patched))
+            .filter(|(tree, patched)| {
+                self.resolve_completion_owner_at(root, patched, tree, position)
+                    .and_then(|info| info.fields())
+                    .is_some_and(|fields| {
+                        !fields.is_empty() && !fields.iter().any(|f| f.is_positional())
+                    })
+            })
+            .or_else(|| {
+                completion::with_open_unnamed_tuple(&content, position)
+                    .map(|patched| (ts_utils::parse(&patched), patched))
+            });
+        if let Some((patched_tree, patched)) = opened {
+            (content, tree) = (Cow::Owned(patched), patched_tree);
+        }
+
+        let Some(type_info) = self.resolve_completion_owner_at(root, &content, &tree, position)
         else {
             return Ok(None);
         };
         let completions = completion::generate_completions_for_type(
-            tree,
-            content,
+            &tree,
+            &content,
             position,
             type_info,
             &self.rust_analyzer,
@@ -942,35 +917,6 @@ impl Backend {
             None => (tree, content, position),
         };
 
-        // What the word refers to in the value `contexts` lead down to: a
-        // variant of the type that value is declared as when `name_only`,
-        // otherwise anything [`Backend::symbol_in`] finds in it.
-        let resolve_in = |contexts: &[tree_sitter_parser::TypeContext], name_only: bool| {
-            let owner = match (&as_field, contexts) {
-                // The first context of the copy is the struct it wrote around
-                // the root value. With no other, the cursor is on a value
-                // written for its one field with no struct value in between:
-                // `Fast`, `[Fast]`.
-                (Some(copy), [_]) => {
-                    return self.variant_of_value_at(&copy.holder, word, tree, content, position);
-                }
-                (Some(copy), [_, below @ ..]) => navigation::navigate_type_contexts(
-                    &self.rust_analyzer,
-                    navigation::step_type_context(&self.rust_analyzer, &copy.holder, &below[0]),
-                    below,
-                ),
-                (Some(_), []) => None,
-                (None, _) => {
-                    navigation::navigate_type_contexts(&self.rust_analyzer, root, contexts)
-                }
-            }?;
-            if name_only {
-                self.variant_of_value_at(owner, word, tree, content, position)
-            } else {
-                self.symbol_in(owner, word, tree, content, position)
-            }
-        };
-
         let contexts = tree_sitter_parser::find_type_context_at_position(tree, content, position);
 
         // The name of a newtype variant holding a struct, the `One` of
@@ -979,17 +925,36 @@ impl Backend {
         // and neither it nor any field of it names the variant. The variant is
         // one of the values the type around it declares there, as on the name
         // of any other value written with parentheses.
+        let start = as_field.as_ref().map_or(root, |copy| Some(&copy.holder));
         if tree_sitter_parser::on_struct_value_name(tree, content, position)
             && let Some((_, outer)) = contexts.split_last()
-            && let Some(variant) = resolve_in(outer, true)
+            && let Some(owner) =
+                navigation::navigate_type_contexts(&self.rust_analyzer, start, outer)
+            && let Some(variant) = self.variant_of_value_at(owner, word, tree, content, position)
         {
             return Some(variant);
         }
 
+        // The first context of the copy is the struct it wrote around the root
+        // value, which declares nothing a word could name: the path starts at
+        // the value below it. With none below, the cursor is on a value written
+        // for its one field with no struct value in between: `Fast`, `[Fast]`.
+        let symbol = match (&as_field, contexts.as_slice()) {
+            (Some(copy), [_]) => {
+                self.variant_of_value_at(&copy.holder, word, tree, content, position)
+            }
+            (Some(copy), path) => path.get(1).and_then(|first| {
+                let first = navigation::step_type_context(&self.rust_analyzer, &copy.holder, first);
+                navigation::navigate_type_contexts(&self.rust_analyzer, first, &path[1..])
+                    .and_then(|owner| self.symbol_in(owner, word, tree, content, position))
+            }),
+            (None, path) => navigation::navigate_type_contexts(&self.rust_analyzer, root, path)
+                .and_then(|owner| self.symbol_in(owner, word, tree, content, position)),
+        };
+
         // Nothing in the surrounding type accounts for the word, so it may name
         // a type outright.
-        resolve_in(&contexts, false)
-            .or_else(|| self.rust_analyzer.get_written_type(word).map(Symbol::Type))
+        symbol.or_else(|| self.rust_analyzer.get_written_type(word).map(Symbol::Type))
     }
 
     /// What `word`, at `position`, refers to in a value whose fields `owner`
@@ -1173,44 +1138,28 @@ impl Backend {
         found
     }
 
-    async fn publish_diagnostics(&self, uri: &str, doc: &Document) {
-        let content = &doc.content;
-        let url: Uri = match uri.parse() {
-            Ok(url) => url,
-            Err(_) => {
-                self.client
-                    .log_message(
-                        MessageType::ERROR,
-                        format!("Cannot publish diagnostics: invalid URI {}", uri),
-                    )
-                    .await;
-                return;
-            }
-        };
-
-        let diagnostics = match self.resolve_root_type_info(content, &doc.tree) {
+    async fn publish_diagnostics(&self, url: Uri, doc: &Document) {
+        let mut diagnostics = match self.resolve_root_type_info(&doc.content, &doc.tree) {
             Some(type_info) => diagnostics::validate_ron_with_analyzer(
-                content,
+                &doc.content,
                 Some(&doc.tree),
                 type_info,
                 &self.rust_analyzer,
             ),
             None => vec![],
         };
-
-        let diagnostics: Vec<_> = if self.info_diagnostics {
-            diagnostics
-        } else {
-            diagnostics
-                .into_iter()
-                .filter(|d| d.severity != Some(DiagnosticSeverity::INFORMATION))
-                .collect()
-        };
+        if !self.info_diagnostics {
+            diagnostics.retain(|d| d.severity != Some(DiagnosticSeverity::INFORMATION));
+        }
 
         self.client
             .log_message(
                 MessageType::LOG,
-                format!("Publishing {} diagnostics for {}", diagnostics.len(), uri),
+                format!(
+                    "Publishing {} diagnostics for {}",
+                    diagnostics.len(),
+                    url.as_str()
+                ),
             )
             .await;
         self.client
