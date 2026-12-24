@@ -654,7 +654,10 @@ each of its positions checked against the type that position declares, and a
 struct or enum sitting in one of those positions is validated like any other
 value. Completion offers the tuple spelling with one tab stop per position, and
 the *Add N required fields* quick-fix fills the positions in from their types
-(`pair: ("", 0)`, `triple: (0, 0, 0)`).
+(`pair: ("", 0)`, `triple: (0, 0, 0)`). Both write a tuple or an array of one
+with a trailing comma, `(0,)`: `ron` reads `(0)` too, but the grammar doesn't
+([#203](https://git.cilki.net/cilki/roniker/issues/203)), and the server
+misreads the rest of a document that holds one.
 
 Held by a `Some(..)` or a newtype variant, a tuple takes no parentheses of its
 own: an `Option<(String, u16)>` is `Some("a", 2)` (or the bare `("a", 2)`),

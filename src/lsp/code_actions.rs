@@ -999,6 +999,12 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
             .iter()
             .map(|element| generate_default_value_depth(element, analyzer, next))
             .collect();
+        // `ron` takes `(0)` as well, but the grammar loses the rest of the
+        // document over it, and the server then reports the wrong arity here
+        // and nothing after it.
+        if let [element] = elements.as_slice() {
+            return format!("({element},)");
+        }
         return format!("({})", elements.join(", "));
     }
 
@@ -1469,6 +1475,8 @@ mod tests {
         struct Cfg {
             pair: (String, u16),
             triple: [u32; 3],
+            single: (u8,),
+            only: [u8; 1],
             initial: char,
             tags: Vec<String>,
         }
@@ -1483,6 +1491,8 @@ mod tests {
             kind: TypeKind::Struct(vec![
                 field("pair", "(String, u16)"),
                 field("triple", "[u32; 3]"),
+                field("single", "(u8,)"),
+                field("only", "[u8; 1]"),
                 field("initial", "char"),
                 field("tags", "Vec<String>"),
             ]),
@@ -1495,6 +1505,14 @@ mod tests {
             ron::from_str::<Cfg>(&document).unwrap_or_else(|e| {
                 panic!("{title:?} produced {document:?}, which ron rejects: {e}")
             });
+            let mut errors = super::super::diagnostics::validate_ron_with_analyzer(
+                &document,
+                None,
+                &type_info,
+                &RustAnalyzer::new(),
+            );
+            errors.retain(|d| d.severity == Some(DiagnosticSeverity::ERROR));
+            assert!(errors.is_empty(), "{title:?}: {errors:?}");
         }
     }
 

@@ -1643,6 +1643,9 @@ fn generate_value_completions_by_type(
             // The unit type `()` takes exactly one value, and it is its own
             // spelling.
             Some(0) => value_item("()", "Unit value", "()"),
+            // `ron` takes `(1)` as well, but the grammar loses the rest of the
+            // document over it, and with it every diagnostic after it.
+            Some(1) => snippet_item("(...)", format!("{field_type} as a tuple of 1"), "($1,)"),
             // One tab stop per position, so the value can be filled in
             // left to right without counting the commas out by hand.
             Some(count) => snippet_item(
@@ -2167,6 +2170,14 @@ mod tests {
             completions("[u32; 3]"),
             vec![("(...)".to_string(), "($1, $2, $3)".to_string())]
         );
+        // A single value keeps a trailing comma, without which the grammar
+        // can't read it.
+        for type_name in ["(u16,)", "[u32; 1]"] {
+            assert_eq!(
+                completions(type_name),
+                vec![("(...)".to_string(), "($1,)".to_string())]
+            );
+        }
         // The unit type takes the one value it has.
         assert_eq!(
             completions("()"),
