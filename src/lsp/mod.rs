@@ -3,6 +3,7 @@ mod completion;
 mod diagnostics;
 mod format;
 mod navigation;
+mod rules;
 mod symbols;
 mod tree_sitter_parser;
 mod ts_utils;
@@ -394,10 +395,11 @@ impl LanguageServer for Backend {
 
         let value = match symbol {
             Symbol::Field { field, .. } => format!(
-                "```rust\n{}: {}\n```\n\n{}",
+                "```rust\n{}: {}\n```\n\n{}{}",
                 field.name,
                 field.type_name,
-                field.docs.as_deref().unwrap_or("")
+                field.docs.as_deref().unwrap_or(""),
+                rules::rules_markdown(&field.rules)
             ),
             Symbol::Variant { owner, variant } => format_variant_hover(&owner.name, variant),
             Symbol::Type(info) => format_type_hover(info),
@@ -1410,6 +1412,9 @@ fn push_field_list(hover_text: &mut String, fields: &[rust_analyzer::FieldInfo])
         if let Some(docs) = &field.docs {
             hover_text.push_str(" - ");
             hover_text.push_str(&indent_list_item_continuation(docs));
+        }
+        for rule in &field.rules {
+            hover_text.push_str(&format!("\n  - {rule}"));
         }
         hover_text.push('\n');
     }
@@ -6028,5 +6033,89 @@ mod tests {
                 "variant at column {character}"
             );
         }
+    }
+
+    /// A field's rules are listed wherever it is documented: hovering it,
+    /// hovering its struct, and completing its name.
+    #[tokio::test]
+    async fn hover_and_completion_list_the_rules_of_a_field() {
+        use crate::rust_analyzer::{Bound, Rule};
+
+        let mut analyzer = RustAnalyzer::with_root_type("crate::Config");
+        analyzer.add_type(TypeInfo {
+            name: "crate::Config".to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "port".to_string(),
+                type_name: "u16".to_string(),
+                docs: Some("Where to listen".to_string()),
+                rules: vec![
+                    Rule::Range {
+                        min: Some(Bound::Literal("1024".to_string())),
+                        max: None,
+                    },
+                    Rule::Unchecked("custom(is_free)".to_string()),
+                ],
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+        let uri: Uri = "file:///test/rules.ron".parse().unwrap();
+        let at = async |content: &str, character: u32| {
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content.to_string()));
+            TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(0, character),
+            }
+        };
+        let hover = async |content: &str, character: u32| {
+            let hover = backend
+                .hover(HoverParams {
+                    text_document_position_params: at(content, character).await,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                })
+                .await
+                .unwrap()
+                .expect("a hover");
+            match hover.contents {
+                HoverContents::Markup(markup) => markup.value,
+                other => panic!("not markup: {other:?}"),
+            }
+        };
+
+        let documented = "```rust\nport: u16\n```\n\nWhere to listen\n\n**Rules:**\n\
+                          \n- must be at least 1024\
+                          \n- must satisfy `custom(is_free)` (checked by the application)";
+        assert_eq!(hover("Config(port: 1)", 8).await, documented);
+        let on_struct = hover("Config(port: 1)", 2).await;
+        assert!(
+            on_struct.contains(" - Where to listen\n  - must be at least 1024\n"),
+            "{on_struct}"
+        );
+
+        let response = backend
+            .completion(CompletionParams {
+                text_document_position: at("Config()", 7).await,
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                context: None,
+            })
+            .await
+            .unwrap();
+        let items = match response {
+            Some(CompletionResponse::Array(items)) => items,
+            Some(CompletionResponse::List(list)) => list.items,
+            None => Vec::new(),
+        };
+        let port = items.iter().find(|item| item.label == "port").unwrap();
+        let Some(Documentation::MarkupContent(docs)) = &port.documentation else {
+            panic!("no documentation");
+        };
+        assert_eq!(docs.value, documented);
     }
 }

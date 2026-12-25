@@ -475,6 +475,15 @@ pub struct FieldInfo {
     /// `humantime_serde` is written `"30s"`.
     #[serde(default)]
     pub deserialize_with: bool,
+    /// The `#[garde(...)]` rules on the field, which its value has to satisfy
+    /// beyond fitting its type.
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    /// The rules declared inside the field's type don't apply to its value:
+    /// garde only descends into a field marked `#[garde(dive)]`, and this one
+    /// has other `garde` attributes, or none under `allow_unvalidated`.
+    #[serde(default)]
+    pub skips_nested_rules: bool,
 }
 
 impl FieldInfo {
@@ -898,7 +907,14 @@ impl TypeInfo {
                 if depth > 0
                     && let Some(inner) = analyzer.get_type_info(&field.type_name)
                 {
-                    out.extend(inner.effective_fields_depth(analyzer, depth - 1));
+                    let mut inner = inner.effective_fields_depth(analyzer, depth - 1);
+                    if field.skips_nested_rules {
+                        for (_, field) in &mut inner {
+                            field.rules.clear();
+                            field.skips_nested_rules = true;
+                        }
+                    }
+                    out.extend(inner);
                 }
                 continue;
             }
@@ -1430,6 +1446,9 @@ fn lookup_alias<'a>(
         .min_by_key(|(name, _, _)| (*name != path, *name))
         .map(|(_, params, target)| (params, target))
 }
+
+mod rules;
+pub use rules::{Bound, LengthMode, Rule};
 
 #[cfg(feature = "analyze")]
 mod analyze;

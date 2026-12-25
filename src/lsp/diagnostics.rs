@@ -1,3 +1,4 @@
+use super::rules::{drop_rule_violations, is_rule_violation, rule_violations};
 use super::type_utils::{
     MAP_WRAPPERS, NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, closest_name,
     extract_inner_type, is_custom_type, is_identifier, is_wrapped_by, map_entry_types,
@@ -25,6 +26,8 @@ pub mod codes {
     pub const UNKNOWN_VARIANT: &str = "unknown-variant";
     pub const UNKNOWN_TYPE: &str = "unknown-type";
     pub const TYPE_MISMATCH: &str = "type-mismatch";
+    /// A value of the right type that breaks a rule declared on its field.
+    pub const RULE_VIOLATION: &str = "rule-violation";
     /// An `#![enable(..)]` header turning on an extension that documents are
     /// never read with: `explicit_struct_names`.
     pub const UNSUPPORTED_EXTENSION: &str = "unsupported-extension";
@@ -47,7 +50,7 @@ fn code(code: &str) -> Option<NumberOrString> {
 /// An error diagnostic: every problem the validator reports is one of these,
 /// told apart by its stable `code`, but for the one hint,
 /// [`codes::REDUNDANT_EXTENSION`].
-fn error(range: Range, error_code: &str, message: String) -> Diagnostic {
+pub(super) fn error(range: Range, error_code: &str, message: String) -> Diagnostic {
     Diagnostic {
         range,
         severity: Some(DiagnosticSeverity::ERROR),
@@ -414,6 +417,9 @@ fn validate_struct_node(
 /// function knows which, so nothing is reported for the value, whatever it
 /// is — where holding it to the declared type marked a file the application
 /// loads as `expected Duration, got string`, or `unknown-type`.
+///
+/// A value that fits is then held to the field's rules. One that doesn't never
+/// loads, and garde only ever checks a value that did.
 fn validate_field_value(
     value_node: &tree_sitter::Node<'_>,
     content: &str,
@@ -423,7 +429,14 @@ fn validate_field_value(
     if field.deserialize_with {
         return Vec::new();
     }
-    validate_typed_value(value_node, content, &field.type_name, analyzer)
+    let mut diagnostics = validate_typed_value(value_node, content, &field.type_name, analyzer);
+    if field.skips_nested_rules {
+        drop_rule_violations(&mut diagnostics);
+    }
+    if diagnostics.iter().all(is_rule_violation) {
+        diagnostics.extend(rule_violations(value_node, content, field));
+    }
+    diagnostics
 }
 
 /// Validate one value against the type it is declared as.
@@ -665,7 +678,7 @@ fn tree_satisfies(node: &tree_sitter::Node, content: &str, declared: &str) -> bo
 
 /// The node's range, clipped to its first line. A multi-line node would
 /// otherwise produce an inverted column range.
-fn first_line_range(node: &tree_sitter::Node, content: &str) -> Range {
+pub(super) fn first_line_range(node: &tree_sitter::Node, content: &str) -> Range {
     use super::ts_utils;
 
     let start = ts_utils::node_start_position(node, content);
@@ -792,7 +805,10 @@ fn validate_nested_value<'a>(
         if value_node.kind() == "map" {
             let mut diagnostics = Vec::new();
             for (key, value) in super::ts_utils::map_entries(value_node) {
-                diagnostics.extend(validate_typed_value(&key, content, key_type, analyzer));
+                let mut in_key = validate_typed_value(&key, content, key_type, analyzer);
+                // garde descends into a map's values, never into its keys.
+                drop_rule_violations(&mut in_key);
+                diagnostics.extend(in_key);
                 diagnostics.extend(validate_typed_value(&value, content, entry_type, analyzer));
             }
             Some(diagnostics)
@@ -1070,6 +1086,14 @@ fn validate_newtype_payload(
     let named = ts_utils::struct_fields(node);
     let values = ts_utils::struct_values(node, content);
     let mismatch = |tail: String| vec![type_mismatch(node, content, &tail)];
+    // A struct or a tuple held here has no value of its own in the document for
+    // [`validate_field_value`] to be asked about.
+    let nested = |mut diagnostics: Vec<Diagnostic>| {
+        if held.skips_nested_rules {
+            drop_rule_violations(&mut diagnostics);
+        }
+        diagnostics
+    };
 
     if let Some(option) = ts_utils::option_spelled_in(node, content, &held.type_name) {
         return validate_field_value(&option, content, held, analyzer);
@@ -1111,7 +1135,7 @@ fn validate_newtype_payload(
                     .unwrap_or_default();
             }
             let expected = ExpectedStruct::of(inner, analyzer, false);
-            validate_struct_node(node, content, &expected, analyzer)
+            nested(validate_struct_node(node, content, &expected, analyzer))
         }
         NewtypePayload::Tuple {
             name,
@@ -1137,7 +1161,7 @@ fn validate_newtype_payload(
                     ),
                 )];
             }
-            validate_elements(
+            nested(validate_elements(
                 node,
                 content,
                 &format!("{name} in {label}"),
@@ -1145,7 +1169,7 @@ fn validate_newtype_payload(
                 &fields,
                 required_positions(fields.iter(), has_default),
                 |value, field| validate_field_value(value, content, field, analyzer),
-            )
+            ))
         }
         NewtypePayload::Unit(name) => {
             if named.is_empty() && values.is_empty() {
@@ -1765,8 +1789,10 @@ fn std_record_mismatch(clean: &str, text: &str, value: &Value) -> Option<String>
 /// `ron` parses an integer literal into the narrowest variant that holds it, so
 /// the variant says nothing about the field's declared type — only the value
 /// matters here.
-#[derive(Clone, Copy)]
-enum IntegerValue {
+///
+/// Ordered by value: whatever only a `u128` holds is above every `Signed`.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+pub(super) enum IntegerValue {
     Signed(i128),
     /// Above `i128::MAX`, which only a `u128` holds.
     Unsigned(u128),
@@ -1774,7 +1800,7 @@ enum IntegerValue {
 
 impl IntegerValue {
     /// The value of `n`, or `None` for a float.
-    fn of(n: &ron::Number) -> Option<Self> {
+    pub(super) fn of(n: &ron::Number) -> Option<Self> {
         Some(match *n {
             ron::Number::I8(v) => Self::Signed(v.into()),
             ron::Number::I16(v) => Self::Signed(v.into()),
@@ -1792,7 +1818,7 @@ impl IntegerValue {
 
     /// The value written as `text`, a plain decimal literal; `None` for any
     /// other spelling.
-    fn parse(text: &str) -> Option<Self> {
+    pub(super) fn parse(text: &str) -> Option<Self> {
         match text.parse::<i128>() {
             Ok(v) => Some(Self::Signed(v)),
             Err(_) => text.parse::<u128>().ok().map(Self::Unsigned),

@@ -1180,10 +1180,11 @@ fn markdown_docs(value: String) -> Documentation {
 /// serde expects in the RON file.
 fn field_completion(name: &str, field: &FieldInfo) -> CompletionItem {
     let signature = format!("```rust\n{}: {}\n```", name, field.type_name);
-    let value = match &field.docs {
+    let mut value = match &field.docs {
         Some(docs) => format!("{}\n\n{}", signature, docs),
         None => signature,
     };
+    value.push_str(&super::rules::rules_markdown(&field.rules));
 
     CompletionItem {
         label: name.to_string(),

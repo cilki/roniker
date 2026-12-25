@@ -12,12 +12,14 @@ a language server over stdin/stdout.
 - `src/rust_analyzer.rs` holds the type model shared by both halves:
   `RustAnalyzer`, `TypeInfo`, `TypeKind`, `FieldInfo`, `EnumVariant`, and the
   serde `rename_all` conventions.
+- `src/rust_analyzer/rules.rs` holds `Rule`, what a field's `garde` attribute
+  asks of its value (see [Value rules](#value-rules)).
 - `src/rust_analyzer/analyze.rs` parses Rust source with `syn` and extracts type
   definitions. It is compiled only under the `analyze` feature.
 - `src/lsp/` is the server (`lsp` feature). `mod.rs` holds the `serve` entry
   point and the LSP request handlers; the features live in `completion.rs`,
-  `diagnostics.rs`, `code_actions.rs`, `format.rs`, `navigation.rs` and
-  `symbols.rs`, with tree-sitter helpers in `tree_sitter_parser.rs`,
+  `diagnostics.rs`, `rules.rs`, `code_actions.rs`, `format.rs`,
+  `navigation.rs` and `symbols.rs`, with tree-sitter helpers in `tree_sitter_parser.rs`,
   `ts_utils.rs` and `type_utils.rs`.
 - `src/secret.rs` (`secrets` feature) is the one piece the application itself
   links against at runtime: `Secret<T>`, a field type written in the document
@@ -335,6 +337,8 @@ Each error is tagged with a stable code so editors can filter them:
   that are understood without being registered — and neither is roniker's own
   `Secret<T>`, nor `ron::Value`, `serde_json::Value` or `ron::Map` (see
   [Free-form values](#free-form-values)).
+- `rule-violation` - the value fits its type but breaks a rule declared on the
+  field (see [Value rules](#value-rules)).
 - `unsupported-extension` - the `#![enable(..)]` header turns on
   `explicit_struct_names` (see [RON extensions](#ron-extensions)).
 - `redundant-extension` - a *hint*, not an error, tagged `Unnecessary`: the
@@ -490,6 +494,49 @@ message naming it `BTreeMap<ron::Value,ron::Value>`.
 reads as its unit and a `serde_json::Value` as `null`, and a `ron::Map` as
 `{}`. Completion has no value of its own to offer for one, and falls back to
 every registered type, any of which it reads.
+
+### Value rules
+
+The analyzer reads the `#[garde(...)]` attributes of
+[garde](https://github.com/jprochazk/garde) on a struct's or a variant's fields
+into `FieldInfo::rules`, which a type registered by hand can fill in too.
+roniker doesn't depend on garde: it reads the attribute's text, and the
+application enforces the rules by calling `.validate()` on what it loaded.
+
+A value that breaks a rule is a `rule-violation` error on that value, naming
+the field as the document does: `port: must be at least 1024, got 80`. An
+element that breaks an `inner(..)` rule is named by its index (`ports[1]: ..`),
+and a value with no field of its own, like the one in `At(80)`, is called
+`value`. A value that doesn't fit its type is reported for that alone, since
+garde only sees a document that loaded.
+
+- **Checked**, on the types garde itself implements them for: `range` (integers
+  and floats), `length` (strings, sequences, sets and maps), `ascii`,
+  `alphanumeric`, `prefix`, `suffix` and `contains` (strings), and `inner(..)`
+  around any of them. `length` counts a string in bytes unless its mode
+  (`chars`, `utf16`) says otherwise. A set or a map is counted without its
+  duplicates. As in garde, an `Option` is seen through and `None` breaks no
+  rule.
+- **Shown but not checked**: every other rule (`custom`, `if`, `matches`,
+  `required`, `pattern`, `email`, `url`, ...), `length(graphemes, ..)`, every
+  rule of a field with an `adapt`, and a bound or a string that isn't a literal
+  (`min = MIN_PORT`), since the analyzer doesn't evaluate Rust. The other bound
+  of such a rule is still checked.
+- **Not checked at all**: a field read through `with`/`deserialize_with`, whose
+  written value isn't the one validated, and one of a type garde has no
+  implementation for, `Secret<T>` and the consumer's own types included.
+
+garde descends into a field's type only under `#[garde(dive)]`. The rules
+inside the type of a field that has a `garde` attribute without `dive`, or none
+under a container's `#[garde(allow_unvalidated)]`, are not reported there, and
+neither are those inside a map's keys. A field of a struct that doesn't use
+garde at all says nothing either way, and the rules inside its type are
+checked. A container's own `#[garde(custom(..))]` is not read, and neither is
+an attribute behind a `cfg_attr`.
+
+Hover and completion list a field's rules under its documentation, and hovering
+a struct lists them under each field. *Add N required fields* doesn't consider
+them: it fills in a `port` with a `min` of 1024 as `0`.
 
 ### Secrets
 

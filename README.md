@@ -14,6 +14,8 @@ file in your editor then gets you:
 - diagnostics for syntax errors, unknown or duplicate fields, missing required
   fields, unknown enum variants, and type mismatches, each with a stable code
   your editor can filter on
+- errors for values that break a rule you put on the field, like a minimum port
+  (see [Value rules](#value-rules))
 - quick-fixes that fill in missing fields, fix misspelled names, and remove
   unknown fields
 - document symbols, rename, and a formatter that keeps your comments and blank
@@ -161,6 +163,29 @@ be changed:
 Listing one of the three in an `#![enable(..)]` header doesn't change anything,
 and the server shows a hint saying it isn't needed. A header that turns on
 `explicit_struct_names` is an error.
+
+## Value rules
+
+If you validate your config with [garde](https://github.com/jprochazk/garde),
+the language server checks the same rules while you type:
+
+```rs
+#[derive(Deserialize, garde::Validate)]
+pub struct ServerConfig {
+  #[garde(range(min = 1024))]
+  port: u16,
+  #[garde(length(min = 1))]
+  host: String,
+}
+```
+
+`port: 80` is then an error in the editor (`port: must be at least 1024, got
+80`), and hovering `port` lists its rules. Rules the server can't evaluate, like
+`custom(..)`, are listed but not checked.
+
+Your application still has to call `.validate()` after loading the config.
+Nothing else is needed: the build script reads the attributes along with the
+rest of the struct.
 
 ## Secrets
 

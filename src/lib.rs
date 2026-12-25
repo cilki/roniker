@@ -50,7 +50,9 @@
 
 pub mod rust_analyzer;
 
-pub use rust_analyzer::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
+pub use rust_analyzer::{
+    Bound, EnumVariant, FieldInfo, LengthMode, Rule, RustAnalyzer, TypeInfo, TypeKind,
+};
 
 /// The [`ron::Options`] an application reads its configuration with, and the
 /// ones the language server checks a document against.

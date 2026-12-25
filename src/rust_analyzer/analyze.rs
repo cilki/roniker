@@ -125,7 +125,7 @@ impl RustAnalyzer {
                         ..type_info(
                             &item.ident,
                             &item.attrs,
-                            TypeKind::Struct(extract_fields(&item.fields, scope, cfg)),
+                            TypeKind::Struct(extract_fields(&item.fields, &item.attrs, scope, cfg)),
                             module_prefix,
                             file_path,
                             &hand_written,
@@ -147,6 +147,7 @@ impl RustAnalyzer {
                                 .map(|variant| {
                                     extract_variant(
                                         variant,
+                                        &item.attrs,
                                         rename_all_fields.as_deref(),
                                         scope,
                                         cfg,
@@ -438,10 +439,11 @@ fn type_info(
     }
 }
 
-/// The [`EnumVariant`] for `variant`, of an enum whose
-/// `#[serde(rename_all_fields = "...")]` is `rename_all_fields`.
+/// The [`EnumVariant`] for `variant`, of an enum declared with `enum_attrs`
+/// whose `#[serde(rename_all_fields = "...")]` is `rename_all_fields`.
 fn extract_variant(
     variant: &syn::Variant,
+    enum_attrs: &[Attribute],
     rename_all_fields: Option<&str>,
     scope: Scope<'_>,
     cfg: &BuildCfg,
@@ -454,7 +456,7 @@ fn extract_variant(
     let rename_all = serde_attrs
         .rename_all
         .or_else(|| rename_all_fields.map(str::to_string));
-    let mut fields = extract_fields(&variant.fields, scope, cfg);
+    let mut fields = extract_fields(&variant.fields, enum_attrs, scope, cfg);
     if serde_attrs.deserialize_with {
         fields = vec![read_with(fields)];
     }
@@ -781,10 +783,17 @@ impl syn::visit_mut::VisitMut for Scope<'_> {
     }
 }
 
-/// Extract FieldInfo entries from struct or enum-variant fields.
+/// Extract FieldInfo entries from the fields of a struct, or of a variant of an
+/// enum, declared with `container_attrs`.
 /// Unnamed (tuple) fields are named by their index among the fields `cfg`
 /// leaves in, which is the index the compiled type has.
-fn extract_fields(fields: &Fields, scope: Scope<'_>, cfg: &BuildCfg) -> Vec<FieldInfo> {
+fn extract_fields(
+    fields: &Fields,
+    container_attrs: &[Attribute],
+    scope: Scope<'_>,
+    cfg: &BuildCfg,
+) -> Vec<FieldInfo> {
+    let allow_unvalidated = garde_attributes::allows_unvalidated(container_attrs);
     fields
         .iter()
         .filter(|field| cfg.keeps(&field.attrs))
@@ -792,6 +801,7 @@ fn extract_fields(fields: &Fields, scope: Scope<'_>, cfg: &BuildCfg) -> Vec<Fiel
         .map(|(index, field)| {
             let mut serde_attrs = serde_attributes::extract_serde_attributes(&field.attrs);
             serde_attributes::extract_serde_as(&field.attrs, &field.ty, &mut serde_attrs);
+            let garde_attrs = garde_attributes::extract_garde_attributes(&field.attrs);
             let (name, line, column) = match &field.ident {
                 Some(ident) => {
                     let start = ident.span().start();
@@ -818,6 +828,8 @@ fn extract_fields(fields: &Fields, scope: Scope<'_>, cfg: &BuildCfg) -> Vec<Fiel
                 skip: serde_attrs.skip,
                 flatten: serde_attrs.flatten,
                 deserialize_with: serde_attrs.deserialize_with,
+                rules: garde_attrs.rules,
+                skips_nested_rules: !garde_attrs.dive && (garde_attrs.present || allow_unvalidated),
             }
         })
         .collect()
@@ -1167,6 +1179,209 @@ mod serde_attributes {
             Ok(())
         })?;
         Ok(name)
+    }
+}
+
+/// The `#[garde(...)]` attributes of <https://docs.rs/garde>, read as text: the
+/// analyzer doesn't depend on garde, and evaluates no Rust, so an argument that
+/// isn't a literal is kept only to be shown.
+mod garde_attributes {
+    use crate::rust_analyzer::{Bound, LengthMode, Rule};
+    use proc_macro2::TokenStream;
+    use syn::ext::IdentExt;
+    use syn::parse::{Parse, ParseStream, Parser};
+    use syn::punctuated::Punctuated;
+    use syn::spanned::Spanned;
+    use syn::{Attribute, Expr, ExprLit, ExprUnary, Lit, LitStr, Token, UnOp};
+
+    #[derive(Default)]
+    pub struct GardeAttributes {
+        /// Whether the field has a `garde` attribute at all.
+        pub present: bool,
+        pub rules: Vec<Rule>,
+        /// `dive`: the field's value is validated by its own type's rules.
+        pub dive: bool,
+    }
+
+    /// One item of a rule list: `ascii`, `prefix("a")`.
+    struct Item {
+        name: String,
+        /// What its parentheses hold; empty without any.
+        args: TokenStream,
+        source: String,
+    }
+
+    impl Parse for Item {
+        fn parse(input: ParseStream) -> syn::Result<Self> {
+            let ident = syn::Ident::parse_any(input)?;
+            let name = ident.to_string();
+            if !input.peek(syn::token::Paren) {
+                return Ok(Self {
+                    source: name.clone(),
+                    name,
+                    args: TokenStream::new(),
+                });
+            }
+            let content;
+            syn::parenthesized!(content in input);
+            let args: TokenStream = content.parse()?;
+            Ok(Self {
+                source: format!("{name}({})", source_of(&args)),
+                name,
+                args,
+            })
+        }
+    }
+
+    /// One argument of `range` or `length`: `min = 1`, `chars`.
+    struct Argument {
+        name: String,
+        value: Option<Expr>,
+    }
+
+    impl Parse for Argument {
+        fn parse(input: ParseStream) -> syn::Result<Self> {
+            let name = syn::Ident::parse_any(input)?.to_string();
+            let value = match input.parse::<Option<Token![=]>>()? {
+                Some(_) => Some(input.parse()?),
+                None => None,
+            };
+            Ok(Self { name, value })
+        }
+    }
+
+    /// The rules on a field. An attribute garde itself couldn't parse is
+    /// skipped, since the application doesn't compile with it.
+    pub fn extract_garde_attributes(attrs: &[Attribute]) -> GardeAttributes {
+        let mut out = GardeAttributes::default();
+        let mut items = Vec::new();
+        for attr in attrs.iter().filter(|attr| attr.path().is_ident("garde")) {
+            out.present = true;
+            if let Ok(list) = attr.parse_args_with(Punctuated::<Item, Token![,]>::parse_terminated)
+            {
+                items.extend(list);
+            }
+        }
+        out.dive = items.iter().any(|item| item.name == "dive");
+        // An adapter replaces how each rule is checked by code of the
+        // consumer's own, so none of them means what it says any more.
+        let adapted = items.iter().any(|item| item.name == "adapt");
+        out.rules = items
+            .iter()
+            .filter_map(|item| match (rule(item)?, adapted) {
+                (_, true) => Some(Rule::Unchecked(item.source.clone())),
+                (rule, false) => Some(rule),
+            })
+            .collect();
+        out
+    }
+
+    /// Whether a container is `#[garde(allow_unvalidated)]`, which lets its
+    /// fields go without an attribute as though each were `#[garde(skip)]`.
+    pub fn allows_unvalidated(attrs: &[Attribute]) -> bool {
+        attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("garde"))
+            .filter_map(|attr| attr.parse_args::<Item>().ok())
+            .any(|item| item.name == "allow_unvalidated")
+    }
+
+    /// The rule `item` declares, or `None` when it is no rule on the value.
+    fn rule(item: &Item) -> Option<Rule> {
+        let unchecked = || Rule::Unchecked(item.source.clone());
+        let text = |rule: fn(String) -> Rule| {
+            syn::parse2::<LitStr>(item.args.clone())
+                .map_or_else(|_| unchecked(), |lit| rule(lit.value()))
+        };
+        Some(match item.name.as_str() {
+            "skip" | "dive" | "adapt" | "rename" | "code" => return None,
+            "ascii" => Rule::Ascii,
+            "alphanumeric" => Rule::Alphanumeric,
+            "prefix" => text(Rule::Prefix),
+            "suffix" => text(Rule::Suffix),
+            "contains" => text(Rule::Contains),
+            "range" | "length" => bounded(item).unwrap_or_else(unchecked),
+            "inner" => {
+                let items = Punctuated::<Item, Token![,]>::parse_terminated
+                    .parse2(item.args.clone())
+                    .ok()?;
+                let rules: Vec<Rule> = items.iter().filter_map(rule).collect();
+                if rules.is_empty() {
+                    return None;
+                }
+                Rule::Inner(rules)
+            }
+            _ => unchecked(),
+        })
+    }
+
+    /// A `range` or `length` rule, or `None` for one with an argument the
+    /// analyzer doesn't know or without a bound.
+    fn bounded(item: &Item) -> Option<Rule> {
+        let args = Punctuated::<Argument, Token![,]>::parse_terminated
+            .parse2(item.args.clone())
+            .ok()?;
+        let (mut min, mut max) = (None, None);
+        let mut mode = LengthMode::default();
+        for Argument { name, value } in args {
+            match (name.as_str(), value) {
+                ("min", Some(value)) => min = Some(bound(&value)),
+                ("max", Some(value)) => max = Some(bound(&value)),
+                ("equal", Some(value)) => {
+                    min = Some(bound(&value));
+                    max = min.clone();
+                }
+                ("simple", None) => mode = LengthMode::Simple,
+                ("bytes", None) => mode = LengthMode::Bytes,
+                ("chars", None) => mode = LengthMode::Chars,
+                ("graphemes", None) => mode = LengthMode::Graphemes,
+                ("utf16", None) => mode = LengthMode::Utf16,
+                _ => return None,
+            }
+        }
+        if min.is_none() && max.is_none() {
+            return None;
+        }
+        Some(match item.name.as_str() {
+            "range" => Rule::Range { min, max },
+            _ => Rule::Length { mode, min, max },
+        })
+    }
+
+    fn bound(expr: &Expr) -> Bound {
+        fn number(expr: &Expr) -> Option<String> {
+            match expr {
+                Expr::Lit(ExprLit {
+                    lit: Lit::Int(int), ..
+                }) => Some(int.base10_digits().to_string()),
+                Expr::Lit(ExprLit {
+                    lit: Lit::Float(float),
+                    ..
+                }) => Some(float.base10_digits().to_string()),
+                Expr::Unary(ExprUnary {
+                    op: UnOp::Neg(_),
+                    expr,
+                    ..
+                }) => number(expr)
+                    .filter(|digits| !digits.starts_with('-'))
+                    .map(|digits| format!("-{digits}")),
+                _ => None,
+            }
+        }
+        match number(expr) {
+            Some(digits) => Bound::Literal(digits),
+            None => Bound::Expression(source_of(expr)),
+        }
+    }
+
+    /// `tokens` as the source spells them, on one line.
+    fn source_of(tokens: &impl quote::ToTokens) -> String {
+        let tokens = tokens.to_token_stream();
+        let source = tokens
+            .span()
+            .source_text()
+            .unwrap_or_else(|| tokens.to_string());
+        source.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 }
 
