@@ -1,8 +1,9 @@
 use super::tree_sitter_parser;
 use super::type_utils::{
     MAP_WRAPPERS, NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type,
-    is_number_type, is_wrapped_by, map_entry_types, missing_fields, newtype_payload,
-    normalize_type, ron_identifier, tuple_element_types, variant_written_fields, wrapped_type,
+    is_number_type, is_option_through_wrappers, is_wrapped_by, map_entry_types, missing_fields,
+    newtype_payload, normalize_type, ron_identifier, tuple_element_types, variant_written_fields,
+    wrapped_type,
 };
 use crate::rust_analyzer::{
     EnumVariant, FieldInfo, RustAnalyzer, StdShape, TypeInfo, TypeKind, std_type,
@@ -34,7 +35,7 @@ enum CompletionContext {
 
 /// Where a value being completed sits: the field it is written for, and the
 /// containers between that field's colon and the cursor.
-#[derive(Debug, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 struct ValueSlot {
     /// The field whose value it is.
     field: String,
@@ -52,10 +53,48 @@ impl ValueSlot {
 
     /// The type of the value at the cursor, given the type the field is
     /// declared as, followed down through [`Self::steps`].
+    ///
+    /// Directly in a `Some(..)` it is the whole of what the `Option` holds: a
+    /// struct or a tuple held there is written without parentheses of its own,
+    /// so the cursor may be at a field name or a position of it. For the type
+    /// of a value already written there, see [`Self::written`].
     fn resolve(&self, declared: String, analyzer: &RustAnalyzer) -> Option<String> {
-        self.steps
-            .iter()
-            .try_fold(declared, |declared, step| step.apply(&declared, analyzer))
+        let mut steps = self.steps.iter().peekable();
+        let mut current = declared;
+        while let Some(step) = steps.next() {
+            current = step.apply(&current, analyzer)?;
+            if let (ValueStep::Some(index), Some(next)) = (step, steps.peek()) {
+                // `Some(Some(..))` is the inner `Option`'s own spelling.
+                let nested_option = matches!(next, ValueStep::Some(_))
+                    && is_option_through_wrappers(&normalize_type(&current));
+                if !nested_option {
+                    current = position_in_some(current, *index, analyzer)?;
+                }
+            }
+        }
+        Some(current)
+    }
+
+    /// The type of the value written out at the cursor, given what
+    /// [`Self::resolve`] made of this slot: in a `Some(1, Fast)`, the type of
+    /// the position it is written in.
+    fn written(&self, resolved: String, analyzer: &RustAnalyzer) -> Option<String> {
+        match self.steps.last() {
+            Some(ValueStep::Some(index)) => position_in_some(resolved, *index, analyzer),
+            _ => Some(resolved),
+        }
+    }
+}
+
+/// The type of the `index`-th value written in the `Some(..)` of an `Option`
+/// of `held`: that of the position when `held` is a tuple, whose values go
+/// straight in the `Some` (see [`NewtypePayload`]), and otherwise `held`.
+fn position_in_some(held: String, index: usize, analyzer: &RustAnalyzer) -> Option<String> {
+    match newtype_payload(&held, analyzer) {
+        NewtypePayload::Tuple { fields, .. } => {
+            fields.get(index).map(|field| field.type_name.clone())
+        }
+        _ => Some(held),
     }
 }
 
@@ -137,14 +176,17 @@ pub fn value_type_at(
     match get_completion_context(tree, content, position) {
         CompletionContext::FieldValue(slot) | CompletionContext::ValueName(slot) => {
             let declared = analyzer.field_written_as(type_info, &slot.field)?;
-            slot.resolve(declared.type_name.clone(), analyzer)
+            slot.written(
+                slot.resolve(declared.type_name.clone(), analyzer)?,
+                analyzer,
+            )
         }
         // In the parentheses of a tuple struct or a tuple variant, at one of
         // its positions.
         CompletionContext::FieldName => {
             let fields = owner_fields(tree, content, position, type_info, analyzer)?;
             let (slot, _, field) = positional_slot(tree, content, position, &fields)?;
-            slot.resolve(field.type_name.clone(), analyzer)
+            slot.written(slot.resolve(field.type_name.clone(), analyzer)?, analyzer)
         }
     }
 }
@@ -873,7 +915,8 @@ fn value_completions(
                 completions
             }
         }
-        CompletionContext::ValueName(slot) => field_type(slot)
+        CompletionContext::ValueName(slot) => field_type(slot.clone())
+            .and_then(|resolved| slot.written(resolved, analyzer))
             .map(|t| generate_type_completions_by_type(&t, analyzer))
             .unwrap_or_default()
             .into_iter()

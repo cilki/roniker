@@ -35,37 +35,48 @@ pub fn step_type_context<'a>(
     info: &TypeInfo,
     context: &TypeContext,
 ) -> Option<&'a TypeInfo> {
-    let field = context.field_name.as_deref();
-    match (&context.type_name, field) {
-        (Some(type_name), _) => {
-            let named = step_by_type_name(analyzer, info, type_name, field)?;
-            // A newtype variant holding a struct is written with that struct's
-            // fields in the variant's own parentheses (`unwrap_variant_newtypes`):
-            // the fields inside `Run(..)` are those of the `Inner` it holds.
-            // Not when it holds an `Option` written out, `Opt(Some(..))`.
-            let held = named
-                .find_variant(type_name)
-                .and_then(|v| v.newtype_field())
-                .filter(|_| !context.holds_option);
-            match held {
-                Some(held) => match newtype_payload(&held.type_name, analyzer) {
-                    NewtypePayload::Struct(inner) => Some(inner),
-                    _ => Some(named),
-                },
-                None => Some(named),
-            }
-        }
+    let declared = type_declared_at(analyzer, info, context);
+    let Some(name) = context.type_name.as_deref() else {
         // The value omitted its struct name, so there is no name to look the
-        // type up by. The field it is written for declares it — in the
-        // position it is written in, when it is in one.
-        (None, Some(field)) => positional_value_type(
+        // type up by.
+        return declared;
+    };
+    let named = declared
+        .filter(|declared| is_written_with(declared, name))
+        .or_else(|| guess_by_type_name(analyzer, info, name))?;
+    // A newtype variant holding a struct is written with that struct's fields
+    // in the variant's own parentheses (`unwrap_variant_newtypes`): the fields
+    // inside `Run(..)` are those of the `Inner` it holds. Not when it holds an
+    // `Option` written out, `Opt(Some(..))`.
+    let held = named
+        .find_variant(name)
+        .and_then(|v| v.newtype_field())
+        .filter(|_| !context.holds_option);
+    match held.map(|held| newtype_payload(&held.type_name, analyzer)) {
+        Some(NewtypePayload::Struct(inner)) => Some(inner),
+        _ => Some(named),
+    }
+}
+
+/// The type that the place `context` describes, inside a value of `info`,
+/// declares for the struct value written there, whatever name that value is
+/// written with.
+fn type_declared_at<'a>(
+    analyzer: &'a RustAnalyzer,
+    info: &TypeInfo,
+    context: &TypeContext,
+) -> Option<&'a TypeInfo> {
+    match context.field_name.as_deref() {
+        // The field it is written for declares it — in the position it is
+        // written in, when it is in one.
+        Some(field) => positional_value_type(
             analyzer,
             &analyzer.field_written_as(info, field)?.type_name,
             &context.positions,
         ),
         // Written for no field, it is in a position of `info` itself: a tuple
         // struct's, or that of the tuple variant the value around it names.
-        (None, None) => {
+        None => {
             let (Step::Position(first), rest) = context.positions.split_first()? else {
                 return None;
             };
@@ -233,52 +244,30 @@ pub fn position_type(analyzer: &RustAnalyzer, type_name: &str, position: usize) 
     None
 }
 
-/// Resolve the type of a struct value written with `name` and nested in
-/// `info`.
-///
-/// The field the value is written for declares it, when `name` is what a value
-/// of that field's type is written with (see [`written_for`]): the
-/// `Custom(..)` of `b: Custom(..)` is a variant of `b`'s enum whatever
-/// `Custom` another field's enum has, and the `Prod(..)` of `mode: Prod(..)`
-/// one of `mode`'s even with a struct named `Prod` in the workspace. A value
-/// written for no field is one of the values of a tuple struct or a tuple
-/// variant — `Not(Flag(..))` — and the document doesn't say which, so every
-/// positional field of `info` is asked, an enum's being those of its variants.
-///
-/// A name those don't account for is looked up as a type in its own right,
-/// and failing that guessed at from everything else `info` declares.
-fn step_by_type_name<'a>(
+/// Guess the type of a struct value written with `name` and nested in `info`,
+/// for one that isn't of the type its place declares (see
+/// [`type_declared_at`]): the type of that name, and failing that the first one
+/// that anything in `info` declares and that has such a variant.
+fn guess_by_type_name<'a>(
     analyzer: &'a RustAnalyzer,
     info: &TypeInfo,
     name: &str,
-    field: Option<&str>,
 ) -> Option<&'a TypeInfo> {
-    let declared = match field {
-        Some(field) => written_for(analyzer, analyzer.field_written_as(info, field), name),
-        None => {
-            let positional = info.all_fields().filter(|field| field.is_positional());
-            written_for(analyzer, positional, name)
-        }
-    };
-    declared
-        .or_else(|| analyzer.get_written_type(name))
-        .or_else(|| written_for(analyzer, info.all_fields(), name))
+    analyzer
+        .get_written_type(name)
+        .or_else(|| {
+            info.all_fields()
+                .filter_map(|field| struct_value_type(analyzer, &field.type_name))
+                .find(|declared| is_written_with(declared, name))
+        })
         // Last, since nothing the workspace defines may be shadowed by it.
         .or_else(|| std_record_type(name))
 }
 
-/// The first type one of `fields` declares that a value written with `name`
-/// is a value of: an enum with a variant of that name, or the struct of that
-/// name.
-fn written_for<'a, 'f>(
-    analyzer: &'a RustAnalyzer,
-    fields: impl IntoIterator<Item = &'f FieldInfo>,
-    name: &str,
-) -> Option<&'a TypeInfo> {
-    fields
-        .into_iter()
-        .filter_map(|field| struct_value_type(analyzer, &field.type_name))
-        .find(|declared| declared.find_variant(name).is_some() || declared.written_name() == name)
+/// Whether a value of `info` is written with `name` in front of its
+/// parentheses: an enum's with that of a variant, a struct's with its own.
+fn is_written_with(info: &TypeInfo, name: &str) -> bool {
+    info.find_variant(name).is_some() || info.written_name() == name
 }
 
 /// The type whose fields a struct value written for a field declared as
@@ -421,7 +410,12 @@ mod tests {
             maybe_pair: Option<Pair>,
             step: Step,
             wrapped: Wrapped,
+            choice: (u8, Cache),
+            maybe_choice: Option<(u8, Vec<Cache>)>,
+            by_cache: BTreeMap<Cache, LogTarget>,
+            both: Both,
         }
+        pub enum Both { Of(LogTarget, Cache), Held((LogTarget, Cache)) }
         pub enum Step { Run(Prod), Pr(Pair), Opt(Option<Box<Prod>>), Held(Wrapped) }
         pub struct Wrapped(Prod);
         pub enum Rule { Rate(u32, Option<Prod>), Two(Prod, Region), Nested(u8, (u8, Prod)) }
@@ -520,6 +514,31 @@ mod tests {
             ("Config(pairs: Some([(1, (region: |))]))", "crate::Prod"),
             // A field's own unnamed value is unchanged.
             ("Config(prod: (region: |))", "crate::Prod"),
+        ] {
+            assert_eq!(owner_at(document).as_deref(), Some(expected), "{document}");
+        }
+    }
+
+    /// A named value written in a position, or as a map key, is a value of the
+    /// type declared there too. Its field's whole type was asked for a variant
+    /// of that name, which a tuple has none of, and then every other field: the
+    /// `File(..)` of `choice: (1, File(..))` was taken for the `LogTarget` of
+    /// `log`, whose `path` completion then offered in it. An enum no other
+    /// field is declared as resolved to nothing at all.
+    #[test]
+    fn test_named_value_in_a_position_resolves_to_the_position_type() {
+        for (document, expected) in [
+            ("Config(choice: (1, File(|)))", "crate::Cache"),
+            ("Config(maybe_choice: Some(1, [File(|)]))", "crate::Cache"),
+            ("Config(maybe_choice: (1, [File(|)]))", "crate::Cache"),
+            ("Config(by_cache: {File(|): Stderr})", "crate::Cache"),
+            ("Config(by_cache: {Memory: File(|)})", "crate::LogTarget"),
+            ("Config(both: Of(File(|), Memory))", "crate::LogTarget"),
+            ("Config(both: Of(Stderr, File(|)))", "crate::Cache"),
+            ("Config(both: Held(Stderr, File(|)))", "crate::Cache"),
+            // A name the position doesn't declare still falls back to the type
+            // it names.
+            ("Config(choice: (1, Prod(|)))", "crate::Prod"),
         ] {
             assert_eq!(owner_at(document).as_deref(), Some(expected), "{document}");
         }

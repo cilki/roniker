@@ -5459,6 +5459,8 @@ mod tests {
                 field("maybe_named", "Option<HashMap<String, Mode>>"),
                 field("maybe_route", "Option<(u8, Mode)>"),
                 field("maybe_wrapped", "Option<Modes>"),
+                field("maybe_all", "Option<(u8, Option<Mode>, Vec<Mode>, Server)>"),
+                field("twice", "Option<Option<(u8, Option<Mode>)>>"),
             ]),
             ..Default::default()
         });
@@ -5524,6 +5526,15 @@ mod tests {
             // Behind both.
             ("Config(maybe_wrapped: [|])", &variants),
             ("Config(maybe_wrapped: Some([|]))", &variants),
+            // In a position of a tuple, whose values go straight in the `Some`.
+            ("Config(maybe_all: Some(1, Some(|)))", &variants),
+            ("Config(maybe_all: Some(1, None, [|]))", &variants),
+            (
+                "Config(maybe_all: Some(1, None, [], Ser|ver(port: 1)))",
+                &vec!["Server"],
+            ),
+            ("Config(twice: Some(Some(|)))", &vec!["0"]),
+            ("Config(twice: Some(Some(1, Some(|))))", &variants),
             // The containers' own spellings are unchanged.
             ("Config(modes: |)", &vec!["[]", "[...]"]),
             ("Config(maybe_modes: Some(|))", &vec!["[]", "[...]"]),
@@ -5551,6 +5562,10 @@ mod tests {
             ("Config(maybe_modes: [Fa|st])", "No checks"),
             ("Config(maybe_named: {\"a\": Fa|st})", "No checks"),
             ("Config(maybe_route: (1, Fa|st))", "No checks"),
+            ("Config(maybe_route: Some(1, Fa|st))", "No checks"),
+            ("Config(maybe_all: Some(1, Some(Fa|st)))", "No checks"),
+            ("Config(maybe_all: Some(1, None, [Fa|st]))", "No checks"),
+            ("Config(twice: Some(Some(1, Fa|st)))", "No checks"),
             (
                 "Config(servers: {\"a\": (h|ost: \"a\")})",
                 "Where to connect",
