@@ -1272,6 +1272,14 @@ fn validate_node_with_type_info<'a>(
                 &format!("{written} is written as the value it holds alone, without {written}(..)"),
             )];
         }
+        // A newtype that holds itself comes back here with the same value,
+        // unless that is a `None` or a `Some(..)` for an `Option` on the way.
+        // There is no type to hold any other value to.
+        let spells_option = super::ts_utils::is_some(node, content)
+            || super::ts_utils::node_text(node, content) == Some("None");
+        if super::navigation::holds_itself(&held.type_name, analyzer, !spells_option) {
+            return Vec::new();
+        }
         return validate_field_value(node, content, held, analyzer);
     }
     if let Some(tail) = value_kind_mismatch(node, content, type_info, analyzer) {
@@ -8603,6 +8611,59 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh";
                 "{content}: ron says {loads:?}, the server says {errors:?}"
             );
         }
+    }
+
+    /// A newtype struct that holds itself through nothing a document writes
+    /// used to be walked around for the same value until the stack ran out,
+    /// which took the whole server down. Each `Some(..)` is still a level of
+    /// the value, and what sits next to the newtype is still checked.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_newtype_holding_itself_terminates() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                "pub struct Chain(Option<Box<Chain>>);
+                 pub struct A(Box<B>);
+                 pub struct B(Option<A>);
+                 pub struct Endless(Box<Endless>);
+                 pub struct Nested(Vec<Nested>);
+                 pub struct Config {
+                     #[serde(default)] chain: Chain,
+                     #[serde(default)] mutual: A,
+                     #[serde(default)] endless: Endless,
+                     #[serde(default)] nested: Nested,
+                     #[serde(default)] port: u16,
+                 }",
+            )
+            .unwrap();
+        let errors = |root: &str, content: &str| -> Vec<String> {
+            let root = analyzer.get_type_info(root).unwrap();
+            validate_ron_with_analyzer(content, None, root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect()
+        };
+
+        for value in ["None", "Some(None)", "5", "[]", "Some(5)", "Some(Some([]))"] {
+            for field in ["chain", "mutual", "endless"] {
+                let content = format!("Config({field}: {value}, port: \"x\")");
+                let found = errors("Config", &content);
+                assert_eq!(found.len(), 1, "{content}: {found:?}");
+                assert!(found[0].contains("expected u16"), "{content}: {found:?}");
+            }
+            assert_eq!(errors("Chain", value), Vec::<String>::new(), "{value}");
+        }
+        // The newtype's own name is still a mistake, at any depth.
+        for value in ["Chain(None)", "Some(Chain(None))"] {
+            assert_eq!(errors("Chain", value).len(), 1, "{value}");
+        }
+        // A collection in the cycle takes something from the document, so the
+        // value is checked all the way down.
+        assert_eq!(errors("Nested", "[[], [[]]]"), Vec::<String>::new());
+        assert_eq!(errors("Nested", "[[], [5]]").len(), 1);
     }
 
     /// An `#![enable(..)]` header listing one of the extensions every document

@@ -224,6 +224,19 @@ pub fn written_through(type_name: &str, analyzer: &RustAnalyzer, through_option:
         .unwrap_or_default()
 }
 
+/// Whether removing everything a document writes straight through from around
+/// `type_name`, as [`written_through`] does, never arrives at a type to write:
+/// a newtype struct that holds itself, like a `Chain(Option<Box<Chain>>)` seen
+/// through its `Option`. Following such a type without taking anything from
+/// the document would go round forever.
+pub fn holds_itself(type_name: &str, analyzer: &RustAnalyzer, through_option: bool) -> bool {
+    let through = match through_option {
+        true => Through::Option,
+        false => Through::Unwritten,
+    };
+    layers(analyzer, type_name, through).count() == MAX_WRAPPER_DEPTH
+}
+
 /// The declared type of `position` in a value of `type_name`: an element of a
 /// tuple or a fixed-size array, or a field of a registered tuple struct, seen
 /// through the wrappers a value of that type sits in — an `Option`, a `Box`, a

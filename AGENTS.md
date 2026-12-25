@@ -69,7 +69,12 @@ these four:
   (`Port is written as the value it holds alone, without Port(..)`), and what
   is written is checked against the held field's type. That holds wherever
   the newtype sits, the root value included, and through any number of
-  newtypes: a `Wrap(Inner)` is written `(a: 1)` or `Inner(a: 1)`.
+  newtypes: a `Wrap(Inner)` is written `(a: 1)` or `Inner(a: 1)`. A newtype
+  that holds itself through nothing but newtypes, `Option`s and transparent
+  wrappers (`struct Chain(Option<Box<Chain>>)`) has no innermost type to check
+  against: `None` and `Some(..)` are read as its `Option`'s and are all that
+  completion offers, and nothing is reported for any other value, though `ron`
+  refuses it.
 - `implicit_some`: an `Option<T>` takes a bare `T` as well as `Some(..)` and
   `None`, the bare value checked against `T`.
 - `unwrap_variant_newtypes`: what a newtype variant (one positional field,

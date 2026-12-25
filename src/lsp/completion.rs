@@ -1,3 +1,4 @@
+use super::navigation::holds_itself;
 use super::tree_sitter_parser;
 use super::type_utils::{
     MAP_WRAPPERS, NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type,
@@ -1633,6 +1634,17 @@ fn generate_value_completions_by_type(
         // A newtype struct is written as the value it holds
         // (`unwrap_newtypes`), and takes the values that does.
         if let Some(held) = type_info.newtype_field() {
+            // One that holds itself has no innermost type to take values from,
+            // only the spellings of an `Option` on the way round, if any.
+            if holds_itself(&held.type_name, analyzer, true) {
+                return match holds_itself(&held.type_name, analyzer, false) {
+                    true => Vec::new(),
+                    false => vec![
+                        snippet_item("Some()", "Some variant", "Some($0)"),
+                        value_item("None", "None variant", "None"),
+                    ],
+                };
+            }
             return generate_value_completions_by_type(&held.type_name, analyzer);
         }
         return workspace_type_completions(type_info, analyzer);
@@ -2267,6 +2279,46 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["[]", "[...]"]
         );
+    }
+
+    /// A newtype struct that holds itself through nothing a document writes
+    /// used to be expanded until the stack ran out. What it takes is its
+    /// `Option`'s own spellings, the caret in the `Some(..)` for the next level.
+    #[test]
+    fn test_value_completion_for_a_newtype_holding_itself() {
+        let mut analyzer = RustAnalyzer::new();
+        for (name, held) in [
+            ("Chain", "Option<Box<Chain>>"),
+            ("A", "Box<B>"),
+            ("B", "Option<A>"),
+            ("Endless", "Box<Endless>"),
+        ] {
+            analyzer.add_type(TypeInfo {
+                name: format!("crate::{name}"),
+                kind: TypeKind::Struct(vec![FieldInfo {
+                    name: "0".to_string(),
+                    type_name: held.to_string(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+        }
+        let labels = |type_name: &str| -> Vec<String> {
+            generate_value_completions_by_type(type_name, &analyzer)
+                .into_iter()
+                .map(|c| c.label)
+                .collect()
+        };
+
+        for type_name in ["Chain", "Box<Chain>", "A", "B"] {
+            assert_eq!(labels(type_name), ["Some()", "None"], "{type_name}");
+        }
+        assert_eq!(
+            labels("Option<Chain>"),
+            ["Some(Some())", "Some(None)", "None"]
+        );
+        // No value of this one can be written at all.
+        assert_eq!(labels("Endless"), Vec::<String>::new());
     }
 
     /// An `Option<T>` field takes `None` and `Some(..)` of whatever `T` takes.
