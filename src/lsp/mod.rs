@@ -437,20 +437,9 @@ impl LanguageServer for Backend {
             content = Cow::Owned(closed);
         }
 
-        let holder;
-        let Some(mut root) = self.resolve_root_type_info(&content, &tree) else {
+        let Some(root) = self.resolve_root_type_info(&content, &tree) else {
             return Ok(None);
         };
-
-        // A root newtype or tuple struct is written as values that belong to
-        // no field, which is what completion finds its way by. The copy writes
-        // it as the value of a field declared as the root type, in a struct of
-        // that one field.
-        if let Some(copy) = completion::root_as_field(root, &content, position) {
-            holder = copy.holder;
-            root = &holder;
-            (content, tree, position) = (Cow::Owned(copy.content), copy.tree, copy.position);
-        }
 
         // Nor does a tuple parse with more than one of its positions still
         // empty, which is what accepting this server's own `(...)` snippet
@@ -688,30 +677,14 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
 
-        // A root newtype or tuple struct is written as values that belong to
-        // no field, so the struct values among them are not the root value
-        // the owners are resolved from: in a `Pairs(Vec<Pair>)` written
-        // `[(server: (host: "a"), db: (host: "b"))]`, both `host`s were owned
-        // by nothing, and renaming one renamed the other. They are resolved
-        // in the copy that writes the root value as a field's, as hover and
-        // completion resolve them.
         let root = self.resolve_root_type_info(content, tree);
-        let as_field = root.and_then(|root| completion::root_as_field(root, content, position));
-        let (walk_root, walk_tree, walk_content, walk_position) = match &as_field {
-            Some(copy) => (
-                Some(&copy.holder),
-                &copy.tree,
-                copy.content.as_str(),
-                copy.position,
-            ),
-            None => (root, tree, content.as_str(), position),
-        };
-        let fields = self.fields_named(walk_root, walk_tree, walk_content, field_name);
+        let fields = self.fields_named(root, tree, content, field_name);
 
         // The type that owns the field being renamed, so occurrences of the
         // same name under *other* types are left alone
-        let target_type = field_name_node_at(walk_tree, walk_content, walk_position)
-            .and_then(|at| fields.iter().find(|(node, _)| node.id() == at.id()))
+        let target_type = fields
+            .iter()
+            .find(|(node, _)| node.id() == name_node.id())
             .and_then(|(_, owner)| *owner);
 
         // Collect the exact name-node ranges of matching fields. Every
@@ -719,10 +692,6 @@ impl LanguageServer for Backend {
         // can hold as many occurrences as it is long, so the long rows are
         // indexed once instead of being scanned again for every edit.
         let lines = ts_utils::LineIndex::new(content);
-        let original = |offset| match &as_field {
-            Some(copy) => copy.original_offset(offset),
-            None => offset,
-        };
         let mut changes = Vec::new();
         for (node, owner) in fields {
             // When either side can't be resolved, fall back to matching by name
@@ -732,14 +701,8 @@ impl LanguageServer for Backend {
                 continue;
             }
 
-            // A field name holds no line break, and neither does the copy's
-            // prefix, so the rows are the original's.
-            let row = node.start_position().row;
             changes.push(TextEdit {
-                range: Range {
-                    start: lines.position(content, original(node.start_byte()), row),
-                    end: lines.position(content, original(node.end_byte()), row),
-                },
+                range: lines.node_range(&node, content),
                 new_text: new_name.clone(),
             });
         }
@@ -907,18 +870,6 @@ impl Backend {
             .or_else(|| get_word_at_position(content, position))?;
         let root = self.resolve_root_type_info(content, tree);
 
-        // A root newtype or tuple struct is written as values that belong to
-        // no field, and the struct values among them are none of them the
-        // root value the path below starts from: the `(host: "a")` of a
-        // `Servers(Vec<Server>)` written `[(host: "a")]` was taken for a
-        // `Servers`, which has no `host`. It is resolved from the copy
-        // completion reads, where the root value is a field's.
-        let as_field = root.and_then(|root| completion::root_as_field(root, content, position));
-        let (tree, content, position) = match &as_field {
-            Some(copy) => (&copy.tree, copy.content.as_str(), copy.position),
-            None => (tree, content, position),
-        };
-
         let contexts = tree_sitter_parser::find_type_context_at_position(tree, content, position);
 
         // The name of a newtype variant holding a struct, the `One` of
@@ -927,32 +878,17 @@ impl Backend {
         // and neither it nor any field of it names the variant. The variant is
         // one of the values the type around it declares there, as on the name
         // of any other value written with parentheses.
-        let start = as_field.as_ref().map_or(root, |copy| Some(&copy.holder));
         if tree_sitter_parser::on_struct_value_name(tree, content, position)
             && let Some((_, outer)) = contexts.split_last()
             && let Some(owner) =
-                navigation::navigate_type_contexts(&self.rust_analyzer, start, outer)
+                navigation::navigate_type_contexts(&self.rust_analyzer, root, outer)
             && let Some(variant) = self.variant_of_value_at(owner, word, tree, content, position)
         {
             return Some(variant);
         }
 
-        // The first context of the copy is the struct it wrote around the root
-        // value, which declares nothing a word could name: the path starts at
-        // the value below it. With none below, the cursor is on a value written
-        // for its one field with no struct value in between: `Fast`, `[Fast]`.
-        let symbol = match (&as_field, contexts.as_slice()) {
-            (Some(copy), [_]) => {
-                self.variant_of_value_at(&copy.holder, word, tree, content, position)
-            }
-            (Some(copy), path) => path.get(1).and_then(|first| {
-                let first = navigation::step_type_context(&self.rust_analyzer, &copy.holder, first);
-                navigation::navigate_type_contexts(&self.rust_analyzer, first, &path[1..])
-                    .and_then(|owner| self.symbol_in(owner, word, tree, content, position))
-            }),
-            (None, path) => navigation::navigate_type_contexts(&self.rust_analyzer, root, path)
-                .and_then(|owner| self.symbol_in(owner, word, tree, content, position)),
-        };
+        let symbol = navigation::navigate_type_contexts(&self.rust_analyzer, root, &contexts)
+            .and_then(|owner| self.symbol_in(owner, word, tree, content, position));
 
         // Nothing in the surrounding type accounts for the word, so it may name
         // a type outright.
@@ -1031,9 +967,6 @@ impl Backend {
     /// decides; the value's own type only has field names to offer, and none
     /// of them is the field being completed, so every type in the workspace
     /// used to be offered instead, an enum field's variants among them never.
-    ///
-    /// `root` is the type of the document's root value, which completion may
-    /// have written as a field's value (see [`completion::with_root_as_field`]).
     fn resolve_completion_owner_at<'a>(
         &'a self,
         root: &'a rust_analyzer::TypeInfo,
@@ -1090,15 +1023,16 @@ impl Backend {
             // position through, so that a field is owned by the same type here
             // as there.
             let enclosing = if tree_sitter_parser::is_struct_value(&node, content) {
+                let context = tree_sitter_parser::struct_type_context(&node, content, &place);
                 let owner = match enclosing.map(|id| owners[&id]) {
                     // One step down from the value this one sits in.
-                    Some(Some(outer)) => navigation::step_type_context(
-                        &self.rust_analyzer,
-                        outer,
-                        &tree_sitter_parser::struct_type_context(&node, content, &place),
-                    ),
-                    // Nothing encloses it, so it is the document's root value.
-                    None => root,
+                    Some(Some(outer)) => {
+                        navigation::step_type_context(&self.rust_analyzer, outer, &context)
+                    }
+                    // Nothing encloses it.
+                    None => root.and_then(|root| {
+                        navigation::outermost_type(&self.rust_analyzer, root, &context)
+                    }),
                     // The value it sits in didn't resolve, so neither can it.
                     Some(None) => None,
                 };
@@ -5722,6 +5656,11 @@ mod tests {
         assert_eq!(names("Wrap", "Ser|ver(host: \"a\")").await, ["Server"]);
         // A tuple struct is written with its name or without it.
         assert_eq!(names("Route", "|").await, ["Route"]);
+        // In front of parentheses already written, only the name is inserted.
+        assert_eq!(
+            labels("Route", "|(\"a\", (host: \"b\"))").await,
+            [("Route".to_string(), "Route".to_string())]
+        );
 
         let server = ["host", "port"];
         for (root, document, expected) in [
@@ -5746,6 +5685,10 @@ mod tests {
             // Past the root value and in a comment, still nothing.
             ("Servers", "[] |", &[]),
             ("Servers", "// [|\n[]", &[]),
+            ("Wrap", "#![|enable(implicit_some)]\n(host: \"a\")", &[]),
+            // Nor in front of a string still being typed, which leaves the
+            // rest of the document unparsed.
+            ("Servers", "[|(host: \"a", &[]),
         ] {
             assert_eq!(names(root, document).await, expected, "{root}: {document}");
         }

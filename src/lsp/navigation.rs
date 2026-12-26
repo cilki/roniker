@@ -7,8 +7,8 @@ use super::type_utils::{
 use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
 
 /// Navigate through nested type contexts to find the innermost type.
-/// The first context is the document's root value, which the caller has
-/// already resolved into `start`; navigation begins from the second context.
+/// `root` is the type of the document's root value, which the first context is
+/// in (see [`outermost_type`]); with no contexts at all it is the answer.
 ///
 /// Every answer is one of the analyzer's own registered types, borrowed from
 /// it rather than copied: a type carries every field's name, type and docs,
@@ -16,12 +16,36 @@ use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
 /// through.
 pub fn navigate_type_contexts<'a>(
     analyzer: &'a RustAnalyzer,
-    start: Option<&'a TypeInfo>,
+    root: Option<&'a TypeInfo>,
     contexts: &[TypeContext],
 ) -> Option<&'a TypeInfo> {
-    contexts.iter().skip(1).try_fold(start?, |info, context| {
-        step_type_context(analyzer, info, context)
-    })
+    let Some((outermost, inner)) = contexts.split_first() else {
+        return root;
+    };
+    inner.iter().try_fold(
+        outermost_type(analyzer, root?, outermost)?,
+        |info, context| step_type_context(analyzer, info, context),
+    )
+}
+
+/// The type of an outermost struct value of a document, one inside no other,
+/// that `context` describes, given the type `root` of the root value.
+///
+/// It is the root value itself, except for a `root` that is a newtype or a
+/// tuple struct. That is written as the value it holds or as its values in
+/// order, so the struct value may be any number of steps inside the root
+/// value: each `(host: "a")` of a `Servers(Vec<Server>)` written
+/// `[(host: "a")]`. It resolves as it would in a field declared as `root`.
+pub fn outermost_type<'a>(
+    analyzer: &'a RustAnalyzer,
+    root: &'a TypeInfo,
+    context: &TypeContext,
+) -> Option<&'a TypeInfo> {
+    if !root.is_positional() {
+        return Some(root);
+    }
+    let declared = positional_value_type(analyzer, &root.name, &context.positions);
+    written_type(analyzer, root, declared, context)
 }
 
 /// Resolve one step of the nesting path: the type of the struct value that
@@ -36,6 +60,17 @@ pub fn step_type_context<'a>(
     context: &TypeContext,
 ) -> Option<&'a TypeInfo> {
     let declared = type_declared_at(analyzer, info, context);
+    written_type(analyzer, info, declared, context)
+}
+
+/// The type of the struct value `context` describes, nested inside `info` in a
+/// place that declares it as `declared`, given the name it is written with.
+fn written_type<'a>(
+    analyzer: &'a RustAnalyzer,
+    info: &TypeInfo,
+    declared: Option<&'a TypeInfo>,
+    context: &TypeContext,
+) -> Option<&'a TypeInfo> {
     let Some(name) = context.type_name.as_deref() else {
         // The value omitted its struct name, so there is no name to look the
         // type up by.

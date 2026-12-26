@@ -38,8 +38,9 @@ enum CompletionContext {
 /// containers between that field's colon and the cursor.
 #[derive(Debug, Clone, PartialEq, Default)]
 struct ValueSlot {
-    /// The field whose value it is.
-    field: String,
+    /// The field whose value it is, or `None` for the document's root value,
+    /// which is written for no field.
+    field: Option<String>,
     /// The containers the cursor is inside of, outermost first.
     steps: Vec<ValueStep>,
 }
@@ -47,8 +48,18 @@ struct ValueSlot {
 impl ValueSlot {
     fn field(field: impl Into<String>) -> Self {
         Self {
-            field: field.into(),
+            field: Some(field.into()),
             steps: Vec::new(),
+        }
+    }
+
+    /// The type declared for the value the steps start from, given
+    /// `type_info`, the type owning the fields there — which for the root
+    /// value is its own.
+    fn declared<'a>(&self, type_info: &'a TypeInfo, analyzer: &'a RustAnalyzer) -> Option<&'a str> {
+        match &self.field {
+            Some(field) => Some(&analyzer.field_written_as(type_info, field)?.type_name),
+            None => Some(&type_info.name),
         }
     }
 
@@ -155,8 +166,10 @@ impl ValueStep {
 /// The fields of `type_name` when it is a registered tuple struct, whose
 /// fields are all positional, in order.
 fn tuple_struct_fields<'a>(analyzer: &'a RustAnalyzer, type_name: &str) -> Option<&'a [FieldInfo]> {
-    let fields = analyzer.get_type_info(type_name)?.fields()?;
-    (!fields.is_empty() && fields.iter().all(FieldInfo::is_positional)).then_some(fields)
+    let info = analyzer.get_type_info(type_name)?;
+    info.fields()
+        .filter(|_| info.is_positional())
+        .map(Vec::as_slice)
 }
 
 /// The declared type of the value at `position`, given `type_info`, the type
@@ -174,13 +187,10 @@ pub fn value_type_at(
     type_info: &TypeInfo,
     analyzer: &RustAnalyzer,
 ) -> Option<String> {
-    match get_completion_context(tree, content, position) {
+    match get_completion_context(tree, content, position, type_info) {
         CompletionContext::FieldValue(slot) | CompletionContext::ValueName(slot) => {
-            let declared = analyzer.field_written_as(type_info, &slot.field)?;
-            slot.written(
-                slot.resolve(declared.type_name.clone(), analyzer)?,
-                analyzer,
-            )
+            let declared = slot.declared(type_info, analyzer)?;
+            slot.written(slot.resolve(declared.to_string(), analyzer)?, analyzer)
         }
         // In the parentheses of a tuple struct or a tuple variant, at one of
         // its positions.
@@ -361,7 +371,8 @@ const PLACEHOLDER_FIELD: &str = "__roniker_placeholder__: ()";
 /// Only parentheses written where a value goes are rewritten — after a field's
 /// colon, inside a `[..]`, a `{..}` or another value's parentheses, or after a
 /// comma — not ones that follow a name: `ServerConfig(|)` and `Some(|)` already
-/// parse as what they are.
+/// parse as what they are. The root value's own, with nothing in front of them
+/// but the `#![enable(..)]` header, are written where a value goes too.
 ///
 /// [#157]: https://git.cilki.net/cilki/roniker/issues/157
 pub fn with_open_unnamed_struct(content: &str, position: Position) -> Option<String> {
@@ -423,7 +434,8 @@ fn with_placeholder_in_open_parens(
     if bytes.get(close) != Some(&b')') {
         return None;
     }
-    if !last_significant_byte(&content[..open]).is_some_and(|b| b":[{(,".contains(&b)) {
+    // The `]` is the one closing the `#![enable(..)]` header.
+    if !last_significant_byte(&content[..open]).is_none_or(|b| b":[{(,]".contains(&b)) {
         return None;
     }
 
@@ -659,8 +671,15 @@ pub fn with_filled_positions(content: &str, position: Position) -> Option<(Strin
     ))
 }
 
-/// Determine what we're completing based on cursor position using tree-sitter
-fn get_completion_context(tree: &Tree, content: &str, position: Position) -> CompletionContext {
+/// Determine what we're completing based on cursor position using tree-sitter.
+/// `type_info` is the type owning the fields there: the root type, when the
+/// cursor is in no struct value.
+fn get_completion_context(
+    tree: &Tree,
+    content: &str,
+    position: Position,
+    type_info: &TypeInfo,
+) -> CompletionContext {
     use super::ts_utils;
 
     let node = match ts_utils::node_at_position(tree, content, position) {
@@ -688,8 +707,20 @@ fn get_completion_context(tree: &Tree, content: &str, position: Position) -> Com
         }
     }
 
-    // Default to field name completion
-    CompletionContext::FieldName
+    // In no struct value and no field. A root newtype or tuple struct is
+    // written as the value it holds or as its values in order, `[..]` or
+    // `("a", ..)`, so what is completed is that value, or one inside it.
+    let cursor = ts_utils::position_to_byte_offset(content, position);
+    let root_value = ts_utils::find_main_value(tree)
+        .filter(|value| type_info.is_positional() && !value.is_error())
+        .filter(|value| value.start_byte() <= cursor && cursor <= value.end_byte());
+    match root_value {
+        Some(value) => {
+            let (steps, innermost) = value_steps(value, content, cursor);
+            value_context(ValueSlot { field: None, steps }, innermost, content, cursor)
+        }
+        None => CompletionContext::FieldName,
+    }
 }
 
 /// Whether `node` is a struct value and `position` is inside its parentheses
@@ -807,9 +838,7 @@ fn field_completion_context(
 
     let (steps, innermost) = value_steps(value_node, content, cursor);
     let slot = ValueSlot {
-        field: ts_utils::node_text(&name_node, content)
-            .unwrap_or_default()
-            .to_string(),
+        field: ts_utils::node_text(&name_node, content).map(str::to_string),
         steps,
     };
     value_context(slot, innermost, content, cursor)
@@ -851,23 +880,25 @@ pub fn generate_completions_for_type(
     // The type of the value being completed: the declared type of the field it
     // is written for, found under the name serde reads it by, followed down
     // through the containers the cursor is inside of.
-    let field_type = |slot: ValueSlot| {
-        let declared = analyzer.field_written_as(type_info, &slot.field)?;
-        slot.resolve(declared.type_name.clone(), analyzer)
-    };
+    let field_type =
+        |slot: ValueSlot| slot.resolve(slot.declared(type_info, analyzer)?.to_string(), analyzer);
 
     // Outside the root value's parentheses there are no fields to name: before
     // them is where the root value itself is written, and after them nothing
     // more may be.
     let cursor = super::ts_utils::position_to_byte_offset(content, position);
     match root_slot(content, cursor) {
-        RootSlot::Name { parenthesized } => {
-            let items = workspace_type_completions(type_info, analyzer);
-            return match parenthesized {
-                true => items.into_iter().map(name_only).collect(),
-                false => items,
-            };
+        RootSlot::Name {
+            parenthesized: true,
+        } => {
+            return generate_type_completions_by_type(&type_info.name, analyzer)
+                .into_iter()
+                .map(name_only)
+                .collect();
         }
+        RootSlot::Name {
+            parenthesized: false,
+        } => return value_or_any_completions(&type_info.name, analyzer),
         // Neither after the root value nor in a comment or string is there
         // anything to offer: `:`, ` ` and `,` are trigger characters, so
         // writing `// port: 80` or `"a, b"` would otherwise pop up field
@@ -876,7 +907,7 @@ pub fn generate_completions_for_type(
         RootSlot::Inside => {}
     }
 
-    match get_completion_context(tree, content, position) {
+    match get_completion_context(tree, content, position, type_info) {
         CompletionContext::FieldName => {
             generate_field_completions(tree, content, position, type_info, analyzer)
         }
@@ -1083,139 +1114,6 @@ fn root_slot(content: &str, cursor: usize) -> RootSlot {
     RootSlot::Name { parenthesized }
 }
 
-/// The field [`with_root_as_field`] writes the root value for. Like
-/// [`PLACEHOLDER_FIELD`] it names nothing a document could write.
-pub const ROOT_FIELD: &str = "__roniker_root__";
-
-/// `content` with its root value written as the value of [`ROOT_FIELD`] in an
-/// unnamed struct around it, and where `position` lands in it — or `None` when
-/// the cursor is past the root value or in a comment or a string, where
-/// nothing is offered.
-///
-/// This is for a root type whose fields are positional: a newtype struct, or a
-/// tuple struct. Completion finds what to offer by the field a value is
-/// written for and the containers between that field's colon and the cursor,
-/// and the root value is written for no field. A struct with named fields
-/// doesn't need one, since the cursor is always in one of its fields or among
-/// them, but a newtype struct is written as the value it holds
-/// (`unwrap_newtypes`), and a tuple struct as its values in order: the `[..]`
-/// of a `Servers(Vec<Server>)` and the `("a", ..)` of a `Route(String,
-/// Server)` hold no field at all, and nothing was offered inside them. Before
-/// the root value was typed, its own name was, `Servers(..)`, which `ron`
-/// refuses for a newtype.
-///
-/// Written for a field declared as the root type, the root value is
-/// completed as a value of that type is anywhere else in a document. The
-/// prefix goes in front of the root value, or of the cursor if that comes
-/// first; it holds no line break, so it moves only the cursor's column, and
-/// only when the cursor is on the line it went into. The closing parenthesis
-/// goes on a line of its own at the end, out of reach of a line comment.
-///
-/// The byte offset of `content` the prefix went in at comes last.
-pub fn with_root_as_field(content: &str, position: Position) -> Option<(String, Position, usize)> {
-    let cursor = super::ts_utils::position_to_byte_offset(content, position);
-    if matches!(
-        root_slot(content, cursor),
-        RootSlot::Past | RootSlot::Literal
-    ) {
-        return None;
-    }
-    let at = root_value_start(content).min(cursor);
-    let wrapped = format!("{}{}{}\n)", &content[..at], root_prefix(), &content[at..]);
-    let on_its_line = !content[at..cursor].contains('\n');
-    let moved = if on_its_line {
-        root_prefix().len() as u32
-    } else {
-        0
-    };
-    Some((
-        wrapped,
-        Position::new(position.line, position.character + moved),
-        at,
-    ))
-}
-
-/// What [`with_root_as_field`] writes in front of the root value.
-fn root_prefix() -> String {
-    format!("({ROOT_FIELD}: ")
-}
-
-/// A document read as [`with_root_as_field`] writes it, and the type its
-/// outermost value is then a value of.
-pub struct RootAsField {
-    /// A struct of one field, [`ROOT_FIELD`], declared as the root type.
-    pub holder: TypeInfo,
-    pub content: String,
-    pub tree: Tree,
-    /// Where the cursor lands in `content`.
-    pub position: Position,
-    /// The byte offset of the original document the prefix went in at.
-    inserted_at: usize,
-}
-
-impl RootAsField {
-    /// The byte offset of the original document that `offset`, one of
-    /// `content`'s, copies. The prefix holds no line break, so the row is the
-    /// same in both.
-    pub fn original_offset(&self, offset: usize) -> usize {
-        let prefix = root_prefix().len();
-        match offset.checked_sub(prefix) {
-            Some(original) if original >= self.inserted_at => original,
-            _ => offset.min(self.inserted_at),
-        }
-    }
-}
-
-/// The document `content` read with its root value as a field's, when `root`
-/// — the root type — is one whose fields are positional and
-/// [`with_root_as_field`] has a copy to read it from. `None` for any other
-/// root type, which is found its way around as it is written.
-pub fn root_as_field(root: &TypeInfo, content: &str, position: Position) -> Option<RootAsField> {
-    let positional = root
-        .fields()
-        .is_some_and(|fields| !fields.is_empty() && fields.iter().all(FieldInfo::is_positional));
-    if !positional {
-        return None;
-    }
-    let (content, position, inserted_at) = with_root_as_field(content, position)?;
-    Some(RootAsField {
-        inserted_at,
-        holder: TypeInfo {
-            name: ROOT_FIELD.to_string(),
-            kind: TypeKind::Struct(vec![FieldInfo {
-                name: ROOT_FIELD.to_string(),
-                type_name: root.name.clone(),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        },
-        tree: super::ts_utils::parse(&content),
-        content,
-        position,
-    })
-}
-
-/// The byte offset at which the root value of `content` starts: past the
-/// whitespace, the comments and the `#![enable(..)]` header in front of it.
-/// The end of `content` when nothing else is written.
-fn root_value_start(content: &str) -> usize {
-    let bytes = content.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(end) = crate::lex::comment_end(bytes, i) {
-            i = end;
-        } else if bytes[i].is_ascii_whitespace() {
-            i += 1;
-        } else if bytes[i..].starts_with(b"#![") {
-            // The header's brackets hold nothing but extension names.
-            i = crate::lex::memchr(b']', bytes, i).map_or(bytes.len(), |close| close + 1);
-        } else {
-            return i;
-        }
-    }
-    bytes.len()
-}
-
 /// The values of every type in the workspace: a struct's snippet, an enum's
 /// variants — an enum's own name is never written.
 fn get_all_workspace_types(analyzer: &RustAnalyzer) -> Vec<CompletionItem> {
@@ -1336,7 +1234,7 @@ fn positional_slot<'t, 'f>(
         None => (Vec::new(), None),
     };
     let slot = ValueSlot {
-        field: name.clone(),
+        field: Some(name.clone()),
         steps,
     };
     Some((slot, innermost, field))
@@ -2091,7 +1989,8 @@ mod tests {
         let content = "";
         let position = Position::new(0, 0);
 
-        let analyzer = crate::rust_analyzer::RustAnalyzer::new();
+        let mut analyzer = crate::rust_analyzer::RustAnalyzer::new();
+        analyzer.add_type(type_info.clone());
         let tree = crate::lsp::ts_utils::parse(content);
         let completions =
             generate_completions_for_type(&tree, content, position, &type_info, &analyzer);
@@ -2513,7 +2412,8 @@ mod tests {
 
         let content = "";
         let position = Position::new(0, 0);
-        let analyzer = crate::rust_analyzer::RustAnalyzer::new();
+        let mut analyzer = crate::rust_analyzer::RustAnalyzer::new();
+        analyzer.add_type(type_info.clone());
         let tree = crate::lsp::ts_utils::parse(content);
         let completions =
             generate_completions_for_type(&tree, content, position, &type_info, &analyzer);

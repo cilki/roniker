@@ -826,6 +826,15 @@ impl TypeInfo {
         }
     }
 
+    /// Whether this is a tuple struct or a newtype struct: one with fields, all
+    /// of them positional, whose value is written as theirs in order, or as the
+    /// one held, rather than with named fields.
+    #[cfg(feature = "lsp")]
+    pub(crate) fn is_positional(&self) -> bool {
+        self.fields()
+            .is_some_and(|fields| !fields.is_empty() && fields.iter().all(FieldInfo::is_positional))
+    }
+
     /// The one field of a newtype struct, `struct Port(u16)`: a struct
     /// declaring exactly one positional field, which serde reads as a newtype.
     /// Under `unwrap_newtypes` a document writes it as that field's value and

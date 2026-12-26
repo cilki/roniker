@@ -200,10 +200,7 @@ fn generate_missing_field_actions(
     // type altogether, none of which is a struct value with the root type's
     // fields. It is walked as the value of a field declared as the root type
     // is, and so offered what a nested value is.
-    let positional = type_info
-        .fields()
-        .is_some_and(|fields| !fields.is_empty() && fields.iter().all(FieldInfo::is_positional));
-    if positional {
+    if type_info.is_positional() {
         if let Some(value) = super::ts_utils::find_main_value(tree) {
             walk.walk_value(&value, &type_info.name, "", MAX_NESTING, &mut actions);
         }
