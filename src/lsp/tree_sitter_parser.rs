@@ -1,129 +1,11 @@
 use super::ts_utils::{
-    ancestor_chain, ancestors, child_by_kind, field_name, innermost_of_kind, is_comment, is_some,
-    is_some_wrapper, node_at_position, node_text, owning_field_for_children,
-    position_to_byte_offset, struct_field_names, struct_fields, struct_name, struct_values,
-    tuple_elements,
+    ancestors, child_by_kind, field_name, innermost_of_kind, is_some, is_some_wrapper,
+    node_at_position, node_text, position_to_byte_offset, struct_field_names, struct_fields,
+    struct_name, struct_values, tuple_elements,
 };
 use std::collections::HashSet;
 use tower_lsp_server::ls_types::Position;
 use tree_sitter::{Node, Tree};
-
-/// One struct value the cursor is inside, i.e. one step of the nesting path
-/// from the document's root value down to the cursor.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TypeContext {
-    /// The struct name written in the document, when the value has one
-    /// (e.g. `User(...)`). RON lets the name be omitted (`(...)`), in which
-    /// case this is `None` and only `field_name` says what the type is.
-    pub type_name: Option<String>,
-    /// The name of the field this value is the value of (`server` for the
-    /// `(...)` in `server: (...)`), or `None` when the value belongs to no
-    /// field — which is the case for the document's root value, and for a
-    /// value written in a position of a tuple struct or a tuple variant.
-    pub field_name: Option<String>,
-    /// The steps from the value of `field_name` — or, with no field, from the
-    /// struct value around it — down to this value: `[Position(1)]` for the
-    /// `(a: 1)` of `Rate(5, (a: 1))`, `[Position(0)]` for the one of
-    /// `pair: ((a: 1), 2)`, `[MapKey]` for the one of `limits: {(a: 1): 2}`,
-    /// and empty for a value that is the field's value itself. A tuple, a tuple
-    /// struct, a tuple variant and a map entry each add one; an array or a
-    /// `Some(..)` adds none, since the type it is declared with says what its
-    /// elements are.
-    pub positions: Vec<Step>,
-    /// With no `field_name` and some `positions`, the name written in front of
-    /// the struct value around this one, which is what says which variant's
-    /// positions they are when that value is an enum's: the `Rate` of
-    /// `Rate(5, (a: 1))`.
-    pub payload_of: Option<String>,
-    /// [`Self::holds_option`] of the struct value `payload_of` names: whether
-    /// `positions` starts at an `Option` written out, the `Some(..)` of
-    /// `Opt(Some(5, (a: 1)))`, rather than at a position of what a newtype
-    /// variant holds, `Opt(5, (a: 1))`.
-    pub payload_in_option: bool,
-    /// Whether the value holds an `Option`'s own spelling, `None` or
-    /// `Some(..)`: the `Opt(Some(..))` of a newtype variant holding an
-    /// `Option<Inner>`, as opposed to its `Opt(region: ..)`. Such a variant
-    /// takes `Inner`'s fields straight in its parentheses, unless the `Option`
-    /// is written out, which is the difference this keeps.
-    pub holds_option: bool,
-}
-
-/// One step of [`TypeContext::positions`]: from a value to one written inside
-/// it whose type its own declared type doesn't simply wrap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Step {
-    /// A position of a tuple, a fixed-size array, a tuple struct or a tuple
-    /// variant.
-    Position(usize),
-    /// The key of a map entry.
-    MapKey,
-    /// The value of a map entry.
-    MapValue,
-}
-
-/// Where a value sits, as a walk down the parse tree carries it from a node to
-/// that node's children: the field it is written for, and the steps between
-/// it and that field (or the struct value around it). See
-/// [`TypeContext::positions`].
-#[derive(Debug, Clone, Default)]
-pub struct ValuePlace<'a> {
-    pub field: Option<&'a str>,
-    pub positions: Vec<Step>,
-    pub payload_of: Option<&'a str>,
-    pub payload_in_option: bool,
-}
-
-impl<'a> ValuePlace<'a> {
-    /// The place of `child`, one of `node`'s children, given that `self` is
-    /// `node`'s own. `position` is where `child` is among
-    /// [`positional_values`] of `node`, when it is one of them.
-    ///
-    /// A map entry's key and value used to add no step at all, so the key was
-    /// taken for a value of the map's value type: nothing inside the `(a: 1)`
-    /// of `{(a: 1): 2}` resolved, and in a map whose values are structs the
-    /// key was given their fields — to complete, to hover and to rename.
-    pub fn for_child(
-        &self,
-        node: &Node,
-        child: &Node,
-        content: &'a str,
-        position: Option<usize>,
-    ) -> Self {
-        let field = owning_field_for_children(node, content, self.field);
-        let mut place = if node.kind() == "field" {
-            ValuePlace {
-                field,
-                ..ValuePlace::default()
-            }
-        } else if node.kind() == "struct" && !is_some(node, content) {
-            ValuePlace {
-                field,
-                positions: Vec::new(),
-                payload_of: struct_name(node, content),
-                payload_in_option: holds_option(node, content),
-            }
-        } else {
-            ValuePlace {
-                field,
-                ..self.clone()
-            }
-        };
-        place.positions.extend(position.map(Step::Position));
-        // The key is the entry's first value, whether or not the rest of the
-        // entry has been typed yet.
-        if node.kind() == "map_entry" && child.is_named() && !is_comment(child) {
-            let mut walk = node.walk();
-            let key = node
-                .named_children(&mut walk)
-                .find(|value| !is_comment(value) && !value.is_missing());
-            place.positions.push(match key {
-                Some(key) if key.id() == child.id() => Step::MapKey,
-                _ => Step::MapValue,
-            });
-        }
-        place
-    }
-}
 
 /// The values of `node` that are written in a position, each standing for the
 /// declared type of that position: those of a tuple, and of a tuple struct or a
@@ -137,51 +19,12 @@ pub fn positional_values<'a>(node: &Node<'a>, content: &str) -> Vec<Node<'a>> {
     }
 }
 
-/// Find the nested type context at a cursor position using tree-sitter.
-/// Returns a stack of type contexts from outermost to innermost, with one
-/// entry per enclosing struct value whether or not it names its type. The
-/// first entry is therefore always the document's root value, which lets
-/// [`navigate_type_contexts`] walk the stack without having to guess how the
-/// document was written.
-///
-/// [`navigate_type_contexts`]: super::navigation::navigate_type_contexts
-pub fn find_type_context_at_position(
-    tree: &Tree,
-    content: &str,
-    position: Position,
-) -> Vec<TypeContext> {
-    let Some(current) = node_at_position(tree, content, position) else {
-        return Vec::new();
-    };
-
-    // The chain arrives outermost first, which is the order the contexts are
-    // wanted in, and costs one descent rather than one `parent` call per level.
-    // Each struct's owning field comes down the chain with it for the same
-    // reason: asking per struct is another walk back up per struct.
-    let mut contexts = Vec::new();
-    let mut place = ValuePlace::default();
-    let chain = ancestor_chain(tree, current);
-    for (i, node) in chain.iter().enumerate() {
-        if is_struct_value(node, content) {
-            contexts.push(struct_type_context(node, content, &place));
-        }
-        if let Some(child) = chain.get(i + 1) {
-            let position = positional_values(node, content)
-                .iter()
-                .position(|value| value.id() == child.id());
-            place = place.for_child(node, child, content, position);
-        }
-    }
-    contexts
-}
-
-/// Whether `node` is a struct value, one step of the nesting path a
-/// [`TypeContext`] describes. A `Some(..)` is not: the value inside it is the
+/// Whether `node` is a struct value, one with a type of its own that owns the
+/// fields in it. A `Some(..)` is not: the value inside it is the
 /// value of the field the `Some` is written for, and so are the values of a
 /// tuple written straight in it (`unwrap_variant_newtypes`), each in its
 /// position. One holding named fields is that struct value itself, without
-/// parentheses of its own, and so a step like an unnamed struct (see
-/// [`struct_type_context`]).
+/// parentheses of its own, and so counts like an unnamed struct.
 pub fn is_struct_value(node: &Node, content: &str) -> bool {
     node.kind() == "struct" && (!is_some(node, content) || writes_fields(node, content))
 }
@@ -202,32 +45,12 @@ fn writes_fields(node: &Node, content: &str) -> bool {
     })
 }
 
-/// The type context a `struct` node contributes: the type name the value writes
-/// out, when it writes one, and where it is written — see [`TypeContext`].
-///
-/// `place` is where the node sits, which the caller supplies because it is
-/// walking the tree and so already has it — see [`ValuePlace::for_child`].
-pub fn struct_type_context(node: &Node, content: &str, place: &ValuePlace) -> TypeContext {
-    TypeContext {
-        // `Some(a: 1)` names no type: it is the `Option`'s value, as `(a: 1)`
-        // would be.
-        type_name: struct_name(node, content)
-            .filter(|_| !is_some(node, content))
-            .map(str::to_string),
-        field_name: place.field.map(str::to_string),
-        positions: place.positions.clone(),
-        payload_of: place
-            .payload_of
-            .filter(|_| place.field.is_none() && !place.positions.is_empty())
-            .map(str::to_string),
-        payload_in_option: place.payload_in_option,
-        holds_option: holds_option(node, content),
-    }
-}
-
 /// Whether the one value in the parentheses of `node` is an `Option`'s own
-/// spelling, `None` or `Some(..)`. See [`TypeContext::holds_option`].
-fn holds_option(node: &Node, content: &str) -> bool {
+/// spelling, `None` or `Some(..)`: the `Opt(Some(..))` of a newtype variant
+/// holding an `Option<Inner>`, as opposed to its `Opt(region: ..)`. Such a
+/// variant takes `Inner`'s fields straight in its parentheses, unless the
+/// `Option` is written out.
+pub fn holds_option(node: &Node, content: &str) -> bool {
     match struct_values(node, content).as_slice() {
         [only] => is_some(only, content) || node_text(only, content) == Some("None"),
         _ => false,
@@ -379,102 +202,6 @@ mod tests {
 
     fn parse(content: &str) -> Tree {
         super::super::ts_utils::parse(content)
-    }
-
-    #[test]
-    fn test_find_type_context_nested() {
-        let content = r#"PostReference(Post(
-    id: 42,
-    author: User(
-        name: "Alice",
-    ),
-))"#;
-        // Position inside User
-        let contexts =
-            find_type_context_at_position(&parse(content), content, Position::new(3, 20));
-        assert_eq!(contexts.len(), 3);
-        assert_eq!(contexts[0].type_name.as_deref(), Some("PostReference"));
-        assert_eq!(contexts[1].type_name.as_deref(), Some("Post"));
-        assert_eq!(contexts[2].type_name.as_deref(), Some("User"));
-        // Only `User` is the value of a field; the other two are the root value
-        // and a tuple-struct payload.
-        assert_eq!(contexts[0].field_name, None);
-        assert_eq!(contexts[1].field_name, None);
-        assert_eq!(contexts[2].field_name.as_deref(), Some("author"));
-    }
-
-    /// Each struct's owning field comes down the ancestor chain with it now,
-    /// rather than from a walk back out of it, so every level of the nesting
-    /// has to still name the field it is the value of — and the root, which is
-    /// the value of none, has to still say so.
-    #[test]
-    fn test_find_type_context_names_the_owning_field_at_every_level() {
-        let content = "A(b: B(c: C(d: D(e: 1))))";
-        // on the `1`
-        let contexts = find_type_context_at_position(
-            &parse(content),
-            content,
-            Position::new(0, content.find('1').unwrap() as u32),
-        );
-        let named: Vec<_> = contexts
-            .iter()
-            .map(|c| (c.type_name.as_deref(), c.field_name.as_deref()))
-            .collect();
-        assert_eq!(
-            named,
-            vec![
-                (Some("A"), None),
-                (Some("B"), Some("b")),
-                (Some("C"), Some("c")),
-                (Some("D"), Some("d")),
-            ]
-        );
-    }
-
-    #[test]
-    fn test_find_type_context_unnamed_structs() {
-        // RON lets a struct value omit its name. Every enclosing struct still
-        // gets a context, so the first entry is always the root value and the
-        // field name is there to resolve the type from.
-        let content = "(\n    server: (\n        host: \"x\",\n    ),\n)";
-        let contexts =
-            find_type_context_at_position(&parse(content), content, Position::new(2, 10));
-        assert_eq!(contexts.len(), 2);
-        assert_eq!(
-            contexts[0],
-            TypeContext {
-                type_name: None,
-                field_name: None,
-                ..Default::default()
-            }
-        );
-        assert_eq!(
-            contexts[1],
-            TypeContext {
-                type_name: None,
-                field_name: Some("server".to_string()),
-                ..Default::default()
-            }
-        );
-    }
-
-    #[test]
-    fn test_find_type_context_unnamed_struct_in_array() {
-        // An array is not a struct, so the element's owning field is still
-        // found through it.
-        let content = "Config(\n    servers: [\n        (host: \"x\"),\n    ],\n)";
-        let contexts =
-            find_type_context_at_position(&parse(content), content, Position::new(2, 12));
-        assert_eq!(contexts.len(), 2);
-        assert_eq!(contexts[0].type_name.as_deref(), Some("Config"));
-        assert_eq!(
-            contexts[1],
-            TypeContext {
-                type_name: None,
-                field_name: Some("servers".to_string()),
-                ..Default::default()
-            }
-        );
     }
 
     #[test]

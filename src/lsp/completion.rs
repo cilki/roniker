@@ -173,7 +173,7 @@ fn tuple_struct_fields<'a>(analyzer: &'a RustAnalyzer, type_name: &str) -> Optio
 }
 
 /// The declared type of the value at `position`, given `type_info`, the type
-/// owning the fields there (see [`super::navigation::navigate_type_contexts`]): the type
+/// owning the fields there (see [`super::navigation::owners_at`]): the type
 /// the field the value is written for declares, followed down through the
 /// containers the cursor is inside of, as completion follows it.
 ///
@@ -876,11 +876,10 @@ fn value_context(
     }
 }
 
-/// Generate completions for a given type (already navigated to the innermost type).
-/// Type context navigation happens before this call in [`navigation::navigate_type_contexts`],
-/// invoked from `lsp/mod.rs`.
+/// Generate completions for `type_info`, the type owning the fields at
+/// `position`, which `lsp/mod.rs` has already found with [`owners_at`].
 ///
-/// [`navigation::navigate_type_contexts`]: super::navigation::navigate_type_contexts
+/// [`owners_at`]: super::navigation::owners_at
 pub fn generate_completions_for_type(
     tree: &Tree,
     content: &str,

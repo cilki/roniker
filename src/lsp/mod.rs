@@ -870,7 +870,8 @@ impl Backend {
             .or_else(|| get_word_at_position(content, position))?;
         let root = self.resolve_root_type_info(content, tree);
 
-        let contexts = tree_sitter_parser::find_type_context_at_position(tree, content, position);
+        let (owner, around) =
+            navigation::owners_at(&self.rust_analyzer, root, tree, content, position);
 
         // The name of a newtype variant holding a struct, the `One` of
         // `mode: One(port: 1)`: the fields in its parentheses are the held
@@ -879,16 +880,13 @@ impl Backend {
         // one of the values the type around it declares there, as on the name
         // of any other value written with parentheses.
         if tree_sitter_parser::on_struct_value_name(tree, content, position)
-            && let Some((_, outer)) = contexts.split_last()
-            && let Some(owner) =
-                navigation::navigate_type_contexts(&self.rust_analyzer, root, outer)
-            && let Some(variant) = self.variant_of_value_at(owner, word, tree, content, position)
+            && let Some(around) = around
+            && let Some(variant) = self.variant_of_value_at(around, word, tree, content, position)
         {
             return Some(variant);
         }
 
-        let symbol = navigation::navigate_type_contexts(&self.rust_analyzer, root, &contexts)
-            .and_then(|owner| self.symbol_in(owner, word, tree, content, position));
+        let symbol = owner.and_then(|owner| self.symbol_in(owner, word, tree, content, position));
 
         // Nothing in the surrounding type accounts for the word, so it may name
         // a type outright.
@@ -974,12 +972,12 @@ impl Backend {
         tree: &tree_sitter::Tree,
         position: Position,
     ) -> Option<&'a rust_analyzer::TypeInfo> {
-        let mut contexts =
-            tree_sitter_parser::find_type_context_at_position(tree, content, position);
-        if tree_sitter_parser::on_struct_value_name(tree, content, position) {
-            contexts.pop();
+        let (owner, around) =
+            navigation::owners_at(&self.rust_analyzer, Some(root), tree, content, position);
+        match tree_sitter_parser::on_struct_value_name(tree, content, position) {
+            true => around,
+            false => owner,
         }
-        navigation::navigate_type_contexts(&self.rust_analyzer, Some(root), &contexts)
     }
 
     /// Every field in the document whose name is spelled `field_name`, as
@@ -987,13 +985,10 @@ impl Backend {
     /// being the type of the document's root value. A `None` type means the
     /// value the field belongs to could not be resolved.
     ///
-    /// This is [`navigation::navigate_type_contexts`] for a whole document at
-    /// once, and is what a caller wanting more than one position should use.
-    /// Resolving positions one at a time re-walks the nesting path up to the
-    /// root and re-resolves every step of it for each of them, so a pass over
-    /// the document costs time proportional to its size *squared*. The type of
-    /// a struct value follows from the type of the value it sits in, so walking
-    /// the document downwards instead resolves each of them exactly once.
+    /// This is [`navigation::owners_at`] for a whole document at once, and is
+    /// what a caller wanting more than one position should use. Resolving
+    /// positions one at a time walks down from the root for each of them, so a
+    /// pass over the document costs time proportional to its size *squared*.
     fn fields_named<'a, 't>(
         &'a self,
         root: Option<&'a rust_analyzer::TypeInfo>,
@@ -1001,74 +996,40 @@ impl Backend {
         content: &str,
         field_name: &str,
     ) -> Vec<(tree_sitter::Node<'t>, Option<&'a rust_analyzer::TypeInfo>)> {
-        // The type owning each struct value's fields, by node id, filled in as
-        // the walk descends. Nodes carry the id of the struct value enclosing
-        // them rather than the type itself, which keeps what the walk passes
-        // around to one `usize`.
-        let mut owners: HashMap<usize, Option<&rust_analyzer::TypeInfo>> = HashMap::new();
         let mut found = Vec::new();
         // Children are pushed in reverse so that they pop in document order.
-        // Each carries where its value is written — the field it belongs to,
-        // and the positions on the way — for the same reason it carries the
-        // enclosing struct: recovering either from the node means walking
-        // back up the tree, once per value.
         let mut stack = vec![(
             tree.root_node(),
-            None,
-            tree_sitter_parser::ValuePlace::default(),
+            navigation::Place::root(&self.rust_analyzer, root),
         )];
 
-        while let Some((node, enclosing, place)) = stack.pop() {
-            // The struct values are the steps hover and completion resolve a
-            // position through, so that a field is owned by the same type here
-            // as there.
-            let enclosing = if tree_sitter_parser::is_struct_value(&node, content) {
-                let context = tree_sitter_parser::struct_type_context(&node, content, &place);
-                let owner = match enclosing.map(|id| owners[&id]) {
-                    // One step down from the value this one sits in.
-                    Some(Some(outer)) => {
-                        navigation::step_type_context(&self.rust_analyzer, outer, &context)
-                    }
-                    // Nothing encloses it.
-                    None => root.and_then(|root| {
-                        navigation::outermost_type(&self.rust_analyzer, root, &context)
-                    }),
-                    // The value it sits in didn't resolve, so neither can it.
-                    Some(None) => None,
-                };
-                owners.insert(node.id(), owner);
-                Some(node.id())
-            } else {
-                enclosing
-            };
-
+        while let Some((node, place)) = stack.pop() {
             if node.kind() == "field"
                 && let Some(name) = node.child(0)
                 && ts_utils::node_text(&name, content) == Some(field_name)
             {
-                found.push((name, enclosing.and_then(|id| owners[&id])));
+                found.push((name, place.owner.filter(|_| place.in_struct_value)));
             }
 
             // Both lists are in document order, so each value's position is
             // found by walking them side by side rather than by a search.
             let values = tree_sitter_parser::positional_values(&node, content);
             let mut next_value = 0;
-            let children: Vec<_> = (0..node.child_count())
-                .filter_map(|i| node.child(i))
-                .map(|child| {
-                    let position = values
-                        .get(next_value)
-                        .filter(|value| value.id() == child.id())
-                        .map(|_| {
-                            next_value += 1;
-                            next_value - 1
-                        });
-                    (child, place.for_child(&node, &child, content, position))
-                })
-                .collect();
-            for (child, child_place) in children.into_iter().rev() {
-                stack.push((child, enclosing, child_place));
+            let first = stack.len();
+            for child in (0..node.child_count()).filter_map(|i| node.child(i)) {
+                let position = values
+                    .get(next_value)
+                    .filter(|value| value.id() == child.id())
+                    .map(|_| {
+                        next_value += 1;
+                        next_value - 1
+                    });
+                // No field is inside a leaf.
+                if child.child_count() > 0 {
+                    stack.push((child, place.child(&node, &child, content, position)));
+                }
             }
+            stack[first..].reverse();
         }
 
         found

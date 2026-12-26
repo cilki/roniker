@@ -1,175 +1,208 @@
-//! Navigation through nested RON type contexts.
-use super::tree_sitter_parser::{Step, TypeContext};
+//! Resolving the values of a RON document to the types they are written for.
+use super::tree_sitter_parser::{holds_option, is_struct_value, positional_values};
+use super::ts_utils;
 use super::type_utils::{
     NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type,
     is_option_through_wrappers, map_entry_types, newtype_payload, normalize_type,
     tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
+use std::borrow::Cow;
+use tower_lsp_server::ls_types::Position;
+use tree_sitter::{Node, Tree};
 
-/// Navigate through nested type contexts to find the innermost type.
-/// `root` is the type of the document's root value, which the first context is
-/// in (see [`outermost_type`]); with no contexts at all it is the answer.
+/// Where a walk down a document's parse tree has got to, by type: what
+/// resolves a position to the type owning the fields there.
 ///
-/// Every answer is one of the analyzer's own registered types, borrowed from
-/// it rather than copied: a type carries every field's name, type and docs,
-/// and a request used to copy all of that once per nesting level it stepped
-/// through.
-pub fn navigate_type_contexts<'a>(
-    analyzer: &'a RustAnalyzer,
-    root: Option<&'a TypeInfo>,
-    contexts: &[TypeContext],
-) -> Option<&'a TypeInfo> {
-    let Some((outermost, inner)) = contexts.split_first() else {
-        return root;
-    };
-    inner.iter().try_fold(
-        outermost_type(analyzer, root?, outermost)?,
-        |info, context| step_type_context(analyzer, info, context),
-    )
-}
-
-/// The type of an outermost struct value of a document, one inside no other,
-/// that `context` describes, given the type `root` of the root value.
+/// A walk starts at the tree's root with [`Place::root`] and steps from a node
+/// to one of its children with [`Place::child`]. Each step costs one lookup,
+/// where resolving a node on its own means walking to it from the root.
 ///
-/// It is the root value itself, except for a `root` that is a newtype or a
-/// tuple struct. That is written as the value it holds or as its values in
-/// order, so the struct value may be any number of steps inside the root
-/// value: each `(host: "a")` of a `Servers(Vec<Server>)` written
-/// `[(host: "a")]`. It resolves as it would in a field declared as `root`.
-pub fn outermost_type<'a>(
+/// Every type is one of the analyzer's own registered types, borrowed from it
+/// rather than copied.
+#[derive(Clone)]
+pub struct Place<'a> {
     analyzer: &'a RustAnalyzer,
-    root: &'a TypeInfo,
-    context: &TypeContext,
-) -> Option<&'a TypeInfo> {
-    if !root.is_positional() {
-        return Some(root);
-    }
-    let declared = positional_value_type(analyzer, &root.name, &context.positions);
-    written_type(analyzer, root, declared, context)
+    /// The type owning the fields here: that of the innermost struct value the
+    /// place is in, or in none, that of the document's root value. `None` when
+    /// it doesn't resolve.
+    pub owner: Option<&'a TypeInfo>,
+    /// Whether the place is in a struct value at all.
+    pub in_struct_value: bool,
+    /// The type declared for the value here by the field, the position or the
+    /// map entry it is written in. An array's elements and what a `Some(..)`
+    /// holds keep the type declared for the whole, which says what they are.
+    declared: Option<Cow<'a, str>>,
 }
 
-/// Resolve one step of the nesting path: the type of the struct value that
-/// `context` describes, nested directly inside `info`.
-///
-/// Callers that already know the enclosing struct's type — a walk down the
-/// document, say — can step with this instead of navigating the whole path from
-/// the root again.
-pub fn step_type_context<'a>(
-    analyzer: &'a RustAnalyzer,
-    info: &TypeInfo,
-    context: &TypeContext,
-) -> Option<&'a TypeInfo> {
-    let declared = type_declared_at(analyzer, info, context);
-    written_type(analyzer, info, declared, context)
-}
-
-/// The type of the struct value `context` describes, nested inside `info` in a
-/// place that declares it as `declared`, given the name it is written with.
-fn written_type<'a>(
-    analyzer: &'a RustAnalyzer,
-    info: &TypeInfo,
-    declared: Option<&'a TypeInfo>,
-    context: &TypeContext,
-) -> Option<&'a TypeInfo> {
-    let Some(name) = context.type_name.as_deref() else {
-        // The value omitted its struct name, so there is no name to look the
-        // type up by.
-        return declared;
-    };
-    let named = declared
-        .filter(|declared| is_written_with(declared, name))
-        .or_else(|| guess_by_type_name(analyzer, info, name))?;
-    // A newtype variant holding a struct is written with that struct's fields
-    // in the variant's own parentheses (`unwrap_variant_newtypes`): the fields
-    // inside `Run(..)` are those of the `Inner` it holds. Not when it holds an
-    // `Option` written out, `Opt(Some(..))`.
-    let held = named
-        .find_variant(name)
-        .and_then(|v| v.newtype_field())
-        .filter(|_| !context.holds_option);
-    match held.map(|held| newtype_payload(&held.type_name, analyzer)) {
-        Some(NewtypePayload::Struct(inner)) => Some(inner),
-        _ => Some(named),
-    }
-}
-
-/// The type that the place `context` describes, inside a value of `info`,
-/// declares for the struct value written there, whatever name that value is
-/// written with.
-fn type_declared_at<'a>(
-    analyzer: &'a RustAnalyzer,
-    info: &TypeInfo,
-    context: &TypeContext,
-) -> Option<&'a TypeInfo> {
-    match context.field_name.as_deref() {
-        // The field it is written for declares it — in the position it is
-        // written in, when it is in one.
-        Some(field) => positional_value_type(
+impl<'a> Place<'a> {
+    /// The place of `node`, the root of a document's tree, given the type
+    /// `root` of the document's root value.
+    pub fn root(analyzer: &'a RustAnalyzer, root: Option<&'a TypeInfo>) -> Self {
+        Place {
             analyzer,
-            &analyzer.field_written_as(info, field)?.type_name,
-            &context.positions,
-        ),
-        // Written for no field, it is in a position of `info` itself: a tuple
-        // struct's, or that of the tuple variant the value around it names.
-        None => {
-            let (Step::Position(first), rest) = context.positions.split_first()? else {
-                return None;
-            };
-            let variant = context
-                .payload_of
-                .as_deref()
-                .and_then(|name| info.find_variant(name));
-            // A newtype variant holding a tuple or a tuple struct is written
-            // with its values in the variant's own parentheses, `Pr(1, (..))`:
-            // the positions are those of what it holds. Anything else it holds
-            // is the one value written there, and so is an `Option` written
-            // out, `Opt(Some(1, (..)))`.
-            if let Some(held) = variant.and_then(|v| v.newtype_field()) {
-                let written_out = context.payload_in_option
-                    && is_option_through_wrappers(&normalize_type(&held.type_name));
-                let positions = match newtype_payload(&held.type_name, analyzer) {
-                    NewtypePayload::Tuple { .. } if !written_out => &context.positions[..],
-                    _ => rest,
-                };
-                return positional_value_type(analyzer, &held.type_name, positions);
-            }
-            let fields = match variant {
-                Some(variant) => &variant.fields,
-                None => info.fields()?,
-            };
-            let position = first.to_string();
-            let declared = fields.iter().find(|field| field.name == position)?;
-            positional_value_type(analyzer, &declared.type_name, rest)
+            owner: root,
+            in_struct_value: false,
+            declared: root.map(|root| Cow::Borrowed(root.name.as_str())),
         }
     }
+
+    /// The place of `child`, one of `node`'s children, given that `self` is
+    /// `node`'s own. `position` is where `child` is among
+    /// [`positional_values`] of `node`, when it is one of them.
+    pub fn child(&self, node: &Node, child: &Node, content: &str, position: Option<usize>) -> Self {
+        let declared = match node.kind() {
+            "field" => self.owner.and_then(|owner| {
+                let name = ts_utils::field_name(node, content)?;
+                let field = self.analyzer.field_written_as(owner, name)?;
+                Some(Cow::Borrowed(field.type_name.as_str()))
+            }),
+            "map_entry" => self.declared.as_deref().and_then(|declared| {
+                let (key_type, value_type) = map_types(self.analyzer, declared)?;
+                // The key is the entry's first value, whether or not the rest
+                // of the entry has been typed yet.
+                let mut walk = node.walk();
+                let key = node
+                    .named_children(&mut walk)
+                    .find(|value| !ts_utils::is_comment(value) && !value.is_missing());
+                Some(Cow::Owned(match key {
+                    Some(key) if key.id() == child.id() => key_type,
+                    _ => value_type,
+                }))
+            }),
+            "struct" if !ts_utils::is_some(node, content) => self
+                .owner
+                .zip(position)
+                .and_then(|(owner, position)| self.payload_type(owner, node, content, position)),
+            _ => match position {
+                Some(position) => self
+                    .declared
+                    .as_deref()
+                    .and_then(|declared| position_type(self.analyzer, declared, position))
+                    .map(Cow::Owned),
+                None => self.declared.clone(),
+            },
+        };
+        let place = Place {
+            declared,
+            ..self.clone()
+        };
+        if !is_struct_value(child, content) {
+            return place;
+        }
+        Place {
+            owner: place.struct_type(child, content),
+            in_struct_value: true,
+            ..place
+        }
+    }
+
+    /// The type owning the fields of the struct value `node`, written here.
+    fn struct_type(&self, node: &Node, content: &str) -> Option<&'a TypeInfo> {
+        let owner = self.owner?;
+        // The document's root value, except for a root type that is a newtype
+        // or a tuple struct. That is written as the value it holds or as its
+        // values in order, so the struct value may be any number of steps
+        // inside the root value, `[(host: "a")]` for a `Servers(Vec<Server>)`,
+        // and resolves as it would in a field declared as the root type.
+        if !self.in_struct_value && !owner.is_positional() {
+            return Some(owner);
+        }
+        let declared = self
+            .declared
+            .as_deref()
+            .and_then(|declared| struct_value_type(self.analyzer, declared));
+        // `Some(a: 1)` names no type: it is the `Option`'s value, as `(a: 1)`
+        // would be.
+        let name =
+            ts_utils::struct_name(node, content).filter(|_| !ts_utils::is_some(node, content));
+        let Some(name) = name else {
+            return declared;
+        };
+        let named = declared
+            .filter(|declared| is_written_with(declared, name))
+            .or_else(|| guess_by_type_name(self.analyzer, owner, name))?;
+        // A newtype variant holding a struct is written with that struct's
+        // fields in the variant's own parentheses (`unwrap_variant_newtypes`):
+        // the fields inside `Run(..)` are those of the `Inner` it holds. Not
+        // when it holds an `Option` written out, `Opt(Some(..))`.
+        let held = named
+            .find_variant(name)
+            .and_then(|variant| variant.newtype_field())
+            .filter(|_| !holds_option(node, content));
+        match held.map(|held| newtype_payload(&held.type_name, self.analyzer)) {
+            Some(NewtypePayload::Struct(inner)) => Some(inner),
+            _ => Some(named),
+        }
+    }
+
+    /// The type declared for the value at `position` in the parentheses of
+    /// `node`, a struct value of the type `owner`: a tuple struct, or a tuple
+    /// variant of an enum.
+    fn payload_type(
+        &self,
+        owner: &'a TypeInfo,
+        node: &Node,
+        content: &str,
+        position: usize,
+    ) -> Option<Cow<'a, str>> {
+        let variant =
+            ts_utils::struct_name(node, content).and_then(|name| owner.find_variant(name));
+        // A newtype variant holding a tuple or a tuple struct is written with
+        // its values in the variant's own parentheses, `Pr(1, (..))`: the
+        // positions are those of what it holds. Anything else it holds is the
+        // one value written there, and so is an `Option` written out,
+        // `Opt(Some(1, (..)))`.
+        if let Some(held) = variant.and_then(|variant| variant.newtype_field()) {
+            let written_out = holds_option(node, content)
+                && is_option_through_wrappers(&normalize_type(&held.type_name));
+            return match newtype_payload(&held.type_name, self.analyzer) {
+                NewtypePayload::Tuple { .. } if !written_out => {
+                    position_type(self.analyzer, &held.type_name, position).map(Cow::Owned)
+                }
+                _ => Some(Cow::Borrowed(&held.type_name)),
+            };
+        }
+        let fields = match variant {
+            Some(variant) => &variant.fields,
+            None => owner.fields()?,
+        };
+        let position = position.to_string();
+        let field = fields.iter().find(|field| field.name == position)?;
+        Some(Cow::Borrowed(&field.type_name))
+    }
 }
 
-/// The type a struct value belongs to that is written in `positions` of a
-/// value declared as `type_name`, one step deeper per entry: `Inner` for
-/// position `[0]` of a `(Inner, u8)`, or of an `Option<Vec<(Inner, u8)>>`, or
-/// of a tuple struct `Pair(Inner, u8)`, and `Key` for the map key of a
-/// `HashMap<Key, u8>`. With no positions it is the value's own type, as for
-/// [`struct_value_type`].
+/// The type owning the fields at `position`, and the one owning the fields
+/// around the innermost struct value there, given the type `root` of the
+/// document's root value. In no struct value, both are `root`.
 ///
-/// An unnamed struct value written in a position used to resolve to nothing
-/// when no field was around it — the `(secs: 1, |)` of `Rate(5, (secs: 1, |))`
-/// — and to the field's whole type when one was, so completion, hover and
-/// go-to-definition found nothing inside either, or the wrong type's fields.
-fn positional_value_type<'a>(
+/// The second is what the name of that struct value is resolved in: the
+/// `ServerConfig` of `server: ServerConfig(..)` is a value of a field, not one
+/// of `ServerConfig`'s.
+pub fn owners_at<'a>(
     analyzer: &'a RustAnalyzer,
-    type_name: &str,
-    positions: &[Step],
-) -> Option<&'a TypeInfo> {
-    let mut current = type_name.to_string();
-    for &step in positions {
-        current = match step {
-            Step::Position(position) => position_type(analyzer, &current, position)?,
-            Step::MapKey => map_types(analyzer, &current)?.0,
-            Step::MapValue => map_types(analyzer, &current)?.1,
-        };
+    root: Option<&'a TypeInfo>,
+    tree: &Tree,
+    content: &str,
+    position: Position,
+) -> (Option<&'a TypeInfo>, Option<&'a TypeInfo>) {
+    let mut place = Place::root(analyzer, root);
+    let mut around = root;
+    let Some(node) = ts_utils::node_at_position(tree, content, position) else {
+        return (root, root);
+    };
+    for step in ts_utils::ancestor_chain(tree, node).windows(2) {
+        let [node, child] = step else { continue };
+        if is_struct_value(child, content) {
+            around = place.owner;
+        }
+        let position = positional_values(node, content)
+            .iter()
+            .position(|value| value.id() == child.id());
+        place = place.child(node, child, content, position);
     }
-    struct_value_type(analyzer, &current)
+    (place.owner, around)
 }
 
 /// How far [`layers`] sees into a type. Each sees through everything the ones
@@ -297,8 +330,7 @@ pub fn position_type(analyzer: &RustAnalyzer, type_name: &str, position: usize) 
 }
 
 /// Guess the type of a struct value written with `name` and nested in `info`,
-/// for one that isn't of the type its place declares (see
-/// [`type_declared_at`]): the type of that name, and failing that the first one
+/// for one that isn't of the type its place declares: the type of that name, and failing that the first one
 /// that anything in `info` declares and that has such a variant.
 fn guess_by_type_name<'a>(
     analyzer: &'a RustAnalyzer,
@@ -435,10 +467,7 @@ pub fn value_type<'a>(analyzer: &'a RustAnalyzer, type_name: &str) -> Option<&'a
 // The types are read from Rust source, as a build script reads them.
 #[cfg(all(test, feature = "analyze"))]
 mod tests {
-    use super::super::tree_sitter_parser::find_type_context_at_position;
-    use super::super::ts_utils;
     use super::*;
-    use tower_lsp_server::ls_types::Position;
 
     const SOURCE: &str = r#"
         pub struct Config {
@@ -494,10 +523,15 @@ mod tests {
         let cursor = document.find('|').expect("a `|` marks the cursor");
         let content = document.replacen('|', "", 1);
         let tree = ts_utils::parse(&content);
-        let contexts =
-            find_type_context_at_position(&tree, &content, Position::new(0, cursor as u32));
-        navigate_type_contexts(&analyzer, analyzer.root_type_info(), &contexts)
-            .map(|info| info.name.clone())
+        let position = Position::new(0, cursor as u32);
+        let (owner, _) = owners_at(
+            &analyzer,
+            analyzer.root_type_info(),
+            &tree,
+            &content,
+            position,
+        );
+        owner.map(|info| info.name.clone())
     }
 
     /// A named value belongs to the type its own field declares. It was looked
