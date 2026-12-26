@@ -1,8 +1,9 @@
 //! Navigation through nested RON type contexts.
 use super::tree_sitter_parser::{Step, TypeContext};
 use super::type_utils::{
-    NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type, map_entry_types,
-    newtype_payload, normalize_type, tuple_element_types, wrapped_type,
+    NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type,
+    is_option_through_wrappers, map_entry_types, newtype_payload, normalize_type,
+    tuple_element_types, wrapped_type,
 };
 use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
 
@@ -122,10 +123,13 @@ fn type_declared_at<'a>(
             // A newtype variant holding a tuple or a tuple struct is written
             // with its values in the variant's own parentheses, `Pr(1, (..))`:
             // the positions are those of what it holds. Anything else it holds
-            // is the one value written there, `Opt(Some(..))`.
+            // is the one value written there, and so is an `Option` written
+            // out, `Opt(Some(1, (..)))`.
             if let Some(held) = variant.and_then(|v| v.newtype_field()) {
+                let written_out = context.payload_in_option
+                    && is_option_through_wrappers(&normalize_type(&held.type_name));
                 let positions = match newtype_payload(&held.type_name, analyzer) {
-                    NewtypePayload::Tuple { .. } => &context.positions[..],
+                    NewtypePayload::Tuple { .. } if !written_out => &context.positions[..],
                     _ => rest,
                 };
                 return positional_value_type(analyzer, &held.type_name, positions);

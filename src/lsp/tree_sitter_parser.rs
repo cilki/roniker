@@ -35,6 +35,11 @@ pub struct TypeContext {
     /// positions they are when that value is an enum's: the `Rate` of
     /// `Rate(5, (a: 1))`.
     pub payload_of: Option<String>,
+    /// [`Self::holds_option`] of the struct value `payload_of` names: whether
+    /// `positions` starts at an `Option` written out, the `Some(..)` of
+    /// `Opt(Some(5, (a: 1)))`, rather than at a position of what a newtype
+    /// variant holds, `Opt(5, (a: 1))`.
+    pub payload_in_option: bool,
     /// Whether the value holds an `Option`'s own spelling, `None` or
     /// `Some(..)`: the `Opt(Some(..))` of a newtype variant holding an
     /// `Option<Inner>`, as opposed to its `Opt(region: ..)`. Such a variant
@@ -65,6 +70,7 @@ pub struct ValuePlace<'a> {
     pub field: Option<&'a str>,
     pub positions: Vec<Step>,
     pub payload_of: Option<&'a str>,
+    pub payload_in_option: bool,
 }
 
 impl<'a> ValuePlace<'a> {
@@ -94,6 +100,7 @@ impl<'a> ValuePlace<'a> {
                 field,
                 positions: Vec::new(),
                 payload_of: struct_name(node, content),
+                payload_in_option: holds_option(node, content),
             }
         } else {
             ValuePlace {
@@ -213,10 +220,17 @@ pub fn struct_type_context(node: &Node, content: &str, place: &ValuePlace) -> Ty
             .payload_of
             .filter(|_| place.field.is_none() && !place.positions.is_empty())
             .map(str::to_string),
-        holds_option: match struct_values(node, content).as_slice() {
-            [only] => is_some(only, content) || node_text(only, content) == Some("None"),
-            _ => false,
-        },
+        payload_in_option: place.payload_in_option,
+        holds_option: holds_option(node, content),
+    }
+}
+
+/// Whether the one value in the parentheses of `node` is an `Option`'s own
+/// spelling, `None` or `Some(..)`. See [`TypeContext::holds_option`].
+fn holds_option(node: &Node, content: &str) -> bool {
+    match struct_values(node, content).as_slice() {
+        [only] => is_some(only, content) || node_text(only, content) == Some("None"),
+        _ => false,
     }
 }
 
@@ -311,6 +325,16 @@ pub fn find_current_variant_context(
     content: &str,
     position: Position,
 ) -> Option<String> {
+    let node = find_current_variant_node(tree, content, position)?;
+    struct_name(&node, content).map(str::to_string)
+}
+
+/// The struct value whose name [`find_current_variant_context`] finds.
+pub fn find_current_variant_node<'a>(
+    tree: &'a Tree,
+    content: &str,
+    position: Position,
+) -> Option<Node<'a>> {
     // Walk up to find the innermost struct node with a name. An `Option`'s
     // `Some(..)` names no variant of the enum being completed: it wraps one of
     // the values of the variant around it, `Pair(Fast, Some(|))`. Nor does a
@@ -318,15 +342,14 @@ pub fn find_current_variant_context(
     // `Mode(Fa|st(..))` is one of the values of `Mode`, the variant around it.
     let cursor = position_to_byte_offset(content, position);
     let current = node_at_position(tree, content, position)?;
-    ancestors(tree, current).find_map(|node| {
-        if !is_struct_value(&node, content) || cursor_on_struct_name(&node, cursor) {
-            return None;
-        }
-        // Whatever the name's case: serde spells a variant renamed by
-        // `rename_all = "snake_case"` and the like in lowercase, `custom(..)`.
-        // Whether it really names a variant is the caller's to decide, against
-        // the enum's serialized names.
-        struct_name(&node, content).map(str::to_string)
+    // Whatever the name's case: serde spells a variant renamed by
+    // `rename_all = "snake_case"` and the like in lowercase, `custom(..)`.
+    // Whether it really names a variant is the caller's to decide, against
+    // the enum's serialized names.
+    ancestors(tree, current).find(|node| {
+        is_struct_value(node, content)
+            && !cursor_on_struct_name(node, cursor)
+            && struct_name(node, content).is_some()
     })
 }
 

@@ -216,9 +216,20 @@ fn owner_fields<'a>(
     match &type_info.kind {
         TypeKind::Struct(_) => Some(analyzer.effective_fields(type_info)),
         TypeKind::Enum(_) => {
-            tree_sitter_parser::find_current_variant_context(tree, content, position)
-                .and_then(|variant_name| type_info.find_variant(&variant_name))
-                .map(|variant| variant_written_fields(type_info, variant, analyzer).0)
+            use super::ts_utils::{option_spelled_in, struct_name};
+
+            let node = tree_sitter_parser::find_current_variant_node(tree, content, position)?;
+            let variant = type_info.find_variant(struct_name(&node, content)?)?;
+            // An `Option` written out in a newtype variant, `Opt(Some(1, 2))`,
+            // is the variant's one value. Its tuple's values are written in the
+            // `Some(..)`, not in the variant's parentheses.
+            let written_out = variant
+                .newtype_field()
+                .is_some_and(|held| option_spelled_in(&node, content, &held.type_name).is_some());
+            Some(match written_out {
+                true => Cow::Owned(variant.effective_fields()),
+                false => variant_written_fields(type_info, variant, analyzer).0,
+            })
         }
     }
 }

@@ -3214,6 +3214,7 @@ mod tests {
                 field("rule", "Rule"),
                 field("pair", "Pair"),
                 field("pairs", "Option<Vec<(Inner, u8)>>"),
+                field("held", "Held"),
             ]),
             ..Default::default()
         });
@@ -3230,6 +3231,20 @@ mod tests {
                     fields: vec![field("0", "Duration"), field("1", "Inner")],
                     ..Default::default()
                 },
+            ]),
+            ..Default::default()
+        });
+        let holding = |name: &str, type_name: &str| EnumVariant {
+            name: name.to_string(),
+            fields: vec![field("0", type_name)],
+            ..Default::default()
+        };
+        analyzer.add_type(TypeInfo {
+            name: "Held".to_string(),
+            kind: TypeKind::Enum(vec![
+                holding("Opt", "Option<(bool, Inner)>"),
+                // A tuple whose first position is an `Option`.
+                holding("Tup", "(Option<u8>, Inner)"),
             ]),
             ..Default::default()
         });
@@ -3271,6 +3286,18 @@ mod tests {
             ("Config(pair: Pair(1, (host: \"a\", |)))", vec!["port"]),
             ("Config(pair: (1, (|)))", vec!["host", "port"]),
             ("Config(pairs: Some([((port: 1, |), 2)]))", vec!["host"]),
+            // An `Option` written out in a variant holding one, or left out.
+            ("Config(held: Opt(Some(|)))", vec!["true", "false"]),
+            ("Config(held: Opt(Some(true, |)))", vec!["Inner"]),
+            ("Config(held: Opt(Some(true, (|))))", vec!["host", "port"]),
+            (
+                "Config(held: Opt(Some(true, (host: \"a\", |))))",
+                vec!["port"],
+            ),
+            ("Config(held: Opt(Some(true, (port: 1)), |))", vec![]),
+            ("Config(held: Opt(true, (host: \"a\", |)))", vec!["port"]),
+            ("Config(held: Tup(Some(1), (host: \"a\", |)))", vec!["port"]),
+            ("Config(held: Tup(Some(|)))", vec!["0"]),
         ] {
             backend
                 .documents
@@ -3297,6 +3324,10 @@ mod tests {
             ("Config(rule: Rate(5, (se|cs: 1, nanos: 0)))", "secs: u64"),
             (
                 "Config(pair: (1, (ho|st: \"a\", port: 1)))",
+                "Where to connect.",
+            ),
+            (
+                "Config(held: Opt(Some(true, (ho|st: \"a\"))))",
                 "Where to connect.",
             ),
         ] {
@@ -4227,56 +4258,84 @@ mod tests {
     /// along with the `Server`'s it was asked for.
     #[tokio::test]
     async fn test_rename_in_a_tuple_written_in_some() {
-        let mut analyzer = RustAnalyzer::with_root_type("crate::Config");
-        for (name, field, type_name) in [
-            ("crate::Config", "pair", "Option<(Server, Db)>"),
-            ("crate::Server", "host", "String"),
-            ("crate::Db", "host", "String"),
+        for (declared, content, server, db) in [
+            (
+                "Option<(Server, Db)>",
+                "Config(pair: Some((host: \"a\"), (host: \"b\")))",
+                19,
+                32,
+            ),
+            // The `Option` written out in a variant that holds one.
+            (
+                "Held",
+                "Config(pair: Opt(Some((host: \"a\"), (host: \"b\"))))",
+                23,
+                36,
+            ),
         ] {
+            let mut analyzer = RustAnalyzer::with_root_type("crate::Config");
+            for (name, field, type_name) in [
+                ("crate::Config", "pair", declared),
+                ("crate::Server", "host", "String"),
+                ("crate::Db", "host", "String"),
+            ] {
+                analyzer.add_type(TypeInfo {
+                    name: name.to_string(),
+                    kind: TypeKind::Struct(vec![FieldInfo {
+                        name: field.to_string(),
+                        type_name: type_name.to_string(),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                });
+            }
             analyzer.add_type(TypeInfo {
-                name: name.to_string(),
-                kind: TypeKind::Struct(vec![FieldInfo {
-                    name: field.to_string(),
-                    type_name: type_name.to_string(),
+                name: "crate::Held".to_string(),
+                kind: TypeKind::Enum(vec![EnumVariant {
+                    name: "Opt".to_string(),
+                    fields: vec![FieldInfo {
+                        name: "0".to_string(),
+                        type_name: "Option<(Server, Db)>".to_string(),
+                        ..Default::default()
+                    }],
                     ..Default::default()
                 }]),
                 ..Default::default()
             });
+            let service = create_test_backend_with_analyzer(analyzer).await;
+            let backend = service.inner();
+
+            let uri = "file:///test.ron".parse::<Uri>().unwrap();
+            backend
+                .documents
+                .write()
+                .await
+                .insert(uri.to_string(), Document::new(content.to_string()));
+            let renamed = |character: u32| {
+                let uri = uri.clone();
+                async move {
+                    let edit = backend
+                        .rename(RenameParams {
+                            text_document_position: TextDocumentPositionParams {
+                                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                                position: Position::new(0, character),
+                            },
+                            new_name: "addr".to_string(),
+                            work_done_progress_params: Default::default(),
+                        })
+                        .await
+                        .unwrap()
+                        .expect("rename should produce an edit");
+                    edit.changes.unwrap()[&uri]
+                        .iter()
+                        .map(|edit| edit.range.start.character)
+                        .collect::<Vec<_>>()
+                }
+            };
+
+            assert_eq!(renamed(server + 1).await, vec![server], "{content}");
+            assert_eq!(renamed(db + 1).await, vec![db], "{content}");
         }
-        let service = create_test_backend_with_analyzer(analyzer).await;
-        let backend = service.inner();
-
-        let content = "Config(pair: Some((host: \"a\"), (host: \"b\")))";
-        let uri = "file:///test.ron".parse::<Uri>().unwrap();
-        backend
-            .documents
-            .write()
-            .await
-            .insert(uri.to_string(), Document::new(content.to_string()));
-        let renamed = |character: u32| {
-            let uri = uri.clone();
-            async move {
-                let edit = backend
-                    .rename(RenameParams {
-                        text_document_position: TextDocumentPositionParams {
-                            text_document: TextDocumentIdentifier { uri: uri.clone() },
-                            position: Position::new(0, character),
-                        },
-                        new_name: "addr".to_string(),
-                        work_done_progress_params: Default::default(),
-                    })
-                    .await
-                    .unwrap()
-                    .expect("rename should produce an edit");
-                edit.changes.unwrap()[&uri]
-                    .iter()
-                    .map(|edit| edit.range.start.character)
-                    .collect::<Vec<_>>()
-            }
-        };
-
-        assert_eq!(renamed(20).await, vec![19]);
-        assert_eq!(renamed(33).await, vec![32]);
     }
 
     /// A root newtype or tuple struct is written as values that belong to no
