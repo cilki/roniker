@@ -579,37 +579,16 @@ impl<'a> NestedWalk<'a> {
         value: &tree_sitter::Node,
         path: &str,
     ) -> Option<NestedTarget<'a>> {
-        let (fields, has_default, path) = match &info.kind {
-            TypeKind::Struct(_) => (
-                self.analyzer.effective_fields(info),
-                info.has_default,
-                path.to_string(),
-            ),
-            TypeKind::Enum(_) => {
-                // A variant with fields is spelled `Variant(...)`, which parses
-                // as a `struct` node named after the variant. The root is named
-                // by the variant alone, a nested value by its field and then
-                // the variant: `Prod`, `mode::Prod`.
-                let variant_name = super::ts_utils::struct_name(value, self.content)?;
-                let variant = info.find_variant(variant_name)?;
-                let path = match path.is_empty() {
-                    true => variant_name.to_string(),
-                    false => format!("{path}::{variant_name}"),
-                };
-                // An `Option`'s own `None` or `Some(..)` is the one value the
-                // variant holds, not the fields of what the `Option` does.
-                let spells_option = variant.newtype_field().is_some_and(|held| {
-                    super::ts_utils::option_spelled_in(value, self.content, &held.type_name)
-                        .is_some()
-                });
-                let (fields, has_default) = match spells_option {
-                    true => (Cow::Owned(variant.effective_fields()), info.has_default),
-                    false => {
-                        super::type_utils::variant_written_fields(info, variant, self.analyzer)
-                    }
-                };
-                (fields, has_default, path)
-            }
+        let (fields, has_default) =
+            super::navigation::written_fields(info, value, self.content, self.analyzer)?;
+        // The root is named by its variant alone, a nested value by its field
+        // and then the variant: `Prod`, `mode::Prod`.
+        let variant = super::ts_utils::struct_name(value, self.content)
+            .filter(|_| matches!(info.kind, TypeKind::Enum(_)));
+        let path = match variant {
+            Some(variant) if path.is_empty() => variant.to_string(),
+            Some(variant) => format!("{path}::{variant}"),
+            None => path.to_string(),
         };
 
         Some(NestedTarget {

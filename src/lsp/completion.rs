@@ -1,10 +1,10 @@
-use super::navigation::holds_itself;
+use super::navigation::{holds_itself, written_fields};
 use super::tree_sitter_parser;
 use super::type_utils::{
     MAP_WRAPPERS, NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type,
     is_number_type, is_option_through_wrappers, is_wrapped_by, map_entry_types, missing_fields,
-    newtype_payload, normalize_type, ron_identifier, tuple_element_types, variant_written_fields,
-    wrapped_type,
+    newtype_payload, normalize_type, position_types, ron_identifier, tuple_element_types,
+    variant_written_fields, wrapped_type,
 };
 use crate::rust_analyzer::{
     EnumVariant, FieldInfo, RustAnalyzer, StdShape, TypeInfo, TypeKind, std_type,
@@ -146,30 +146,16 @@ impl ValueStep {
             ValueStep::Some(_) => extract_inner_type(&clean, "Option<"),
             ValueStep::MapKey => map_entry_types(&clean).map(|(key, _)| key),
             ValueStep::MapValue => map_entry_types(&clean).map(|(_, value)| value),
-            ValueStep::TupleElement(index) => match tuple_element_types(&clean) {
-                Some(elements) => elements.get(index).copied(),
-                // A tuple struct written without its name, `(1, Fast)` for a
-                // `Pair(u32, Mode)`, holds its fields' values in order.
-                None => match tuple_struct_fields(analyzer, &clean) {
-                    Some(fields) => fields.get(index).map(|field| field.type_name.as_str()),
-                    // Parentheses written for a type that is not a tuple are
-                    // that value's own — an unnamed struct, `(host: "x")` — so
-                    // the cursor is still completing the declared type itself.
-                    None => return Some(declared.to_string()),
-                },
+            ValueStep::TupleElement(index) => match position_types(&clean, analyzer) {
+                Some(types) => types.get(index).copied(),
+                // Parentheses written for a type that is not a tuple are that
+                // value's own — an unnamed struct, `(host: "x")` — so the
+                // cursor is still completing the declared type itself.
+                None => return Some(declared.to_string()),
             },
         }
         .map(str::to_string)
     }
-}
-
-/// The fields of `type_name` when it is a registered tuple struct, whose
-/// fields are all positional, in order.
-fn tuple_struct_fields<'a>(analyzer: &'a RustAnalyzer, type_name: &str) -> Option<&'a [FieldInfo]> {
-    let info = analyzer.get_type_info(type_name)?;
-    info.fields()
-        .filter(|_| info.is_positional())
-        .map(Vec::as_slice)
 }
 
 /// The declared type of the value at `position`, given `type_info`, the type
@@ -216,20 +202,8 @@ fn owner_fields<'a>(
     match &type_info.kind {
         TypeKind::Struct(_) => Some(analyzer.effective_fields(type_info)),
         TypeKind::Enum(_) => {
-            use super::ts_utils::{option_spelled_in, struct_name};
-
             let node = tree_sitter_parser::find_current_variant_node(tree, content, position)?;
-            let variant = type_info.find_variant(struct_name(&node, content)?)?;
-            // An `Option` written out in a newtype variant, `Opt(Some(1, 2))`,
-            // is the variant's one value. Its tuple's values are written in the
-            // `Some(..)`, not in the variant's parentheses.
-            let written_out = variant
-                .newtype_field()
-                .is_some_and(|held| option_spelled_in(&node, content, &held.type_name).is_some());
-            Some(match written_out {
-                true => Cow::Owned(variant.effective_fields()),
-                false => variant_written_fields(type_info, variant, analyzer).0,
-            })
+            Some(written_fields(type_info, &node, content, analyzer)?.0)
         }
     }
 }

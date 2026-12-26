@@ -794,8 +794,10 @@ the application will deserialize:
   `unknown-variant` and completion never offers it.
 - `#[serde(skip)]` and `#[serde(skip_deserializing)]` fields are left out of
   completions and reported as unknown if written. That holds for a struct's
-  fields and for a variant's fields; on the *variant itself* the two are
-  ignored, so a skipped variant is still completed and still accepted.
+  fields and for a variant's fields; in a tuple struct or a tuple variant a
+  skipped field takes no position, so the first value written is the first field
+  that isn't skipped. On the *variant itself* the two are ignored, so a skipped
+  variant is still completed and still accepted.
 - `#[serde(other)]` on a unit variant makes it take every name the enum
   doesn't declare, so for an enum ending in `#[serde(other)] Unknown`,
   `level: Medium` is read as `Unknown` and not reported — as a field's value,

@@ -45,18 +45,6 @@ fn writes_fields(node: &Node, content: &str) -> bool {
     })
 }
 
-/// Whether the one value in the parentheses of `node` is an `Option`'s own
-/// spelling, `None` or `Some(..)`: the `Opt(Some(..))` of a newtype variant
-/// holding an `Option<Inner>`, as opposed to its `Opt(region: ..)`. Such a
-/// variant takes `Inner`'s fields straight in its parentheses, unless the
-/// `Option` is written out.
-pub fn holds_option(node: &Node, content: &str) -> bool {
-    match struct_values(node, content).as_slice() {
-        [only] => is_some(only, content) || node_text(only, content) == Some("None"),
-        _ => false,
-    }
-}
-
 /// Get the field name at a specific position in RON content using tree-sitter
 pub fn get_field_at_position(tree: &Tree, content: &str, position: Position) -> Option<String> {
     let current = node_at_position(tree, content, position)?;

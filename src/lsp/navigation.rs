@@ -1,12 +1,12 @@
 //! Resolving the values of a RON document to the types they are written for.
-use super::tree_sitter_parser::{holds_option, is_struct_value, positional_values};
+use super::tree_sitter_parser::{is_struct_value, positional_values};
 use super::ts_utils;
 use super::type_utils::{
-    NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type,
-    is_option_through_wrappers, map_entry_types, newtype_payload, normalize_type,
-    tuple_element_types, wrapped_type,
+    NewtypePayload, TRANSPARENT_WRAPPERS, WrittenFields, array_element_type, extract_inner_type,
+    map_entry_types, newtype_payload, normalize_type, position_types, variant_written_fields,
+    wrapped_type,
 };
-use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo};
+use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
 use std::borrow::Cow;
 use tower_lsp_server::ls_types::Position;
 use tree_sitter::{Node, Tree};
@@ -70,10 +70,16 @@ impl<'a> Place<'a> {
                     _ => value_type,
                 }))
             }),
-            "struct" if !ts_utils::is_some(node, content) => self
-                .owner
-                .zip(position)
-                .and_then(|(owner, position)| self.payload_type(owner, node, content, position)),
+            // A tuple struct's or a tuple variant's values, in order.
+            "struct" if !ts_utils::is_some(node, content) => {
+                self.owner.zip(position).and_then(|(owner, position)| {
+                    let (fields, _) = written_fields(owner, node, content, self.analyzer)?;
+                    let (_, field) = fields.get(position)?;
+                    field
+                        .is_positional()
+                        .then(|| Cow::Owned(field.type_name.clone()))
+                })
+            }
             _ => match position {
                 Some(position) => self
                     .declared
@@ -129,48 +135,39 @@ impl<'a> Place<'a> {
         let held = named
             .find_variant(name)
             .and_then(|variant| variant.newtype_field())
-            .filter(|_| !holds_option(node, content));
+            .filter(|held| ts_utils::option_spelled_in(node, content, &held.type_name).is_none());
         match held.map(|held| newtype_payload(&held.type_name, self.analyzer)) {
             Some(NewtypePayload::Struct(inner)) => Some(inner),
             _ => Some(named),
         }
     }
+}
 
-    /// The type declared for the value at `position` in the parentheses of
-    /// `node`, a struct value of the type `owner`: a tuple struct, or a tuple
-    /// variant of an enum.
-    fn payload_type(
-        &self,
-        owner: &'a TypeInfo,
-        node: &Node,
-        content: &str,
-        position: usize,
-    ) -> Option<Cow<'a, str>> {
-        let variant =
-            ts_utils::struct_name(node, content).and_then(|name| owner.find_variant(name));
-        // A newtype variant holding a tuple or a tuple struct is written with
-        // its values in the variant's own parentheses, `Pr(1, (..))`: the
-        // positions are those of what it holds. Anything else it holds is the
-        // one value written there, and so is an `Option` written out,
-        // `Opt(Some(1, (..)))`.
-        if let Some(held) = variant.and_then(|variant| variant.newtype_field()) {
-            let written_out = holds_option(node, content)
-                && is_option_through_wrappers(&normalize_type(&held.type_name));
-            return match newtype_payload(&held.type_name, self.analyzer) {
-                NewtypePayload::Tuple { .. } if !written_out => {
-                    position_type(self.analyzer, &held.type_name, position).map(Cow::Owned)
-                }
-                _ => Some(Cow::Borrowed(&held.type_name)),
-            };
-        }
-        let fields = match variant {
-            Some(variant) => &variant.fields,
-            None => owner.fields()?,
-        };
-        let position = position.to_string();
-        let field = fields.iter().find(|field| field.name == position)?;
-        Some(Cow::Borrowed(&field.type_name))
+/// What is written in the parentheses of `node`, a value of the type `info`: a
+/// struct's own fields, or those of the variant `node` names (see
+/// [`variant_written_fields`]). `None` when `info` is an enum and `node` names
+/// none of its variants.
+///
+/// An `Option` written out in a newtype variant, `Opt(None)` or
+/// `Opt(Some(1, 2))`, is the one value the variant holds, not the fields of
+/// what the `Option` does.
+pub fn written_fields<'a>(
+    info: &TypeInfo,
+    node: &Node,
+    content: &str,
+    analyzer: &'a RustAnalyzer,
+) -> Option<WrittenFields<'a>> {
+    if let TypeKind::Struct(_) = info.kind {
+        return Some((analyzer.effective_fields(info), info.has_default));
     }
+    let variant = info.find_variant(ts_utils::struct_name(node, content)?)?;
+    let option_written_out = variant
+        .newtype_field()
+        .is_some_and(|held| ts_utils::option_spelled_in(node, content, &held.type_name).is_some());
+    Some(match option_written_out {
+        true => (Cow::Owned(variant.effective_fields()), info.has_default),
+        false => variant_written_fields(info, variant, analyzer),
+    })
 }
 
 /// The type owning the fields at `position`, and the one owning the fields
@@ -314,19 +311,10 @@ pub fn holds_itself(type_name: &str, analyzer: &RustAnalyzer, through_option: bo
 /// through the wrappers a value of that type sits in — an `Option`, a `Box`, a
 /// `Vec`'s elements, a map's values, a newtype struct.
 pub fn position_type(analyzer: &RustAnalyzer, type_name: &str, position: usize) -> Option<String> {
-    for clean in layers(analyzer, type_name, Through::MapValues) {
-        if let Some(elements) = tuple_element_types(&clean) {
-            return elements.get(position).map(|element| element.to_string());
-        }
-        if let Some(info) = analyzer.get_type_info(&clean)
-            && info.newtype_field().is_none()
-        {
-            let position = position.to_string();
-            let field = info.fields()?.iter().find(|field| field.name == position)?;
-            return Some(field.type_name.clone());
-        }
-    }
-    None
+    layers(analyzer, type_name, Through::MapValues).find_map(|clean| {
+        let types = position_types(&clean, analyzer)?;
+        types.get(position).map(|declared| declared.to_string())
+    })
 }
 
 /// Guess the type of a struct value written with `name` and nested in `info`,
@@ -382,7 +370,6 @@ fn struct_value_type<'a>(analyzer: &'a RustAnalyzer, type_name: &str) -> Option<
 /// A type of the consumer's own that shares the name is still found first, by
 /// [`struct_value_type`].
 pub fn std_record_type(type_name: &str) -> Option<&'static TypeInfo> {
-    use crate::rust_analyzer::TypeKind;
     use std::sync::LazyLock;
 
     fn record(name: &str, docs: &str, fields: [(&str, &str, &str); 2]) -> TypeInfo {
@@ -628,6 +615,55 @@ mod tests {
         ] {
             assert_eq!(owner_at(document).as_deref(), Some(expected), "{document}");
         }
+    }
+
+    /// A `skip`ped field takes no position in the document: serde fills it in
+    /// and reads the values written into the fields that are left. Positions
+    /// were counted over the declared fields, so everything after a skipped
+    /// one resolved to the type of the field before it.
+    #[test]
+    fn test_a_skipped_field_takes_no_position() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Skips(#[serde(skip)] u8, String, bool);
+        assert_eq!(
+            crate::ron_options().from_str::<Skips>("(\"a\", true)"),
+            Ok(Skips(0, "a".to_string(), true))
+        );
+
+        let mut analyzer = RustAnalyzer::with_root_type("Config");
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                "pub struct Config { skips: Skips, choice: Choice }
+                 pub struct Skips(#[serde(skip)] u8, A, B);
+                 pub enum Choice { Of(#[serde(skip)] u8, A, B), Held(Skips) }
+                 pub struct A { a: u8 }
+                 pub struct B { b: u8 }",
+            )
+            .unwrap();
+        for document in [
+            "Config(skips: ((a: 1), (b: 1)))",
+            "Config(skips: Skips((a: 1), (b: 1)))",
+            "Config(choice: Of((a: 1), (b: 1)))",
+            "Config(choice: Held((a: 1), (b: 1)))",
+        ] {
+            let tree = ts_utils::parse(document);
+            for (written, expected) in [("a: 1", "crate::A"), ("b: 1", "crate::B")] {
+                let cursor = document.find(written).unwrap() as u32;
+                let position = Position::new(0, cursor);
+                let root = analyzer.root_type_info();
+                let (owner, _) = owners_at(&analyzer, root, &tree, document, position);
+                assert_eq!(
+                    owner.map(|info| info.name.as_str()),
+                    Some(expected),
+                    "{written} in {document}"
+                );
+            }
+        }
+        assert_eq!(
+            super::super::type_utils::position_types("Skips", &analyzer).map(|types| types.len()),
+            Some(2)
+        );
     }
 
     /// An unnamed value written as a map key is a value of the map's key type.

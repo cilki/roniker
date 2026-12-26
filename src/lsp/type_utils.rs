@@ -241,9 +241,13 @@ pub fn newtype_payload<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> Newty
     NewtypePayload::Value
 }
 
+/// The fields written in a value's parentheses, as `(serialized_name, field)`
+/// pairs, and whether a container-level `#[serde(default)]` lets any of them be
+/// left out.
+pub type WrittenFields<'a> = (Cow<'a, [(String, FieldInfo)]>, bool);
+
 /// What is written in the parentheses of `variant`, a variant of the enum
-/// `info`, as `(serialized_name, field)` pairs, and whether a container-level
-/// `#[serde(default)]` lets any of them be left out.
+/// `info`.
 ///
 /// A newtype variant holding a struct, a tuple or a unit is written with what
 /// it holds straight in its parentheses (`unwrap_variant_newtypes`, see
@@ -254,7 +258,7 @@ pub fn variant_written_fields<'a>(
     info: &TypeInfo,
     variant: &EnumVariant,
     analyzer: &'a RustAnalyzer,
-) -> (Cow<'a, [(String, FieldInfo)]>, bool) {
+) -> WrittenFields<'a> {
     let own = || (Cow::Owned(variant.effective_fields()), info.has_default);
     let Some(held) = variant.newtype_field() else {
         return own();
@@ -355,6 +359,23 @@ pub fn tuple_element_types(clean: &str) -> Option<Vec<&str>> {
         Ok(length) if length <= MAX_TUPLE_ARITY => Some(vec![element; length]),
         _ => None,
     }
+}
+
+/// The declared type of each value written in the parentheses of a value of
+/// `clean`, an already-normalized type name: the elements of a tuple or a
+/// fixed-size array ([`tuple_element_types`]), or the fields of a registered
+/// tuple struct, without the `skip`ped ones, which take no position in the
+/// document. `None` for anything else, a newtype struct included, which is
+/// written as the value it holds.
+pub fn position_types<'a>(clean: &'a str, analyzer: &'a RustAnalyzer) -> Option<Vec<&'a str>> {
+    tuple_element_types(clean).or_else(|| {
+        let info = analyzer.get_type_info(clean)?;
+        let fields = info
+            .fields()
+            .filter(|_| info.is_positional() && info.newtype_field().is_none())?;
+        let written = fields.iter().filter(|field| !field.skip);
+        Some(written.map(|field| field.type_name.as_str()).collect())
+    })
 }
 
 /// Standard-library maps, which RON writes as `{key: value, ...}`.
