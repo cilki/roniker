@@ -1588,6 +1588,16 @@ fn value_kind_mismatch(
         "string" if is_byte_string(node, content) => "byte string",
         "string" => "string",
         "char" => "char",
+        // Where `ron` wants a variant's name it reads `true` as one, so an enum
+        // of `true`, `false` and `auto` is written with either.
+        "boolean"
+            if !type_info.not_externally_tagged
+                && ts_utils::node_text(node, content)
+                    .and_then(|name| type_info.variant_read_as(name))
+                    .is_some_and(|variant| variant.is_unit()) =>
+        {
+            return None;
+        }
         "boolean" => "bool",
         // `()` and `(1, 2)` written for a struct, which name nothing and are
         // judged by the struct checks, and whatever the grammar could not
@@ -5824,6 +5834,90 @@ mod tests {
                 Some(LSPAny::String(wanted.to_string())),
                 "'{content}' should suggest '{wanted}': {found:?}"
             );
+        }
+    }
+
+    /// `ron` reads `true` and `false` as names wherever it wants one, so they
+    /// are how a variant or a field renamed to either is written. They were
+    /// `expected Toggle, got bool` on a document the application loads, and a
+    /// field named so broke the struct around it.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_true_and_false_name_a_variant_or_a_field() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                #[derive(Deserialize)]
+                #[serde(default)]
+                pub struct Config {
+                    pub color: Toggle,
+                    pub colors: Vec<Toggle>,
+                    pub spare: Option<Toggle>,
+                    pub by_name: HashMap<Toggle, bool>,
+                    pub keys: Keys,
+                    pub level: Level,
+                    pub plain: Plain,
+                    pub data: Data,
+                    pub tagged: Tagged,
+                    pub untagged: Untagged,
+                }
+                #[derive(Deserialize)]
+                #[serde(rename_all = "lowercase")]
+                pub enum Toggle { True, False, Auto }
+                #[derive(Deserialize)]
+                #[serde(default)]
+                pub struct Keys { #[serde(rename = "true")] pub yes: u8 }
+                #[derive(Deserialize)]
+                pub enum Level { Low, #[serde(other)] Unknown }
+                #[derive(Deserialize)]
+                pub enum Plain { On, Off }
+                #[derive(Deserialize)]
+                #[serde(rename_all = "lowercase")]
+                pub enum Data { True(u8) }
+                #[derive(Deserialize)]
+                #[serde(tag = "kind", rename_all = "lowercase")]
+                pub enum Tagged { True }
+                #[derive(Deserialize)]
+                #[serde(untagged)]
+                pub enum Untagged { Flag(bool) }
+                "#,
+            )
+            .unwrap();
+        let root = analyzer.get_type_info("crate::Config").unwrap().clone();
+        let errors = |content: &str| -> Vec<String> {
+            validate_ron_with_analyzer(content, None, &root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect()
+        };
+
+        for content in [
+            "(color: true)",
+            "(colors: [true, false, auto], spare: Some(false))",
+            "(spare: true, by_name: {true: false, auto: true})",
+            "(keys: (true: 1))",
+            "(keys: (true /* why */ : 1), color: false)",
+            "(level: true)",
+            "(untagged: true)",
+        ] {
+            assert_eq!(errors(content), Vec::<String>::new(), "for {content}");
+        }
+
+        for (content, expected) in [
+            ("(plain: true)", "Type mismatch: expected Plain, got bool"),
+            ("(data: true)", "Type mismatch: expected Data, got bool"),
+            ("(tagged: true)", "Type mismatch: expected Tagged, got bool"),
+            ("(false: 1)", "Unknown field 'false'"),
+            ("(keys: (true: 1, true: 2))", "Duplicate field 'true'"),
+            (
+                "(keys: (true: \"a\"))",
+                "Type mismatch: expected u8, got string",
+            ),
+        ] {
+            assert_eq!(errors(content), [expected], "for {content}");
         }
     }
 

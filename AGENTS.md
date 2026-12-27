@@ -869,6 +869,12 @@ A raw identifier in the document (`r#type: 1`, `mode: r#struct`) is read as
 the name `ron` reads, without its `r#`, so it is checked, completed around,
 formatted (`r#` kept) and quick-fixed like any other name.
 
+`true` and `false` are names to `ron` wherever it wants one, so an enum with
+variants renamed to them (`rename_all = "lowercase"` on `True`, `False` and
+`Auto`) is written `color: true`, and a field renamed to one `(true: 1)`. For an
+enum that has no unit variant to read it as, a boolean is a `type-mismatch`
+(`expected Mode, got bool`).
+
 A name that isn't a plain identifier — `rename_all = "kebab-case"`,
 `rename_all = "SCREAMING-KEBAB-CASE"`, or an explicit `rename` to something
 like `max-size` or `a.b`, on a field, a variant or a struct — can only be

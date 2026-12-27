@@ -54,6 +54,11 @@ use crate::lex::{raw_string_end, skip_comment_or_quoted};
 /// `content` still has there. Parentheses after a name (`Foo( )`, `Foo(5)`)
 /// are left alone: the grammar reads those.
 ///
+/// The grammar has `true` and `false` for booleans wherever they are written,
+/// so a field of that name, `(true: 1)`, broke the struct around it. `ron` reads
+/// a name there, and an identifier of the same length stands in for it. A map's
+/// key, `{true: 1}`, is left the boolean it may well be.
+///
 /// Masking keeps every byte offset, row and column where it was, so the nodes
 /// tree-sitter returns still line up with `content`, and their text is still
 /// read from `content`: only the tree's shape comes from the masked text. Only
@@ -114,6 +119,13 @@ pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
                     out[i] = b'x';
                     delimiters.token(false);
                     i = end;
+                    continue;
+                }
+                if matches!(&bytes[start..i], b"true" | b"false")
+                    && delimiters.in_parentheses()
+                    && next_token(bytes, i) == Some(b':')
+                {
+                    masked.get_or_insert_with(|| bytes.to_vec())[start] = b'_';
                     continue;
                 }
                 // `r"..."`, or the raw byte string `br"..."`, whose `b` is
@@ -292,6 +304,11 @@ impl Delimiters {
         }
     }
 
+    /// Whether the innermost open delimiter is a parenthesis.
+    fn in_parentheses(&self) -> bool {
+        self.open.last().is_some_and(|around| around.byte == b'(')
+    }
+
     fn separator(&mut self, byte: u8) {
         self.after_name = false;
         if let Some(around) = self.open.last_mut() {
@@ -323,6 +340,17 @@ impl Delimiters {
             (b'(', b')') | (b'[', b']') | (b'{', b'}')
         );
         (matching && open.single && (open.has_value || open.at + 1 < at)).then_some(open.at)
+    }
+}
+
+/// The first byte at or after `i` that is neither whitespace nor in a comment.
+fn next_token(bytes: &[u8], mut i: usize) -> Option<u8> {
+    loop {
+        match *bytes.get(i)? {
+            b if b.is_ascii_whitespace() => i += 1,
+            b'/' => i = skip_comment_or_quoted(bytes, i)?,
+            b => return Some(b),
+        }
     }
 }
 
@@ -1554,6 +1582,26 @@ mod tests {
                 ("identifier", "inf"),
             ]
         );
+    }
+
+    /// `true` and `false` are names in front of a field's colon, and booleans
+    /// everywhere else, a map's key included.
+    #[test]
+    fn test_parse_fields_named_true_and_false() {
+        let content = "(true: true, false // why\n : {true: 1}, c: (true, false))";
+        let tree = parse(content);
+        assert!(
+            !tree.root_node().has_error(),
+            "{}",
+            tree.root_node().to_sexp()
+        );
+        let value = find_main_value(&tree).unwrap();
+        assert_eq!(
+            struct_field_names(&value, content),
+            HashSet::from(["true", "false", "c"])
+        );
+        let sexp = tree.root_node().to_sexp();
+        assert_eq!(sexp.matches("(boolean)").count(), 4, "{sexp}");
     }
 
     /// A float written without a digit before its point is one `float`
