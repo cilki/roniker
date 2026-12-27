@@ -292,7 +292,7 @@ fn validate_struct_node(
     // validated here as a struct value that supplied nothing, which is exactly
     // what it is. Skipping it instead left `server: ()`, and a whole document
     // of `()`, reported as clean and then rejected by the application.
-    if !matches!(node.kind(), "struct" | "unit") {
+    if !matches!(ts_utils::value_kind(node, content), "struct" | "unit") {
         return diagnostics;
     }
     // Tuple/newtype structs and variants have positional fields ("0", "1", ...)
@@ -620,8 +620,8 @@ fn tree_satisfies(node: &tree_sitter::Node, content: &str, declared: &str) -> bo
     }
     if let Some(element) = array_element_type(declared) {
         return !is_custom_type(element)
-            && node.kind() == "array"
-            && super::ts_utils::array_elements(node)
+            && super::ts_utils::value_kind(node, content) == "array"
+            && super::ts_utils::array_elements(node, content)
                 .iter()
                 .all(|value| tree_satisfies(value, content, element));
     }
@@ -746,8 +746,8 @@ fn validate_nested_value<'a>(
         if unregistered(inner_type) {
             return unknown_type(inner_type);
         }
-        (value_node.kind() == "array").then(|| {
-            super::ts_utils::array_elements(value_node)
+        (super::ts_utils::value_kind(value_node, content) == "array").then(|| {
+            super::ts_utils::array_elements(value_node, content)
                 .iter()
                 .flat_map(|element| validate_typed_value(element, content, inner_type, analyzer))
                 .collect()
@@ -891,8 +891,8 @@ fn validate_tuple_value(
 ) -> Option<Vec<Diagnostic>> {
     let mismatch = |tail: String| vec![type_mismatch(value_node, content, &tail)];
 
-    let elements = match value_node.kind() {
-        "tuple" => super::ts_utils::tuple_elements(value_node),
+    let elements = match super::ts_utils::value_kind(value_node, content) {
+        "tuple" => super::ts_utils::tuple_elements(value_node, content),
         // `()` is the whole of how RON writes a tuple of no elements, and the
         // only value the unit type takes.
         "unit" => Vec::new(),
@@ -989,7 +989,7 @@ fn is_positional(fields: &[(String, FieldInfo)]) -> bool {
 /// `label` names the type or variant in the message.
 ///
 /// Values written as named fields are refused, the way `ron` refuses them. A
-/// payload the grammar could not parse (see #203) is left alone, since the
+/// payload the grammar could not parse is left alone, since the
 /// values it would count are not the ones written.
 fn validate_positional_values(
     node: &tree_sitter::Node,
@@ -1001,7 +1001,7 @@ fn validate_positional_values(
 ) -> Vec<Diagnostic> {
     use super::ts_utils;
 
-    let values = match node.kind() {
+    let values = match ts_utils::value_kind(node, content) {
         "struct" => {
             if !ts_utils::struct_fields(node).is_empty() {
                 let how = if fields.len() == 1 {
@@ -1017,7 +1017,7 @@ fn validate_positional_values(
             }
             ts_utils::struct_values(node, content)
         }
-        "tuple" => ts_utils::tuple_elements(node),
+        "tuple" => ts_utils::tuple_elements(node, content),
         "unit" => Vec::new(),
         // A literal, an array or a map: the surface check reports it by shape.
         _ => return Vec::new(),
@@ -1051,7 +1051,7 @@ fn required_positions<'f>(
         .map_or(0, |last| last + 1)
 }
 
-/// Whether the grammar gave up somewhere directly inside `node` (see #203).
+/// Whether the grammar gave up somewhere directly inside `node`.
 fn has_parse_error(node: &tree_sitter::Node) -> bool {
     let mut cursor = node.walk();
     node.children(&mut cursor).any(|child| child.is_error())
@@ -1151,7 +1151,10 @@ fn validate_newtype_payload(
             // name in front: the one value can't make up the arity anyway.
             if fields.len() != 1
                 && let [only] = values.as_slice()
-                && matches!(only.kind(), "tuple" | "struct" | "unit")
+                && matches!(
+                    ts_utils::value_kind(only, content),
+                    "tuple" | "struct" | "unit"
+                )
             {
                 return vec![type_mismatch(
                     only,
@@ -1320,13 +1323,13 @@ fn validate_node_with_type_info<'a>(
 /// was reported for it: the value has no named fields to walk, so a struct
 /// whose fields all have defaults came out clean, and any other one only
 /// listed every field as missing. `label` names the type or variant in the
-/// message. A value the grammar could not parse (see #203) is left alone.
+/// message. A value the grammar could not parse is left alone.
 fn values_in_order_error(
     node: &tree_sitter::Node<'_>,
     content: &str,
     label: &str,
 ) -> Option<Diagnostic> {
-    let in_order = match node.kind() {
+    let in_order = match super::ts_utils::value_kind(node, content) {
         "struct" => !super::ts_utils::struct_values(node, content).is_empty(),
         "tuple" => true,
         _ => false,
@@ -1360,7 +1363,10 @@ fn struct_spelling_error(
     let name = type_info.written_name();
     if type_info.unit {
         // `(1, 2)` carries data just as `Marker(1, 2)` does.
-        if !matches!(node.kind(), "struct" | "tuple") {
+        if !matches!(
+            super::ts_utils::value_kind(node, content),
+            "struct" | "tuple"
+        ) {
             return None;
         }
         let message = if super::ts_utils::struct_name(node, content).is_some()
@@ -1534,22 +1540,22 @@ fn value_kind_mismatch(
     if is_enum && type_info.untagged {
         return None;
     }
-    let found = match node.kind() {
+    let kind = ts_utils::value_kind(node, content);
+    let found = match kind {
         // An enum value is always written as the name of its variant, which
         // `ron` reads before anything else ("Expected identifier"): RON's
         // unnamed struct syntax `(..)`, a tuple and `()` name none, so nothing
         // inside one is read either. A struct takes all three (see below).
-        // Left alone when the grammar couldn't parse the value, which is what
-        // a single value in parentheses does (see #203), and for an enum that
-        // is internally, adjacently or un-tagged, whose value names no variant
-        // in front of it (see #72).
+        // Left alone when the grammar couldn't parse the value, and for an enum
+        // that is internally, adjacently or un-tagged, whose value names no
+        // variant in front of it (see #72).
         "struct" | "tuple" | "unit"
             if is_enum
                 && !type_info.not_externally_tagged
                 && !node.has_error()
                 && ts_utils::extract_enum_variant(node, content).is_none() =>
         {
-            match node.kind() {
+            match kind {
                 "struct" => "unnamed struct",
                 "tuple" => "tuple",
                 _ => "()",
@@ -1559,7 +1565,7 @@ fn value_kind_mismatch(
         // names nothing and leaves the type to be inferred, so it always fits
         // a struct.
         "struct" | "identifier" => {
-            let name = match node.kind() {
+            let name = match kind {
                 "struct" => ts_utils::struct_name(node, content)?,
                 _ => ts_utils::node_text(node, content)?,
             };
@@ -1692,6 +1698,7 @@ fn check_declared_type(value: &Value, clean: &str, text: &str) -> Option<String>
         Value::Seq(_) if clean.starts_with("Result<") || clean.starts_with(['[', '(', '&']) => {
             return None;
         }
+        Value::Seq(_) if text.starts_with('(') => "tuple",
         Value::Seq(_) => "array",
         // `{..}` and `(name: ..)` both reach here as a `Map`, which fits a map
         // or a std type written as a struct (`Duration`), the latter as far as
@@ -1933,7 +1940,7 @@ fn validate_secret(node: &tree_sitter::Node, content: &str, clean: &str) -> Vec<
     use super::ts_utils;
 
     let mismatch = |tail: String| vec![type_mismatch(node, content, &tail)];
-    let kind_of = |value: &tree_sitter::Node| match value.kind() {
+    let kind_of = |value: &tree_sitter::Node| match ts_utils::value_kind(value, content) {
         "string" if is_byte_string(value, content) => "byte string".to_string(),
         "unit" => "()".to_string(),
         "identifier" => format!(
@@ -5638,7 +5645,7 @@ mod tests {
         // Every other value that is no map keeps the wording it had.
         for (type_name, literal, expected) in [
             ("HashMap<String, u8>", "()", "got ()"),
-            ("HashMap<String, u8>", r#"("a", 1)"#, "got array"),
+            ("HashMap<String, u8>", r#"("a", 1)"#, "got tuple"),
             ("HashMap<String, u8>", r#"Some({"a": 1})"#, "got Some(...)"),
             ("HashMap<String, u8>", "5", "got number"),
         ] {
@@ -8743,5 +8750,126 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh";
         );
         // And nothing at all without a header.
         assert_eq!(header("Config(host: \"h\", port: 1)"), Vec::new());
+    }
+
+    /// Parentheses around nothing but space, `( )`, and around a single value,
+    /// `(5)`, are read as `ron` reads them: a struct with no field written or a
+    /// unit, and a tuple of one. The grammar knows neither, and the field
+    /// holding one was reported missing while the value went unchecked; see
+    /// <https://git.cilki.net/cilki/roniker/issues/130>.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_empty_and_single_value_parentheses() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                pub struct Config {
+                    pub name: String,
+                    #[serde(default)] pub server: Server,
+                    #[serde(default)] pub log: Log,
+                    #[serde(default)] pub port: Port,
+                    #[serde(default)] pub one: (u16,),
+                    #[serde(default)] pub arr: [u16; 1],
+                    #[serde(default)] pub pair: (u16, u16),
+                    #[serde(default)] pub pairs: Vec<(u16, u16)>,
+                    #[serde(default)] pub mode: Mode,
+                    #[serde(default)] pub unit: (),
+                    #[serde(default)] pub list: Vec<u16>,
+                }
+                pub struct Server { pub host: String }
+                #[serde(default)] pub struct Log { pub level: u8 }
+                pub struct Port(u16);
+                pub enum Mode { Fast, Slow }
+                "#,
+            )
+            .unwrap();
+        let config = analyzer.get_type_info("crate::Config").unwrap();
+        let errors = |content: &str| -> Vec<(String, String)> {
+            validate_ron_with_analyzer(content, None, config, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| {
+                    let Range { start, end } = d.range;
+                    let lines: Vec<&str> = content.split('\n').collect();
+                    let at = lines[start.line as usize]
+                        .get(start.character as usize..)
+                        .and_then(|rest| match start.line == end.line {
+                            true => rest.get(..(end.character - start.character) as usize),
+                            false => Some(rest),
+                        });
+                    (at.unwrap().to_string(), d.message)
+                })
+                .collect()
+        };
+
+        for value in [
+            "log: ( )",
+            "log: (\n)",
+            "log: ( /* none */ )",
+            "unit: ( )",
+            "one: (5)",
+            "one: (5,)",
+            "one: ( /* c */ 5 )",
+            "arr: (5)",
+        ] {
+            assert_eq!(errors(&format!("(name: \"n\", {value})")), [], "{value}");
+        }
+        for (value, at, message) in [
+            ("server: ( )", "(", "Required fields: host"),
+            (
+                "server: (5)",
+                "(5)",
+                "Type mismatch: Server is written with named fields, not with values in order",
+            ),
+            (
+                "port: (80)",
+                "(80)",
+                "Type mismatch: expected u16, got tuple",
+            ),
+            (
+                "one: (\"x\")",
+                "\"x\"",
+                "Type mismatch: expected u16, got string",
+            ),
+            (
+                "pair: (5)",
+                "(5)",
+                "Type mismatch: expected 2 elements for (u16, u16), got 1",
+            ),
+            (
+                "pairs: [(1, 2), (5)]",
+                "(5)",
+                "Type mismatch: expected 2 elements for (u16,u16), got 1",
+            ),
+            (
+                "mode: (Fast)",
+                "(Fast)",
+                "Type mismatch: expected Mode, got tuple",
+            ),
+            ("mode: ( )", "( )", "Type mismatch: expected Mode, got ()"),
+            (
+                "list: (5)",
+                "(5)",
+                "Type mismatch: Vec<u16> is written as an array, not a tuple",
+            ),
+        ] {
+            // The fields on either side are still checked, and none is missing.
+            assert_eq!(
+                errors(&format!("(name: 1, {value}, nme: 2)")),
+                [
+                    ("1", "Type mismatch: expected String, got number"),
+                    (at, message),
+                    ("nme", "Unknown field 'nme' (did you mean 'name'?)"),
+                ]
+                .map(|(at, message)| (at.to_string(), message.to_string())),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            errors("( )"),
+            [("(".to_string(), "Required fields: name".to_string())]
+        );
     }
 }

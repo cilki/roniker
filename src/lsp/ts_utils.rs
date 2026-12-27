@@ -13,7 +13,8 @@ use crate::lex::{raw_string_end, skip_comment_or_quoted};
 /// something it lexes correctly, for tree-sitter to parse in its place: every
 /// raw string (`r"..."`, `r#"..."#`, ...) and byte string (`b"..."`,
 /// `br"..."`) as an ordinary quoted string, and every number's type suffix
-/// (`5u8`, `1.5f32`) as digit separators.
+/// (`5u8`, `1.5f32`) as digit separators, and the parentheses around nothing or
+/// around one value (`( )`, `(5)`) as brackets.
 ///
 /// The grammar knows no byte strings. It reads `b"ab"` as the name `b` and a
 /// string, an `ERROR` that leaves a document `ron` reads into a
@@ -43,6 +44,16 @@ use crate::lex::{raw_string_end, skip_comment_or_quoted};
 /// end. The `*`s and `/`s inside such a comment become spaces, which leaves
 /// its outer `/*` and `*/` the only delimiters the grammar sees.
 ///
+/// The grammar has `()` for a single token and wants two values in a tuple, so
+/// it knows neither `( )` — an unnamed struct the moment Enter is pressed
+/// between its parentheses — nor `(5)` or `(5,)`. The `ERROR` each leaves takes
+/// the field it is the value of with it, and the server reported a field the
+/// document writes as missing and stopped checking the ones around it. As
+/// `[ ]`, `[5]` and `[5,]` the grammar reads all three, comments inside
+/// included. [`value_kind`] tells what such a node is from the parenthesis
+/// `content` still has there. Parentheses after a name (`Foo( )`, `Foo(5)`)
+/// are left alone: the grammar reads those.
+///
 /// Masking keeps every byte offset, row and column where it was, so the nodes
 /// tree-sitter returns still line up with `content`, and their text is still
 /// read from `content`: only the tree's shape comes from the masked text. Only
@@ -57,9 +68,13 @@ use crate::lex::{raw_string_end, skip_comment_or_quoted};
 pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
     let bytes = content.as_bytes();
     let mut masked: Option<Vec<u8>> = None;
+    let mut delimiters = Delimiters::default();
     let mut i = 0;
     while i < bytes.len() {
         if let Some(end) = skip_comment_or_quoted(bytes, i) {
+            if bytes[i] != b'/' {
+                delimiters.token(false);
+            }
             // A block comment the grammar would close early, or not at all.
             if bytes[i..].starts_with(b"/*") && end <= bytes.len() {
                 let interior = i + 2..end - 2;
@@ -81,6 +96,7 @@ pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
         }
         match bytes[i] {
             b if b.is_ascii_alphabetic() || b == b'_' => {
+                delimiters.token(true);
                 let start = i;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
@@ -96,6 +112,7 @@ pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
                     let out = masked.get_or_insert_with(|| bytes.to_vec());
                     out[start] = b'"';
                     out[i] = b'x';
+                    delimiters.token(false);
                     i = end;
                     continue;
                 }
@@ -137,6 +154,7 @@ pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
                     break;
                 };
                 let close = end - 1 - hashes;
+                delimiters.token(false);
 
                 let out = masked.get_or_insert_with(|| bytes.to_vec());
                 out[r] = b'"';
@@ -157,6 +175,7 @@ pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
             // A number. Identifiers are consumed whole above, so a digit here
             // always starts a literal and never sits inside a name.
             b'0'..=b'9' => {
+                delimiters.token(false);
                 let start = i;
                 while i < bytes.len()
                     && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
@@ -177,6 +196,7 @@ pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
             // The one inside an exponent (`1e+3`) is turned into a `-` as well,
             // which leaves the float the float it was.
             b'+' | b'-' => {
+                delimiters.token(false);
                 let word = &bytes[i + 1..];
                 let word = &word[..word
                     .iter()
@@ -210,13 +230,99 @@ pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
                 out.swap(i, i + 1);
                 i += 1;
             }
-            _ => i += 1,
+            b'(' | b'[' | b'{' => {
+                delimiters.open(bytes[i], i);
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                if let Some(open) = delimiters.close(bytes[i], i) {
+                    let out = masked.get_or_insert_with(|| bytes.to_vec());
+                    out[open] = b'[';
+                    out[i] = b']';
+                }
+                i += 1;
+            }
+            b',' | b':' => {
+                delimiters.separator(bytes[i]);
+                i += 1;
+            }
+            b if b.is_ascii_whitespace() => i += 1,
+            // Anything outside ASCII is part of a name.
+            b => {
+                delimiters.token(!b.is_ascii());
+                i += 1;
+            }
         }
     }
     match masked {
         // Only ASCII bytes were replaced, and only with ASCII bytes.
         Some(out) => Cow::Owned(String::from_utf8(out).expect("masking keeps UTF-8 valid")),
         None => Cow::Borrowed(content),
+    }
+}
+
+/// The delimiters open at one point of [`mask_for_grammar`]'s pass over a
+/// document, which finds the parentheses the grammar can't read with them.
+#[derive(Default)]
+struct Delimiters {
+    open: Vec<OpenDelimiter>,
+    /// Whether the last token, comments aside, was a name: the parentheses
+    /// after one are its struct's or variant's.
+    after_name: bool,
+}
+
+struct OpenDelimiter {
+    byte: u8,
+    at: usize,
+    /// Whether this is a parenthesis with no name in front, holding no more
+    /// so far than one value and a comma after it.
+    single: bool,
+    has_value: bool,
+    has_comma: bool,
+}
+
+impl Delimiters {
+    /// Pass a token that is no delimiter or separator, `name` telling whether
+    /// it is a name.
+    fn token(&mut self, name: bool) {
+        self.after_name = name;
+        if let Some(around) = self.open.last_mut() {
+            around.single &= !around.has_comma;
+            around.has_value = true;
+        }
+    }
+
+    fn separator(&mut self, byte: u8) {
+        self.after_name = false;
+        if let Some(around) = self.open.last_mut() {
+            around.single &= byte == b',' && around.has_value && !around.has_comma;
+            around.has_comma = true;
+        }
+    }
+
+    fn open(&mut self, byte: u8, at: usize) {
+        let single = byte == b'(' && !self.after_name;
+        self.token(false);
+        self.open.push(OpenDelimiter {
+            byte,
+            at,
+            single,
+            has_value: false,
+            has_comma: false,
+        });
+    }
+
+    /// Pass the closing delimiter `byte` at `at`. Returns where the
+    /// parenthesis it closes was opened when the grammar can't read the two:
+    /// they hold one value, or nothing but don't touch.
+    fn close(&mut self, byte: u8, at: usize) -> Option<usize> {
+        self.after_name = false;
+        let open = self.open.pop()?;
+        let matching = matches!(
+            (open.byte, byte),
+            (b'(', b')') | (b'[', b']') | (b'{', b'}')
+        );
+        (matching && open.single && (open.has_value || open.at + 1 < at)).then_some(open.at)
     }
 }
 
@@ -500,6 +606,21 @@ pub fn node_text<'a>(node: &Node, content: &'a str) -> Option<&'a str> {
 /// The text of a node exactly as the document writes it.
 pub fn source_text<'a>(node: &Node, content: &'a str) -> Option<&'a str> {
     content.get(node.start_byte()..node.end_byte())
+}
+
+/// The kind of value `node` is in the document: its node's kind, but for the
+/// parentheses the grammar is shown as brackets (see [`mask_for_grammar`]).
+/// Those are a `unit` when they hold nothing, `( )`, and a `tuple` of one
+/// value otherwise, `(5)`, where the node itself says `array`.
+///
+/// Such a `unit` has its delimiters for children, unlike the single token `()`.
+pub fn value_kind(node: &Node, content: &str) -> &'static str {
+    if node.kind() != "array" || content.as_bytes().get(node.start_byte()) != Some(&b'(') {
+        return node.kind();
+    }
+    let mut cursor = node.walk();
+    let empty = node.named_children(&mut cursor).all(|c| is_comment(&c));
+    if empty { "unit" } else { "tuple" }
 }
 
 /// How long a row has to be before [`LineIndex`] checkpoints it, and so how
@@ -848,8 +969,8 @@ pub fn struct_values<'a>(node: &Node<'a>, content: &str) -> Vec<Node<'a>> {
 
 /// The element values of an `array` node, with punctuation and comments left
 /// out. Empty for any other node kind.
-pub fn array_elements<'a>(node: &Node<'a>) -> Vec<Node<'a>> {
-    if node.kind() != "array" {
+pub fn array_elements<'a>(node: &Node<'a>, content: &str) -> Vec<Node<'a>> {
+    if value_kind(node, content) != "array" {
         return Vec::new();
     }
 
@@ -897,8 +1018,8 @@ pub fn map_entry_halves<'a>(entry: &Node<'a>) -> Option<(Node<'a>, Node<'a>)> {
 /// parses as its one element plus a `MISSING unit` standing in for what the
 /// trailing comma promised, and counting that as an element would make the
 /// tuple look one element longer than it is.
-pub fn tuple_elements<'a>(node: &Node<'a>) -> Vec<Node<'a>> {
-    if node.kind() != "tuple" {
+pub fn tuple_elements<'a>(node: &Node<'a>, content: &str) -> Vec<Node<'a>> {
+    if value_kind(node, content) != "tuple" {
         return Vec::new();
     }
 
@@ -1219,6 +1340,16 @@ mod tests {
                 r#"(a: /*    r"y"    r"z" */ 1)"#,
             ),
             ("/** doc **/ /***/ (a: 1)", "/*  doc  */ /* */ (a: 1)"),
+            // Parentheses around nothing or around one value become brackets,
+            // nested and commented ones included.
+            (
+                "( ) (\n) (5) (5,) ((1, 2)) ((a: 1)) (S(1)) (-1.5) ('c') (())",
+                "[ ] [\n] [5] [5,] [(1, 2)] [(a: 1)] [S(1)] [-1.5] ['c'] [()]",
+            ),
+            (
+                "(a: ( /* ) */ ), b: (/* ( */ \"x\" /* , */), c: ((5)))",
+                "(a: [ /* ) */ ], b: [/* ( */ \"x\" /* , */], c: [[5]])",
+            ),
             // A raw identifier becomes a plain one, along with the `.`, `+`
             // and `-` only a raw identifier takes. A `#` that starts nothing
             // is left for the grammar to refuse.
@@ -1262,6 +1393,11 @@ mod tests {
             // Points that start no float: inside a number, a string, a
             // comment or a raw identifier, and one followed by no digit.
             r#"(a: 1.5, b: 1., c: ".5", d: '.' /* .5 */, e: ._5, f: +.e3) // .5"#,
+            // Parentheses the grammar reads: after a name, touching, or around
+            // a field or several values. And some it doesn't, nor does `ron`.
+            "#![enable(implicit_some)] Cfg( ) /* c */ Some(5) Some (5) é(5)",
+            "(a: (), b: (1, 2), c: (x: 1), d: (1, 2,))",
+            "(,) (5,,) (a:) (5] [5) (5",
         ] {
             assert!(
                 matches!(mask_for_grammar(content), Cow::Borrowed(_)),

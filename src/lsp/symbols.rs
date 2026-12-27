@@ -36,7 +36,7 @@ pub fn document_symbols(tree: &Tree, content: &str) -> Vec<DocumentSymbol> {
 /// there are several of them they are a tuple's positions, outlined as a
 /// tuple's elements are.
 fn value_symbols(node: &Node, content: &str, lines: &LineIndex) -> Vec<DocumentSymbol> {
-    match node.kind() {
+    match ts_utils::value_kind(node, content) {
         "struct" => {
             let fields = ts_utils::struct_fields(node);
             let values = ts_utils::struct_values(node, content);
@@ -67,12 +67,12 @@ fn value_symbols(node: &Node, content: &str, lines: &LineIndex) -> Vec<DocumentS
                 None => children,
             }
         }
-        "array" => ts_utils::array_elements(node)
+        "array" => ts_utils::array_elements(node, content)
             .iter()
             .enumerate()
             .flat_map(|(i, element)| element_symbols(element, &format!("[{i}]"), content, lines))
             .collect(),
-        "tuple" => ts_utils::tuple_elements(node)
+        "tuple" => ts_utils::tuple_elements(node, content)
             .iter()
             .enumerate()
             .flat_map(|(i, element)| element_symbols(element, &i.to_string(), content, lines))
@@ -112,7 +112,7 @@ fn element_symbols(
     if written_name(&value, content).is_some() || children.is_empty() {
         return children;
     }
-    let kind = match value.kind() {
+    let kind = match ts_utils::value_kind(&value, content) {
         "array" | "tuple" => SymbolKind::ARRAY,
         _ => SymbolKind::OBJECT,
     };

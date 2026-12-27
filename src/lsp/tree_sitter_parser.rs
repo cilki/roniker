@@ -1,7 +1,7 @@
 use super::ts_utils::{
     ancestors, child_by_kind, field_name, innermost_of_kind, is_some, is_some_wrapper,
     node_at_position, node_text, position_to_byte_offset, struct_field_names, struct_fields,
-    struct_name, struct_values, tuple_elements,
+    struct_name, struct_values, tuple_elements, value_kind,
 };
 use std::collections::HashSet;
 use tower_lsp_server::ls_types::Position;
@@ -12,8 +12,8 @@ use tree_sitter::{Node, Tree};
 /// tuple variant. Empty for any other node, and for a `Some(..)`, whose value
 /// is the `Option`'s and is found by unwrapping its type instead.
 pub fn positional_values<'a>(node: &Node<'a>, content: &str) -> Vec<Node<'a>> {
-    match node.kind() {
-        "tuple" => tuple_elements(node),
+    match value_kind(node, content) {
+        "tuple" => tuple_elements(node, content),
         "struct" if !is_some_wrapper(node, content) => struct_values(node, content),
         _ => Vec::new(),
     }

@@ -227,10 +227,18 @@ impl Formatter<'_> {
 
     /// Lay out a single node, recursing into whatever it contains.
     fn node(&mut self, node: &Node, level: usize) {
-        match node.kind() {
+        match ts_utils::value_kind(node, self.content) {
             "struct" => self.struct_value(node, level),
-            "array" => self.container(node, level, ('[', ']'), &ts_utils::array_elements(node)),
-            "tuple" => self.container(node, level, ('(', ')'), &ts_utils::tuple_elements(node)),
+            "array" => {
+                let elements = ts_utils::array_elements(node, self.content);
+                self.container(node, level, ('[', ']'), &elements)
+            }
+            // A `unit` written with space or a comment inside is an empty
+            // container; `()` is one too, with nothing to lay out in it.
+            "tuple" | "unit" => {
+                let elements = ts_utils::tuple_elements(node, self.content);
+                self.container(node, level, ('(', ')'), &elements)
+            }
             "map" => {
                 let entries = ts_utils::children_by_kind(node, "map_entry");
                 self.container(node, level, ('{', '}'), &entries)
@@ -493,6 +501,28 @@ mod tests {
         ] {
             assert_eq!(format_ron(input), expected, "{input}");
             // Laying the result out again changes nothing.
+            assert_eq!(format_ron(expected), expected, "{expected}");
+        }
+    }
+
+    /// Parentheses around nothing but space, or around one value, are the unit
+    /// and the tuple they are to `ron`; the grammar knows neither, and a
+    /// document holding one was not formatted at all.
+    #[test]
+    fn test_empty_and_single_value_parentheses() {
+        for (input, expected) in [
+            ("(a: ( ), b: (\n))", "(\n    a: (),\n    b: (),\n)"),
+            ("( )", "()"),
+            (
+                "(a: ( /* c */ ))",
+                "(\n    a: (\n        /* c */\n    ),\n)",
+            ),
+            (
+                "(a: (5), b: [(\"x\",)])",
+                "(\n    a: (\n        5,\n    ),\n    b: [\n        (\n            \"x\",\n        ),\n    ],\n)",
+            ),
+        ] {
+            assert_eq!(format_ron(input), expected, "{input}");
             assert_eq!(format_ron(expected), expected, "{expected}");
         }
     }

@@ -707,9 +707,9 @@ struct or enum sitting in one of those positions is validated like any other
 value. Completion offers the tuple spelling with one tab stop per position, and
 the *Add N required fields* quick-fix fills the positions in from their types
 (`pair: ("", 0)`, `triple: (0, 0, 0)`). Both write a tuple or an array of one
-with a trailing comma, `(0,)`: `ron` reads `(0)` too, but the grammar doesn't
-([#203](https://git.cilki.net/cilki/roniker/issues/203)), and the server
-misreads the rest of a document that holds one.
+with a trailing comma, `(0,)`, though `ron` and the server read `(0)` as the
+same tuple of one. For any other type one value in parentheses is a mismatch:
+a `Port(u16)` written `(8080)` is `expected u16, got tuple`.
 
 Held by a `Some(..)` or a newtype variant, a tuple takes no parentheses of its
 own: an `Option<(String, u16)>` is `Some("a", 2)` (or the bare `("a", 2)`),
@@ -746,9 +746,7 @@ changes nothing.
 A document that doesn't parse — a half-typed `timeout: `, a field name whose
 colon isn't typed yet, an unclosed parenthesis, or one that is still only a
 comment — is left exactly as it is, so formatting on save never rewrites a file
-the user is in the middle of editing. Note that this includes an empty struct
-written with space inside it, `( )`: the grammar only knows `()`, so a document
-holding one is not formatted.
+the user is in the middle of editing.
 
 Range formatting ("format selection") lays out the selected value, indented
 from the line it starts on. A selection that isn't one whole value on its own —

@@ -135,11 +135,11 @@ fn inner_values<'t, 'd>(
             .collect();
     }
     let (elements, element_type) = if let Some(element) = array_element_type(declared) {
-        (ts_utils::array_elements(node), element)
+        (ts_utils::array_elements(node, content), element)
     } else if declared.starts_with('[')
         && let Some(element) = tuple_element_types(declared).and_then(|t| t.first().copied())
     {
-        (ts_utils::tuple_elements(node), element)
+        (ts_utils::tuple_elements(node, content), element)
     } else {
         return Vec::new();
     };
@@ -240,8 +240,8 @@ fn collection_length(node: &Node, content: &str, declared: &str) -> Option<usize
             .collect();
         texts.len()
     };
-    if array_element_type(declared).is_some() && node.kind() == "array" {
-        let elements = ts_utils::array_elements(node);
+    if array_element_type(declared).is_some() && ts_utils::value_kind(node, content) == "array" {
+        let elements = ts_utils::array_elements(node, content);
         // A set keeps one of each element.
         return Some(match is_wrapped_by(declared, &["HashSet<", "BTreeSet<"]) {
             true => distinct(elements),

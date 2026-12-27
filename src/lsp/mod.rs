@@ -449,12 +449,9 @@ impl LanguageServer for Backend {
             (content, position) = (Cow::Owned(filled), moved);
         }
 
-        // Parentheses just opened for an unnamed value don't parse as what
-        // they will hold. The copy makes a struct of them when the value
-        // written there really is a struct with named fields, and otherwise a
-        // tuple: a unit struct's `()` is already complete, a tuple's or a tuple
-        // struct's parentheses take values rather than field names, and the
-        // `( )` an editor leaves after `(` and Enter doesn't parse at all.
+        // Parentheses just opened for an unnamed value parse as a unit's, or a
+        // tuple's. The copy makes a struct of them when the value written
+        // there really is a struct with named fields.
         let opened = completion::with_open_unnamed_struct(&content, position)
             .map(|patched| (ts_utils::parse(&patched), patched))
             .filter(|(tree, patched)| {
@@ -463,10 +460,6 @@ impl LanguageServer for Backend {
                     .is_some_and(|fields| {
                         !fields.is_empty() && !fields.iter().any(|f| f.is_positional())
                     })
-            })
-            .or_else(|| {
-                completion::with_open_unnamed_tuple(&content, position)
-                    .map(|patched| (ts_utils::parse(&patched), patched))
             });
         if let Some((patched_tree, patched)) = opened {
             (content, tree) = (Cow::Owned(patched), patched_tree);
@@ -2269,8 +2262,7 @@ mod tests {
 
     /// The parentheses of a struct value written without its name take that
     /// struct's fields from the moment they are opened. Until a `name:` was
-    /// typed in them they didn't parse as a struct — `()` is a unit value, and
-    /// `( )` or a half-typed `(ho)` is a syntax error — so the type's name was
+    /// typed in them they didn't parse as a struct, so the type's name was
     /// offered inside its own parentheses, or the error recovery put the cursor
     /// in the enclosing struct and its fields were offered instead; see
     /// <https://git.cilki.net/cilki/roniker/issues/157>.
@@ -2326,8 +2318,7 @@ mod tests {
             // Once a field is written the value parsed as a struct already.
             ("Config(server: (host: \"a\", |))", &vec!["port"]),
             // A tuple's parentheses still take the values of its positions,
-            // with space in them too, although `( )` isn't the `()` the
-            // grammar knows; see
+            // with space in them too; see
             // <https://git.cilki.net/cilki/roniker/issues/130>.
             ("Config(route: (|))", &vec!["0"]),
             ("Config(route: ( | ))", &vec!["0"]),

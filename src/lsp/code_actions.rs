@@ -207,7 +207,7 @@ fn generate_missing_field_actions(
         return actions;
     }
 
-    let Some(root) = root_struct_node(tree) else {
+    let Some(root) = root_struct_node(tree, content) else {
         return Vec::new();
     };
     // The root is compared against the document's type the way every nested
@@ -329,8 +329,12 @@ impl<'a> NestedWalk<'a> {
             return;
         }
 
-        if value.kind() == "array" {
-            for (index, element) in ts_utils::array_elements(value).iter().enumerate() {
+        let kind = ts_utils::value_kind(value, self.content);
+        if kind == "array" {
+            for (index, element) in ts_utils::array_elements(value, self.content)
+                .iter()
+                .enumerate()
+            {
                 if !self.touches(element) {
                     continue;
                 }
@@ -402,8 +406,8 @@ impl<'a> NestedWalk<'a> {
         // struct written in one, and without this the quick-fix never showed.
         // So is a `Some(..)` holding several values, which is a tuple's
         // values written straight into it (`unwrap_variant_newtypes`).
-        let elements = match value.kind() {
-            "tuple" => Some(ts_utils::tuple_elements(value)),
+        let elements = match kind {
+            "tuple" => Some(ts_utils::tuple_elements(value, self.content)),
             "struct"
                 if ts_utils::is_some(value, self.content)
                     && ts_utils::struct_fields(value).is_empty() =>
@@ -437,7 +441,7 @@ impl<'a> NestedWalk<'a> {
         // missing, and which has parens of its own to insert them into.
         // A bare `None`, or any other unit variant, is an `identifier`: it
         // supplies no fields and has nowhere to insert any.
-        if !matches!(value.kind(), "struct" | "unit") {
+        if !matches!(kind, "struct" | "unit") {
             return;
         }
         // `Option<Box<Server>>` and `Vec<Server>` resolve to `Server`, matching
@@ -730,11 +734,18 @@ fn insert_type_name_action(
 /// `unit`: an unnamed struct value with no field written, which is where the
 /// fields the root type requires most need adding. `None` when the document's
 /// root value is not a struct at all.
-fn root_struct_node(tree: &Tree) -> Option<tree_sitter::Node<'_>> {
+fn root_struct_node<'a>(tree: &'a Tree, content: &str) -> Option<tree_sitter::Node<'a>> {
     use super::ts_utils;
 
     match ts_utils::find_main_value(tree)? {
-        main_value if matches!(main_value.kind(), "struct" | "unit") => Some(main_value),
+        main_value
+            if matches!(
+                ts_utils::value_kind(&main_value, content),
+                "struct" | "unit"
+            ) =>
+        {
+            Some(main_value)
+        }
         main_value if main_value.kind() == "ERROR" => {
             ts_utils::child_by_kind(&tree.root_node(), "struct")
         }
@@ -775,10 +786,16 @@ fn generate_field_insertions(
         }]);
     }
 
-    let open = ts_utils::child_by_kind(struct_node, "(")?;
+    // The parentheses of `( )` are brackets in the tree (see
+    // [`ts_utils::value_kind`]).
+    let delimiter = |paren, bracket| {
+        ts_utils::child_by_kind(struct_node, paren)
+            .or_else(|| ts_utils::child_by_kind(struct_node, bracket))
+    };
+    let open = delimiter("(", "[")?;
     // Tree-sitter supplies a zero-width `MISSING ")"` node while the struct is
     // still unterminated, so this also resolves for a half-typed document.
-    let close = ts_utils::child_by_kind(struct_node, ")")?;
+    let close = delimiter(")", "]")?;
 
     // Anchor on the last node inside the parens, ignoring comments, so the edit
     // lands after the final field instead of on the closing paren's line.
@@ -791,7 +808,7 @@ fn generate_field_insertions(
         .unwrap_or(open);
 
     // A separator is needed unless the struct is empty or already ends in one.
-    let needs_separator = !matches!(anchor.kind(), "(" | ",");
+    let needs_separator = !matches!(anchor.kind(), "(" | "[" | ",");
 
     // Keep a struct that already fits on one line on one line.
     let on_one_line = !content
@@ -3537,7 +3554,7 @@ mod tests {
 
     /// The edits that insert `fields` into the root struct of `content`.
     fn root_insertions(tree: &Tree, content: &str, fields: &[(&str, &str)]) -> Vec<TextEdit> {
-        let root = root_struct_node(tree).expect("expected a root struct");
+        let root = root_struct_node(tree, content).expect("expected a root struct");
         generate_field_insertions(&root, content, &missing(fields), &RustAnalyzer::new())
             .expect("expected an insertion edit")
     }
@@ -3638,6 +3655,18 @@ mod tests {
         assert_eq!(
             insert("// a comment\n    ()", &[("b", "u32")]),
             "// a comment\n    (b: 0)"
+        );
+    }
+
+    /// Nor does the grammar know `()` with space inside, which is what pressing
+    /// Enter between the parentheses leaves.
+    #[test]
+    fn test_insert_into_unnamed_struct_holding_only_space() {
+        assert_eq!(insert("( )", &[("b", "u32")]), "(b: 0 )");
+        assert_eq!(insert("(\n)", &[("b", "u32")]), "(\n    b: 0,\n)");
+        assert_eq!(
+            insert("(\n    // todo\n)", &[("b", "u32")]),
+            "(\n    b: 0,\n    // todo\n)"
         );
     }
 
