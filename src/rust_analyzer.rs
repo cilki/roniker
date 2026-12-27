@@ -102,8 +102,8 @@ pub(crate) enum StdShape {
     Text,
     /// An integer literal, bounded the way the primitive behind it is.
     Integer,
-    /// A struct of fields the analyzer has no definition of. The LSP checks a
-    /// value written as one by deserializing it into the real type.
+    /// A struct, whose fields the LSP describes itself since the analyzer has
+    /// no definition of it.
     Record,
     /// roniker's own `Secret<T>`: `Plaintext("...")` or `Encrypted("...")`,
     /// whatever `T` is.

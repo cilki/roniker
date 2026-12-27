@@ -2934,6 +2934,10 @@ mod tests {
             ("Config(timeout: ( | ))", vec!["secs", "nanos"]),
             ("Config(timeout: (secs: 1, |))", vec!["nanos"]),
             ("Config(timeout: Duration(|))", vec!["secs", "nanos"]),
+            (
+                "Config(timeout: Dur|ation(secs: 1, nanos: 0))",
+                vec!["Duration"],
+            ),
             ("Config(grace: Some((nanos: 1, |)))", vec!["secs"]),
             ("Config(grace: Some(Duration(|)))", vec!["secs", "nanos"]),
             (

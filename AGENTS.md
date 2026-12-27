@@ -439,13 +439,12 @@ understood by name instead, by the RON spelling serde reads each one from:
   range, which is what `ron` does with it; a `0` in a signed one is refused by
   `ron` too but is not reported
 - written as a struct of their own: `Duration` as `(secs: 0, nanos: 0)` and
-  `SystemTime` as `(secs_since_epoch: 0, nanos_since_epoch: 0)`. Such a value
-  is deserialized into the real type to check it, so a missing or misspelled
-  field, a field of the wrong type, a `{..}` map, or another struct's name in
-  front of the parentheses is reported the way `ron` reports it (``invalid
-  Duration: Unexpected missing field named `nanos` ``). Inside the
-  parentheses of one, completion offers the fields not written yet (`secs`,
-  `nanos`) and hover describes them, as for a struct of the consumer's own
+  `SystemTime` as `(secs_since_epoch: 0, nanos_since_epoch: 0)`. Each
+  is treated as a struct of the consumer's own with those two required fields
+  (a `u64` and a `u32`): diagnostics report the same codes (`(secs: 5)` is a
+  `missing-required-field`), the quick-fixes for them apply, completion offers
+  the fields not written yet and hover describes them. A value whose fields
+  each fit but whose total overflows the type is not reported
 - written as an array of their elements: `VecDeque<T>`, `LinkedList<T>`,
   `BinaryHeap<T>`, alongside the `Vec<T>`, `HashSet<T>` and `BTreeSet<T>`
   already handled

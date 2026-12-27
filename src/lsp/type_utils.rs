@@ -209,7 +209,7 @@ pub fn newtype_payload<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> Newty
             has_default: false,
         };
     }
-    if let Some(info) = analyzer.get_type_info(&clean) {
+    if let Some(info) = super::navigation::registered_or_std_record(analyzer, &clean) {
         if info.custom_deserialize {
             return NewtypePayload::Unknown;
         }
@@ -231,9 +231,6 @@ pub fn newtype_payload<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> Newty
             };
         }
         return NewtypePayload::Struct(info);
-    }
-    if let Some(record) = super::navigation::std_record_type(&clean) {
-        return NewtypePayload::Struct(record);
     }
     if is_custom_type(&clean) {
         return NewtypePayload::Unknown;

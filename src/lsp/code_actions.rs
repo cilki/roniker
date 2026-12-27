@@ -2421,6 +2421,42 @@ mod tests {
         assert_eq!(generate_default_value("Step", &analyzer), "Pair(0, false)");
     }
 
+    /// A `Duration` is offered the fields it is missing like a struct of the
+    /// workspace's own, wherever it sits.
+    #[test]
+    fn test_fields_are_added_to_a_std_record() {
+        let field = |name: &str, type_name: &str| FieldInfo {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            ..Default::default()
+        };
+        let root = TypeInfo {
+            name: "Cfg".to_string(),
+            kind: TypeKind::Struct(vec![
+                field("timeout", "std::time::Duration"),
+                field("grace", "Option<Duration>"),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            missing_field_actions(
+                "Cfg(timeout: Duration(secs: 5), grace: Some(nanos: 1))",
+                &root,
+                &RustAnalyzer::new()
+            ),
+            vec![
+                (
+                    "Add 1 required field to timeout".to_string(),
+                    "Cfg(timeout: Duration(secs: 5, nanos: 0), grace: Some(nanos: 1))".to_string(),
+                ),
+                (
+                    "Add 1 required field to grace".to_string(),
+                    "Cfg(timeout: Duration(secs: 5), grace: Some(nanos: 1, secs: 0))".to_string(),
+                ),
+            ]
+        );
+    }
+
     /// A newtype variant holding an `Option` takes the `Option`'s own `None` and
     /// `Some(..)` as well as what it holds. The fields of the struct in there
     /// were offered next to either, which made a correct document one `ron`

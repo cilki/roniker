@@ -1,3 +1,4 @@
+use super::navigation::registered_or_std_record;
 use super::rules::{drop_rule_violations, is_rule_violation, rule_violations};
 use super::type_utils::{
     MAP_WRAPPERS, NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, closest_name,
@@ -832,12 +833,12 @@ fn validate_nested_value<'a>(
             // a tuple — is left to that surface check, which says so.
             None
         }
-    } else if let Some(nested_type_info) = analyzer.get_type_info(clean) {
-        // A plain struct/enum the workspace defines — validate the node
-        // directly. Asked before the standard-library table below, so a
-        // configuration crate that defines a `Duration` or a `Path` of its own
-        // is validated against its own definition rather than being mistaken
-        // for std's.
+    } else if let Some(nested_type_info) = registered_or_std_record(analyzer, clean) {
+        // A plain struct/enum the workspace defines, or a `Duration` or
+        // `SystemTime` — validate the node directly. Asked before the
+        // standard-library table below, so a configuration crate that defines
+        // a `Path` of its own is validated against its own definition rather
+        // than being mistaken for std's.
         //
         // That judges the value whole — what it is, what it names and what is
         // inside it — so the surface check in [`validate_typed_value`], which
@@ -1116,23 +1117,6 @@ fn validate_newtype_payload(
                         "{label} is written with the fields of {name} directly in its parentheses, not with {what}"
                     ),
                 )];
-            }
-            // A standard-library record has no definition to walk; the real
-            // type decides, as it does for one written anywhere else.
-            if super::navigation::std_record_type(&inner.name)
-                .is_some_and(|record| std::ptr::eq(record, inner))
-            {
-                let text = ts_utils::child_by_kind(node, "(")
-                    .and_then(|open| content.get(open.start_byte()..node.end_byte()));
-                let Some(text) = text else {
-                    return Vec::new();
-                };
-                let Ok(value) = crate::ron_options().from_str::<Value>(text) else {
-                    return Vec::new();
-                };
-                return std_record_mismatch(name, text, &value)
-                    .map(&mismatch)
-                    .unwrap_or_default();
             }
             let expected = ExpectedStruct::of(inner, analyzer, false);
             nested(validate_struct_node(node, content, &expected, analyzer))
@@ -1701,13 +1685,8 @@ fn check_declared_type(value: &Value, clean: &str, text: &str) -> Option<String>
         Value::Seq(_) if text.starts_with('(') => "tuple",
         Value::Seq(_) => "array",
         // `{..}` and `(name: ..)` both reach here as a `Map`, which fits a map
-        // or a std type written as a struct (`Duration`), the latter as far as
-        // the real type reads it. Nothing else: `ron` refuses a map for a
-        // `String`, a `Vec` or a set ("Expected string" / "Expected opening
-        // `[`").
-        Value::Map(_) if std_shape == Some(StdShape::Record) => {
-            return std_record_mismatch(clean, text, value);
-        }
+        // and nothing else: `ron` refuses one for a `String`, a `Vec` or a set
+        // ("Expected string" / "Expected opening `[`").
         Value::Map(_) if !is_wrapped_by(clean, &MAP_WRAPPERS) => "map/struct",
         Value::Option(Some(_)) => "Some(...)",
         Value::Option(None) => "None",
@@ -1765,38 +1744,6 @@ fn bare_name_mismatch(name: &str, clean: &str) -> String {
         String::new()
     };
     format!("expected {clean}, got '{name}'{hint}")
-}
-
-/// What is wrong with `text`, the value written for the standard-library
-/// record type `clean` (`Duration`, `SystemTime`), worded as the tail of a
-/// "Type mismatch: ..." message. `None` when `clean` is no such type, or the
-/// value is one.
-///
-/// The analyzer has no definition of these to walk field by field, but the
-/// types themselves are right here: deserializing the value into the real one
-/// is exactly what the application will do, so it decides. A missing `nanos`,
-/// a misspelled field, a string for `secs`, a `{..}` map or a value naming
-/// some other struct all came back clean and then failed to load.
-///
-/// The wording is taken from deserializing the parsed `value` where that fails
-/// too, since it names what was found (`Expected u64 but found the floating
-/// point number `1.5` instead`) where reading the text stops at the first
-/// character it can't use (`Expected comma`). Only the text sees the struct's
-/// name and its brackets, though, so that is the fallback.
-fn std_record_mismatch(clean: &str, text: &str, value: &Value) -> Option<String> {
-    fn mismatch<T: serde::de::DeserializeOwned>(text: &str, value: &Value) -> Option<String> {
-        let error = crate::ron_options().from_str::<T>(text).err()?;
-        Some(match value.clone().into_rust::<T>() {
-            Err(from_value) => from_value.to_string(),
-            Ok(_) => error.code.to_string(),
-        })
-    }
-    let reason = match clean {
-        "Duration" => mismatch::<std::time::Duration>(text, value),
-        "SystemTime" => mismatch::<std::time::SystemTime>(text, value),
-        _ => None,
-    }?;
-    Some(format!("invalid {clean}: {reason}"))
 }
 
 /// The exact value of an integer `ron::Number`.
@@ -3267,7 +3214,7 @@ mod tests {
     /// A `Duration` or `SystemTime` is written as the struct serde gives it,
     /// and its fields used to go unchecked: any parenthesized value passed, so
     /// a document missing `nanos` looked clean and then failed to load. Every
-    /// verdict below is the one `ron` 0.12 gives deserializing the real type.
+    /// document refused below is one `ron` refuses for the real type.
     #[test]
     fn test_std_record_fields_are_held_to_the_real_type() {
         for (type_name, literal) in [
@@ -3291,50 +3238,48 @@ mod tests {
         }
 
         for (type_name, literal, expected) in [
+            ("Duration", "(secs: 5)", "Required fields: nanos"),
+            ("Duration", "()", "Required fields: secs, nanos"),
             (
                 "Duration",
-                "(secs: 5)",
-                "invalid Duration: Unexpected missing field named `nanos`",
+                "(secs: 5, nano: 0)",
+                "Unknown field 'nano' (did you mean 'nanos'?)",
             ),
             (
                 "Duration",
-                "(secs: 5, nanos: 0, x: 1)",
-                "Unexpected field named `x`",
+                r#"(secs: "5", nanos: 0)"#,
+                "expected u64, got string",
             ),
-            ("Duration", r#"(secs: "5", nanos: 0)"#, "Expected u64"),
-            ("Duration", "(secs: -1, nanos: 0)", "Expected u64"),
+            (
+                "Duration",
+                "(secs: -1, nanos: 0)",
+                "-1 is out of range for u64",
+            ),
             (
                 "Duration",
                 "(secs: 1.5, nanos: 0)",
-                "floating point number `1.5`",
+                "expected u64, got float",
             ),
-            (
-                "Duration",
-                "(secs: 18446744073709551615, nanos: 2000000000)",
-                "overflow deserializing Duration",
-            ),
-            // Only the text knows the brackets and the name, which a parsed
-            // value has already forgotten.
             (
                 "Duration",
                 r#"{"secs": 5, "nanos": 0}"#,
-                "Expected opening `(` for struct `Duration`",
+                "expected Duration, got map",
             ),
             (
                 "Duration",
                 "Timeout(secs: 5, nanos: 0)",
-                "Expected struct `Duration` but found `Timeout`",
+                "unknown type 'Timeout'",
             ),
             (
                 "SystemTime",
                 "(secs: 5, nanos: 0)",
-                "expected either `secs_since_epoch` or `nanos_since_epoch`",
+                "Required fields: secs_since_epoch, nanos_since_epoch",
             ),
             // Wherever the record sits.
             (
                 "Option<Duration>",
                 "Some(secs: 1)",
-                "missing field named `nanos`",
+                "Required fields: nanos",
             ),
             (
                 "Option<Duration>",
@@ -3344,7 +3289,7 @@ mod tests {
             (
                 "Vec<Duration>",
                 "[(secs: 1, nanos: 0), (secs: 2)]",
-                "missing field named `nanos`",
+                "Required fields: nanos",
             ),
         ] {
             let errors = numeric_errors(type_name, literal);
@@ -8601,6 +8546,19 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh";
             ("timeout", "(secs: 1, nanos: 0)"),
             ("timeout", "Some((secs: 1, nanos: 0))"),
             ("timeout", "Some(secs: 1)"),
+            ("timeout", "Some(secs: -1, nanos: 0)"),
+            ("timeout", "Duration(secs: 1, nanos: 0)"),
+            ("timeout", "Timeout(secs: 1, nanos: 0)"),
+            ("timeout", "Duration"),
+            ("timeout", "()"),
+            ("timeout", "(1, 0)"),
+            ("timeout", "[1, 0]"),
+            ("timeout", "{\"secs\": 1, \"nanos\": 0}"),
+            ("timeout", "(secs: 1.5, nanos: 0)"),
+            ("timeout", "(secs: 1, nanos: 4294967295)"),
+            ("timeout", "(secs: 1, nanos: 4294967296)"),
+            ("timeout", "(secs: 1, nanos: 0, nanos: 0)"),
+            ("timeout", "(secs: 1, nanos: 0, millis: 0)"),
         ] {
             let content = format!("Config({field}: {value})");
             let loads = crate::ron_options()

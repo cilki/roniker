@@ -117,7 +117,7 @@ impl<'a> Place<'a> {
         let declared = self
             .declared
             .as_deref()
-            .and_then(|declared| struct_value_type(self.analyzer, declared));
+            .and_then(|declared| value_type(self.analyzer, declared));
         // `Some(a: 1)` names no type: it is the `Option`'s value, as `(a: 1)`
         // would be.
         let name =
@@ -329,7 +329,7 @@ fn guess_by_type_name<'a>(
         .get_written_type(name)
         .or_else(|| {
             info.all_fields()
-                .filter_map(|field| struct_value_type(analyzer, &field.type_name))
+                .filter_map(|field| value_type(analyzer, &field.type_name))
                 .find(|declared| is_written_with(declared, name))
         })
         // Last, since nothing the workspace defines may be shadowed by it.
@@ -342,15 +342,16 @@ fn is_written_with(info: &TypeInfo, name: &str) -> bool {
     info.find_variant(name).is_some() || info.written_name() == name
 }
 
-/// The type whose fields a struct value written for a field declared as
-/// `type_name` is made of: the registered type [`value_type`] finds, or failing
-/// that the standard-library type inside the same wrappers, when it is one
-/// `ron` reads as a struct of its own — see [`std_record_type`].
-fn struct_value_type<'a>(analyzer: &'a RustAnalyzer, type_name: &str) -> Option<&'a TypeInfo> {
-    value_type(analyzer, type_name).or_else(|| {
-        let innermost = layers(analyzer, type_name, Through::MapValues).last()?;
-        std_record_type(&innermost)
-    })
+/// The type named `clean`, an already-normalized type name: the one the
+/// analyzer registered, or failing that the standard-library type `ron` reads
+/// as a struct — see [`std_record_type`].
+pub fn registered_or_std_record<'a>(
+    analyzer: &'a RustAnalyzer,
+    clean: &str,
+) -> Option<&'a TypeInfo> {
+    analyzer
+        .get_type_info(clean)
+        .or_else(|| std_record_type(clean))
 }
 
 /// The fields of a standard-library type that `ron` reads as a struct of its
@@ -363,13 +364,12 @@ fn struct_value_type<'a>(analyzer: &'a RustAnalyzer, type_name: &str) -> Option<
 /// the field's value and offered the whole `(secs: 0, nanos: 0)` again — into
 /// parentheses already written, making `((secs: 0, nanos: 0))` — and one inside
 /// `timeout: (secs: 1, |)` was offered nothing, not even the `nanos` that is
-/// still missing. These describe the two to the features that look a struct
-/// value's fields up: completion and hover. Validating a value is left to
-/// deserializing it into the real type, as before.
+/// still missing. With these the two are completed, described, validated and
+/// filled in like any struct of the consumer's own.
 ///
 /// A type of the consumer's own that shares the name is still found first, by
-/// [`struct_value_type`].
-pub fn std_record_type(type_name: &str) -> Option<&'static TypeInfo> {
+/// [`registered_or_std_record`].
+fn std_record_type(type_name: &str) -> Option<&'static TypeInfo> {
     use std::sync::LazyLock;
 
     fn record(name: &str, docs: &str, fields: [(&str, &str, &str); 2]) -> TypeInfo {
@@ -431,9 +431,10 @@ pub fn std_record_type(type_name: &str) -> Option<&'static TypeInfo> {
     }
 }
 
-/// The registered type a struct or enum value written for a field declared as
-/// `type_name` belongs to, seeing through every wrapper on the way down — the
-/// way diagnostics recurse into a field's value.
+/// The type a struct or enum value written for a field declared as
+/// `type_name` belongs to (see [`registered_or_std_record`]), seeing through
+/// every wrapper on the way down — the way diagnostics recurse into a field's
+/// value.
 ///
 /// A value of `Option<Box<Inner>>` is written `(a: 1)`, an element of
 /// `Vec<Backend>` is written `Local(root: "/")`, and a value of
@@ -447,7 +448,7 @@ pub fn std_record_type(type_name: &str) -> Option<&'static TypeInfo> {
 /// `Inner`.
 pub fn value_type<'a>(analyzer: &'a RustAnalyzer, type_name: &str) -> Option<&'a TypeInfo> {
     layers(analyzer, type_name, Through::MapValues)
-        .filter_map(|clean| analyzer.get_type_info(&clean))
+        .filter_map(|clean| registered_or_std_record(analyzer, &clean))
         .find(|info| info.newtype_field().is_none())
 }
 
