@@ -333,107 +333,6 @@ fn inside_delimiters(node: &tree_sitter::Node, cursor: usize) -> bool {
     cursor >= open.end_byte() && close.is_none_or(|close| cursor <= close.start_byte())
 }
 
-/// The field name the parentheses of an unnamed struct value are given by
-/// [`with_open_unnamed_struct`] so that they parse as a struct. No Rust field can
-/// be named this way and it is never offered, so it stands for nothing but
-/// "a field goes here".
-const PLACEHOLDER_FIELD: &str = "__roniker_placeholder__: ()";
-
-/// `content` rewritten so that the unnamed struct value the cursor has only
-/// just opened parses as a struct, or `None` when the cursor is anywhere else.
-///
-/// A struct value written without its name has nothing but its fields to tell
-/// it apart from a unit or a tuple, so until the first `name:` is typed the
-/// grammar can't read it as one: `server: ()` and `( )` are units, and a
-/// half-typed `(ho)` is a tuple. Completion then found
-/// no struct around the cursor, and offered either the type name — which can't
-/// go inside its own parentheses — or, from the error recovery, the fields of
-/// the struct *around* the value ([#157]).
-///
-/// The rewrite blanks the half-typed word (completion filters on it client-side)
-/// and puts [`PLACEHOLDER_FIELD`] at the cursor, so the parentheses become a
-/// struct body with the cursor on a field name. Nothing before the cursor moves,
-/// so `position` means the same in both documents.
-///
-/// Only parentheses written where a value goes are rewritten — after a field's
-/// colon, inside a `[..]`, a `{..}` or another value's parentheses, or after a
-/// comma — not ones that follow a name: `ServerConfig(|)` and `Some(|)` already
-/// parse as what they are. The root value's own, with nothing in front of them
-/// but the `#![enable(..)]` header, are written where a value goes too.
-///
-/// [#157]: https://git.cilki.net/cilki/roniker/issues/157
-pub fn with_open_unnamed_struct(content: &str, position: Position) -> Option<String> {
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let bytes = content.as_bytes();
-    let cursor = super::ts_utils::position_to_byte_offset(content, position);
-
-    // `(`, whitespace, at most one word with the cursor in or around it,
-    // whitespace, `)`.
-    let word_start = cursor
-        - bytes[..cursor]
-            .iter()
-            .rev()
-            .take_while(|&&b| is_word(b))
-            .count();
-    let open = content[..word_start].trim_end_matches(|c: char| c.is_ascii_whitespace());
-    let open = open.strip_suffix('(')?.len();
-    let word_end = cursor + bytes[cursor..].iter().take_while(|&&b| is_word(b)).count();
-    let close = word_end
-        + bytes[word_end..]
-            .iter()
-            .take_while(|b| b.is_ascii_whitespace())
-            .count();
-    if bytes.get(close) != Some(&b')') {
-        return None;
-    }
-    // The `]` is the one closing the `#![enable(..)]` header.
-    if !last_significant_byte(&content[..open]).is_none_or(|b| b":[{(,]".contains(&b)) {
-        return None;
-    }
-
-    let blank = |text: &str| -> String {
-        text.chars()
-            .map(|c| if c.is_ascii_whitespace() { c } else { ' ' })
-            .collect()
-    };
-    let mut patched = String::with_capacity(content.len() + PLACEHOLDER_FIELD.len());
-    patched.push_str(&content[..=open]);
-    patched.push_str(&blank(&content[open + 1..cursor]));
-    patched.push_str(PLACEHOLDER_FIELD);
-    patched.push_str(&blank(&content[cursor..close]));
-    patched.push_str(&content[close..]);
-    Some(patched)
-}
-
-/// The last byte of `text` that is neither whitespace nor in a comment, lexed
-/// the way `ron` lexes it — what decides whether the parentheses after it are
-/// where a value goes. A comment may sit between a field's colon and its
-/// value (`server: /* primary */ (|)`), and it was read as the value's name,
-/// so the fields of the struct were not offered.
-///
-/// A string or char counts as its closing quote, so a `//` or `/*` inside one
-/// is not read as a comment.
-fn last_significant_byte(text: &str) -> Option<u8> {
-    let masked = super::ts_utils::mask_for_grammar(text);
-    let bytes = masked.as_bytes();
-    let mut last = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(end) = crate::lex::skip_comment_or_quoted(bytes, i) {
-            if bytes[i] != b'/' {
-                last = Some(bytes[i]);
-            }
-            i = end;
-        } else {
-            if !bytes[i].is_ascii_whitespace() {
-                last = Some(bytes[i]);
-            }
-            i += 1;
-        }
-    }
-    last
-}
-
 /// `content` with the delimiters it leaves open closed at its end, or `None`
 /// when it closes everything it opens.
 ///
@@ -882,6 +781,22 @@ fn value_completions(
                 field: slot.field.clone(),
                 steps: slot.steps[..slot.steps.len().saturating_sub(1)].to_vec(),
             };
+            let container = match last {
+                Some(ValueStep::TupleElement(_)) => field_type(container.clone())
+                    .and_then(|resolved| container.written(resolved, analyzer)),
+                _ => None,
+            };
+            // A struct value written without its name has nothing but its
+            // fields to tell it apart from a unit or a tuple, and parses as
+            // one until the first `name:` is typed: `(|)`, `(ho|)`.
+            if let Some(info) = container
+                .as_deref()
+                .and_then(|container| super::navigation::value_type(analyzer, container))
+                && info.fields().is_some_and(|fields| !fields.is_empty())
+                && !info.is_positional()
+            {
+                return struct_field_completions(info, analyzer);
+            }
             match (field_type(slot), last) {
                 (Some(t), Some(ValueStep::Some(index))) => {
                     some_payload_completions(&t, index, analyzer)
@@ -889,9 +804,7 @@ fn value_completions(
                 (Some(t), _) => value_or_any_completions(&t, analyzer),
                 // A tuple whose type is known has no type for a position only
                 // when the cursor is past its last one.
-                (None, Some(ValueStep::TupleElement(_))) if field_type(container).is_some() => {
-                    Vec::new()
-                }
+                (None, _) if container.is_some() => Vec::new(),
                 (None, _) => get_all_workspace_types(analyzer),
             }
         }
@@ -936,11 +849,7 @@ fn some_payload_completions(
     analyzer: &RustAnalyzer,
 ) -> Vec<CompletionItem> {
     match newtype_payload(held, analyzer) {
-        NewtypePayload::Struct(info) => analyzer
-            .effective_fields(info)
-            .iter()
-            .map(|(name, field)| field_completion(name, field))
-            .collect(),
+        NewtypePayload::Struct(info) => struct_field_completions(info, analyzer),
         NewtypePayload::Tuple { fields, .. } => fields
             .get(index)
             .map(|field| value_or_any_completions(&field.type_name, analyzer))
@@ -1101,6 +1010,15 @@ fn field_completion(name: &str, field: &FieldInfo) -> CompletionItem {
         insert_text: Some(format!("{}: ", ron_identifier(name))),
         ..Default::default()
     }
+}
+
+/// Every field of the struct `info`, for a value of it with none written yet.
+fn struct_field_completions(info: &TypeInfo, analyzer: &RustAnalyzer) -> Vec<CompletionItem> {
+    analyzer
+        .effective_fields(info)
+        .iter()
+        .map(|(name, field)| field_completion(name, field))
+        .collect()
 }
 
 fn generate_field_completions(

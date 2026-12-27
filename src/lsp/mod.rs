@@ -449,22 +449,6 @@ impl LanguageServer for Backend {
             (content, position) = (Cow::Owned(filled), moved);
         }
 
-        // Parentheses just opened for an unnamed value parse as a unit's, or a
-        // tuple's. The copy makes a struct of them when the value written
-        // there really is a struct with named fields.
-        let opened = completion::with_open_unnamed_struct(&content, position)
-            .map(|patched| (ts_utils::parse(&patched), patched))
-            .filter(|(tree, patched)| {
-                self.resolve_completion_owner_at(root, patched, tree, position)
-                    .and_then(|info| info.fields())
-                    .is_some_and(|fields| {
-                        !fields.is_empty() && !fields.iter().any(|f| f.is_positional())
-                    })
-            });
-        if let Some((patched_tree, patched)) = opened {
-            (content, tree) = (Cow::Owned(patched), patched_tree);
-        }
-
         let Some(type_info) = self.resolve_completion_owner_at(root, &content, &tree, position)
         else {
             return Ok(None);
@@ -2271,6 +2255,7 @@ mod tests {
                 field("backup", "Option<Server>"),
                 field("route", "(u16, u16)"),
                 field("routes", "Vec<(u16, u16)>"),
+                field("ranked", "Option<(u8, Server)>"),
                 field("name", "String"),
             ]),
             ..Default::default()
@@ -2304,6 +2289,10 @@ mod tests {
             ),
             ("Config(servers: [/* first */ (|)])", &server),
             ("Config(backup: Some( /* c */ (|)))", &server),
+            ("Config(server: ( /* c */ | ))", &server),
+            ("Config(server: (ho|, ))", &server),
+            ("Config(ranked: Some(1, (|)))", &server),
+            ("Config(ranked: (1, (ho|)))", &server),
             // Once a field is written the value parsed as a struct already.
             ("Config(server: (host: \"a\", |))", &vec!["port"]),
             // A tuple's parentheses still take the values of its positions,
