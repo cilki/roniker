@@ -171,8 +171,15 @@ module declares (a struct, enum, type alias or module), and a name one of its
 `use` items imports — renamed (`use db::Options as DbOptions`) or grouped
 (`use net::{self as network, inner::Deep}`) — are spelled out from the crate
 root, so two modules that each declare an `Options` keep their fields apart.
-Only a glob import (`use net::*`) and a name brought in from another file
-without a `use` are left as written and looked up by tail like the root type.
+A path that leads through another module's `use` is followed to the type it
+names: with `mod server; pub use server::ServerConfig;` in `crate::config`, a
+field declared `crate::config::ServerConfig` is read as
+`crate::config::server::ServerConfig`. That goes for a renaming `use`, a glob
+one, a chain of them and one of a type outside the crate (`pub use
+std::time::Duration`), for a root type given by its full path, and whatever
+order the files are added in — but the file holding the `use` has to be added
+too, even if it declares no type of its own. Only a name none of this accounts
+for is left as written and looked up by tail like the root type.
 
 A struct, enum, type alias, inline module, field or variant behind a
 `#[cfg(...)]` is read only if the predicate holds for the build the analyzer

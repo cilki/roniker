@@ -3,8 +3,12 @@
 //! Everything in this module is compiled only under the `analyze` feature, so
 //! the feature gate lives once on the `mod analyze;` declaration in the parent
 //! rather than being repeated on each item.
-use super::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
+use super::{
+    EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind, declared_fields_mut, is_custom_type,
+    normalize_type_name, replace_paths,
+};
 use anyhow::{Context, Result};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path};
@@ -100,7 +104,64 @@ impl RustAnalyzer {
     ) -> usize {
         let initial_count = self.type_cache.len();
         self.extract_types_from_items(items, module_prefix, file_path, cfg);
+        self.follow_imports();
         self.type_cache.len() - initial_count
+    }
+
+    /// Rewrite every declared type, alias target and the root type that names
+    /// a type through a re-export to the path the type is registered under.
+    ///
+    /// The file holding the `pub use` or the type itself may come after the
+    /// one naming it, so a type that still names something unknown is gone
+    /// over again with every file added, and only such a type.
+    fn follow_imports(&mut self) {
+        // A generic alias is registered with its parameters.
+        let aliases: HashSet<String> = self
+            .type_aliases
+            .keys()
+            .map(|alias| alias.split('<').next().unwrap_or(alias).to_string())
+            .collect();
+        let types = &self.type_cache;
+        let known = |path: &str| types.contains_key(path) || aliases.contains(path);
+
+        for (alias, target) in &mut self.type_aliases {
+            if let (Some(followed), _) = self.imports.follow_in_type(target, alias, &known) {
+                *target = followed;
+            }
+        }
+        let mut unsettled = HashSet::new();
+        let mut rewritten = Vec::new();
+        for name in &self.imports.unsettled {
+            let Some(mut info) = types.get(name).cloned() else {
+                continue;
+            };
+            let mut changed = false;
+            for field in declared_fields_mut(&mut info) {
+                let (followed, settled) =
+                    self.imports.follow_in_type(&field.type_name, name, &known);
+                if let Some(followed) = followed {
+                    field.type_name = followed;
+                    changed = true;
+                }
+                if !settled {
+                    unsettled.insert(name.clone());
+                }
+            }
+            if changed {
+                rewritten.push(info);
+            }
+        }
+        if let Some(root) = &mut self.root_type
+            && let Some(followed) = self.imports.follow(root, &known, &mut HashSet::new())
+            && known(&followed)
+        {
+            *root = followed;
+        }
+        self.imports.unsettled = unsettled;
+        // Added anew, as what a re-export leads to may be an alias.
+        for info in rewritten {
+            self.add_type(info);
+        }
     }
 
     /// Extract type definitions from a list of items, recursing into inline
@@ -114,12 +175,14 @@ impl RustAnalyzer {
         cfg: &BuildCfg,
     ) {
         let names = ModuleNames::new(items, module_prefix, cfg);
+        self.imports.record(module_prefix, &names);
         let hand_written = hand_written_deserialize(items, cfg);
         for item in items {
             match item {
                 Item::Struct(item) if cfg.keeps(&item.attrs) => {
                     let name = qualified_name(module_prefix, &item.ident.unraw().to_string());
                     let scope = Scope::new(module_prefix, Some(&name), &names);
+                    self.imports.unsettled.insert(name.clone());
                     self.add_type(TypeInfo {
                         unit: matches!(item.fields, Fields::Unit),
                         ..type_info(
@@ -137,6 +200,7 @@ impl RustAnalyzer {
                     let scope = Scope::new(module_prefix, Some(&name), &names);
                     let rename_all_fields =
                         serde_attributes::extract_serde_attributes(&item.attrs).rename_all_fields;
+                    self.imports.unsettled.insert(name.clone());
                     self.add_type(type_info(
                         &item.ident,
                         &item.attrs,
@@ -568,6 +632,148 @@ struct ModuleNames {
     /// The name each `use` brings in, and the path it names — from the crate
     /// root where it can be spelled from there, as written otherwise.
     imports: HashMap<String, syn::Path>,
+    /// The path of every `use path::*`, spelled like those of `imports`.
+    globs: Vec<syn::Path>,
+}
+
+/// What the `use` items of each analyzed module bring into it, by the module's
+/// path.
+///
+/// A type is registered under the module that declares it, but Rust lets it be
+/// named through any module that imports it: with `mod server; pub use
+/// server::ServerConfig;` in `crate::config`, the rest of the crate says
+/// `crate::config::ServerConfig` for `crate::config::server::ServerConfig`.
+/// The one is no tail of the other, so a field declared that way was an
+/// `unknown-type`. Every `use` counts, `pub` or not: a private one is visible
+/// to the modules inside, and one that isn't visible is not named.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Imports {
+    modules: HashMap<String, ModuleImports>,
+    /// The registered types with a field declared as something not known yet,
+    /// which a file added later may account for.
+    unsettled: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ModuleImports {
+    /// The names the module declares itself, which no import replaces.
+    declared: HashSet<String>,
+    names: HashMap<String, String>,
+    globs: Vec<String>,
+}
+
+/// How many paths [`Imports::follow`] tries for one name. Valid source needs a
+/// handful; this bounds a glob import that leads to ever longer paths, as
+/// `use self::gen::*` does when a macro declares `gen` out of sight.
+const MAX_FOLLOWED_PATHS: usize = 256;
+
+impl Imports {
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn record(&mut self, module: &str, names: &ModuleNames) {
+        // Files outside any `src` all share the empty path, and their imports
+        // can't be told apart.
+        if module.is_empty() {
+            return;
+        }
+        // `main.rs` and `lib.rs` are both `crate`, so there may be some already.
+        let imports = self.modules.entry(module.to_string()).or_default();
+        imports.declared.extend(names.declared.iter().cloned());
+        imports.names.extend(
+            names
+                .imports
+                .iter()
+                .map(|(name, path)| (name.clone(), path_to_string(path))),
+        );
+        imports.globs.extend(names.globs.iter().map(path_to_string));
+    }
+
+    /// `type_name`, written in the declaration of `declared_by`, with every
+    /// path in it that leads through an import followed to what it names, or
+    /// `None` when there is none; and whether every path in it is accounted
+    /// for, so that no file added later has anything to say about it.
+    fn follow_in_type(
+        &self,
+        type_name: &str,
+        declared_by: &str,
+        known: &dyn Fn(&str) -> bool,
+    ) -> (Option<String>, bool) {
+        // A generic of the standard library is told by its name and the `<`
+        // after it, which is not part of the path.
+        let is_std = |name: &str| !is_custom_type(&normalize_type_name(name));
+        let is_settled = |path: &str| known(path) || is_std(path) || is_std(&format!("{path}<>"));
+        let module = declared_by.rsplit_once("::").map(|(module, _)| module);
+        let settled = Cell::new(true);
+        let followed = replace_paths(type_name, |path, after| {
+            if is_settled(path) {
+                return None;
+            }
+            let followed = self
+                .follow(path, known, &mut HashSet::new())
+                .filter(|followed| is_settled(followed))
+                // A name [`Scope::resolve`] left as written may come from one
+                // of the module's glob imports.
+                .or_else(|| {
+                    self.follow(&format!("{}::{path}", module?), known, &mut HashSet::new())
+                        .filter(|followed| is_settled(followed))
+                });
+            if followed.is_none() {
+                settled.set(false);
+            }
+            followed.map(|followed| (followed, after))
+        });
+        (followed, settled.get())
+    }
+
+    /// What `path`, spelled from the crate root, names once the imports it
+    /// leads through are followed: a path `known` to be registered, or
+    /// else one that ends outside the analyzed source (`std::time::Duration`).
+    /// `None` when it leads through no import and isn't known. `visited` holds
+    /// the paths being followed, as two modules may glob-import each other.
+    fn follow(
+        &self,
+        path: &str,
+        known: &dyn Fn(&str) -> bool,
+        visited: &mut HashSet<String>,
+    ) -> Option<String> {
+        if known(path) {
+            return Some(path.to_string());
+        }
+        if visited.len() == MAX_FOLLOWED_PATHS || !visited.insert(path.to_string()) {
+            return None;
+        }
+        for (end, separator) in path.match_indices("::") {
+            let Some(imports) = self.modules.get(&path[..end]) else {
+                continue;
+            };
+            let rest = &path[end + separator.len()..];
+            let (name, tail) = rest.split_at(rest.find("::").unwrap_or(rest.len()));
+            // `mod server; use server::server;` imports a function.
+            if imports.declared.contains(name) {
+                continue;
+            }
+            if let Some(target) = imports.names.get(name) {
+                let target = format!("{target}{tail}");
+                return Some(self.follow(&target, known, visited).unwrap_or(target));
+            }
+            let through_glob = imports.globs.iter().find_map(|glob| {
+                self.follow(&format!("{glob}::{rest}"), known, visited)
+                    .filter(|followed| known(followed))
+            });
+            if through_glob.is_some() {
+                return through_glob;
+            }
+        }
+        None
+    }
+}
+
+/// The names of `path`'s segments joined by `::`, any arguments left out.
+fn path_to_string(path: &syn::Path) -> String {
+    let segments: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    segments.join("::")
 }
 
 impl ModuleNames {
@@ -585,12 +791,13 @@ impl ModuleNames {
         }
 
         let mut imports = Vec::new();
+        let mut globs = Vec::new();
         for item in items {
             if let Item::Use(item) = item
                 && cfg.keeps(&item.attrs)
                 && item.leading_colon.is_none()
             {
-                collect_imports(&item.tree, &mut Vec::new(), &mut imports);
+                collect_imports(&item.tree, &mut Vec::new(), &mut imports, &mut globs);
             }
         }
         // A `use` path is resolved the way a type's path is, against what the
@@ -604,17 +811,24 @@ impl ModuleNames {
                 (name, resolved)
             })
             .collect();
+        let globs = globs
+            .into_iter()
+            .map(|path| scope.resolve(&path).unwrap_or(path))
+            .collect();
         names.imports = imports;
+        names.globs = globs;
         names
     }
 }
 
-/// Every name `tree` imports, with the path it names. A glob imports no name
-/// it spells out and is left to the lookup by tail; `_` imports none at all.
+/// Every name `tree` imports, with the path it names, into `out`, and the path
+/// of every glob, which spells out no name, into `globs`. `_` imports none at
+/// all.
 fn collect_imports(
     tree: &syn::UseTree,
     prefix: &mut Vec<syn::Ident>,
     out: &mut Vec<(String, syn::Path)>,
+    globs: &mut Vec<syn::Path>,
 ) {
     let path_of = |idents: &[syn::Ident]| syn::Path {
         leading_colon: None,
@@ -644,15 +858,15 @@ fn collect_imports(
     match tree {
         syn::UseTree::Path(path) => {
             prefix.push(path.ident.clone());
-            collect_imports(&path.tree, prefix, out);
+            collect_imports(&path.tree, prefix, out, globs);
             prefix.pop();
         }
         syn::UseTree::Name(name) => import(&name.ident, &name.ident),
         syn::UseTree::Rename(rename) => import(&rename.ident, &rename.rename),
-        syn::UseTree::Glob(_) => {}
+        syn::UseTree::Glob(_) => globs.push(path_of(prefix)),
         syn::UseTree::Group(group) => {
             for tree in &group.items {
-                collect_imports(tree, prefix, out);
+                collect_imports(tree, prefix, out, globs);
             }
         }
     }
@@ -2226,6 +2440,118 @@ mod tests {
                 "Vec<crate::config::net::Options>",
             ]
         );
+    }
+
+    /// A type is registered where it is declared and named through whatever
+    /// re-exports it, whichever of the files is added first.
+    #[test]
+    fn test_re_exported_names_resolve_to_the_declared_type() {
+        let files = [
+            (
+                "crate::app",
+                r#"
+                use crate::config::{self, Level, Pairs, ServerConfig, Store as Db};
+                use crate::config::{Span, Table};
+                use crate::prelude::*;
+                pub struct App {
+                    pub server: ServerConfig,
+                    pub servers: Vec<config::ServerConfig>,
+                    pub level: Option<Level>,
+                    pub db: Db,
+                    pub limits: crate::prelude::Limits,
+                    pub by_glob: Cap,
+                    pub pairs: Pairs<ServerConfig>,
+                    pub span: Span,
+                    pub table: Table<String, Level>,
+                    pub missing: config::Missing,
+                }
+                pub enum Mode { Run(ServerConfig), Named { db: Db } }
+                "#,
+            ),
+            (
+                "crate::config",
+                r#"
+                mod level;
+                pub mod server;
+                mod store;
+                pub use level::*;
+                pub use self::server::ServerConfig;
+                pub use store::{Database as Store, limits::Limits, Pairs};
+                pub use std::{collections::HashMap as Table, time::Duration as Span};
+                generate!(mod hidden;);
+                pub use self::hidden::*;
+                "#,
+            ),
+            (
+                "crate::config::server",
+                "pub struct ServerConfig { pub port: u16 }",
+            ),
+            // The two glob imports lead back to each other.
+            (
+                "crate::config::level",
+                "use super::*; pub enum Level { Low, High }",
+            ),
+            (
+                "crate::config::store",
+                r#"
+                pub struct Database { pub url: String }
+                pub type Pairs<T> = Vec<(T, T)>;
+                pub mod limits { pub struct Limits { pub max: u8 } }
+                "#,
+            ),
+            (
+                "crate::prelude",
+                "pub use crate::config::{Limits, Limits as Cap};",
+            ),
+        ];
+
+        let check = |order: &[&(&str, &str)]| {
+            let mut analyzer = RustAnalyzer::with_root_type("crate::prelude::Limits");
+            for (module, source) in order {
+                analyzer.add_source_with_prefix(module, source).unwrap();
+            }
+            let types = |fields: &[FieldInfo]| -> Vec<String> {
+                fields.iter().map(|f| f.type_name.clone()).collect()
+            };
+            let app = analyzer.get_type_info("crate::app::App").unwrap();
+            assert_eq!(
+                types(app.fields().unwrap()),
+                [
+                    "crate::config::server::ServerConfig",
+                    "Vec<crate::config::server::ServerConfig>",
+                    "Option<crate::config::level::Level>",
+                    "crate::config::store::Database",
+                    "crate::config::store::limits::Limits",
+                    "crate::config::store::limits::Limits",
+                    "Vec<(crate::config::server::ServerConfig, \
+                     crate::config::server::ServerConfig)>",
+                    // A re-export of something outside the crate is what it
+                    // names there.
+                    "std::time::Duration",
+                    "std::collections::HashMap<String, crate::config::level::Level>",
+                    // Nothing re-exports it.
+                    "crate::config::Missing",
+                ]
+            );
+            let mode = analyzer.get_type_info("crate::app::Mode").unwrap();
+            let TypeKind::Enum(variants) = &mode.kind else {
+                panic!("Mode is an enum");
+            };
+            assert_eq!(
+                types(&variants[0].fields),
+                ["crate::config::server::ServerConfig"]
+            );
+            assert_eq!(
+                types(&variants[1].fields),
+                ["crate::config::store::Database"]
+            );
+            assert_eq!(
+                analyzer.root_type_info().map(|t| t.name.as_str()),
+                Some("crate::config::store::limits::Limits")
+            );
+        };
+        check(&files.iter().collect::<Vec<_>>());
+        check(&files.iter().rev().collect::<Vec<_>>());
     }
 
     #[test]

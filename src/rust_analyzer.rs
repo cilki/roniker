@@ -950,6 +950,12 @@ pub struct RustAnalyzer {
     pub root_type: Option<String>,
     type_cache: HashMap<String, TypeInfo>,
     type_aliases: HashMap<String, String>,
+    /// What the `use` items of the analyzed modules bring into each, to follow
+    /// a type named through a re-export to the path it is registered under.
+    /// Never serialized: the declared types are rewritten as files are added.
+    #[cfg(feature = "analyze")]
+    #[serde(skip)]
+    imports: analyze::Imports,
     /// Index from every `::`-delimited tail of a registered type path to that
     /// path, so that resolving the bare name a field declaration uses
     /// (`ServerConfig`) against the fully-qualified key the build script
@@ -982,6 +988,8 @@ impl RustAnalyzer {
             root_type: None,
             type_cache: HashMap::new(),
             type_aliases: HashMap::new(),
+            #[cfg(feature = "analyze")]
+            imports: Default::default(),
             path_tails: OnceLock::new(),
             effective_fields: OnceLock::new(),
         }
@@ -1058,6 +1066,8 @@ impl RustAnalyzer {
     pub fn clear(&mut self) {
         self.type_cache.clear();
         self.type_aliases.clear();
+        #[cfg(feature = "analyze")]
+        self.imports.clear();
         self.invalidate_derived();
     }
 
@@ -1299,16 +1309,20 @@ fn expand_field_aliases(type_info: &mut TypeInfo, aliases: &HashMap<String, Stri
     if aliases.is_empty() {
         return;
     }
-    let fields: Vec<&mut FieldInfo> = match &mut type_info.kind {
-        TypeKind::Struct(fields) => fields.iter_mut().collect(),
-        TypeKind::Enum(variants) => variants.iter_mut().flat_map(|v| &mut v.fields).collect(),
-    };
-    for field in fields {
+    for field in declared_fields_mut(type_info) {
         if let Some(expanded) =
             expand_type_aliases(&field.type_name, aliases, ALIAS_EXPANSION_DEPTH)
         {
             field.type_name = expanded;
         }
+    }
+}
+
+/// Every field `type_info` declares, a variant's fields included.
+fn declared_fields_mut(type_info: &mut TypeInfo) -> Vec<&mut FieldInfo> {
+    match &mut type_info.kind {
+        TypeKind::Struct(fields) => fields.iter_mut().collect(),
+        TypeKind::Enum(variants) => variants.iter_mut().flat_map(|v| &mut v.fields).collect(),
     }
 }
 
