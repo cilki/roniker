@@ -8,7 +8,6 @@ use super::type_utils::{
 };
 use crate::rust_analyzer::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
 use std::borrow::Cow;
-use tower_lsp_server::ls_types::Position;
 use tree_sitter::{Node, Tree};
 
 /// Where a walk down a document's parse tree has got to, by type: what
@@ -50,19 +49,34 @@ impl<'a> Place<'a> {
         }
     }
 
+    /// The place of `node`, a node of `tree`, given the type `root` of the
+    /// document's root value.
+    pub fn at(
+        analyzer: &'a RustAnalyzer,
+        root: Option<&'a TypeInfo>,
+        tree: &Tree,
+        node: &Node,
+        content: &str,
+    ) -> Self {
+        let mut place = Place::root(analyzer, root);
+        for step in ts_utils::ancestor_chain(tree, *node).windows(2) {
+            let [node, child] = step else { continue };
+            let position = positional_values(node, content)
+                .iter()
+                .position(|value| value.id() == child.id());
+            place = place.child(node, child, content, position);
+        }
+        place
+    }
+
     /// The place of `child`, one of `node`'s children, given that `self` is
     /// `node`'s own. `position` is where `child` is among
     /// [`positional_values`] of `node`, when it is one of them.
     pub fn child(&self, node: &Node, child: &Node, content: &str, position: Option<usize>) -> Self {
         let declared = match node.kind() {
-            "field" => self.owner.and_then(|owner| {
-                let name = ts_utils::field_name(node, content)?;
-                let field = match self.variant {
-                    Some(variant) => variant.field_written_as(name),
-                    None => self.analyzer.field_written_as(owner, name),
-                }?;
-                Some(Cow::Borrowed(field.type_name.as_str()))
-            }),
+            "field" => ts_utils::field_name(node, content)
+                .and_then(|name| self.field_written_as(name))
+                .map(|field| Cow::Borrowed(field.type_name.as_str())),
             "map_entry" => self.declared.as_deref().and_then(|declared| {
                 let (key_type, value_type) = map_types(self.analyzer, declared)?;
                 // The key is the entry's first value, whether or not the rest
@@ -110,6 +124,14 @@ impl<'a> Place<'a> {
                 .and_then(|(owner, name)| owner.find_variant(name)),
             in_struct_value: true,
             ..place
+        }
+    }
+
+    /// The field a document names `name` among the fields here.
+    pub fn field_written_as(&self, name: &str) -> Option<&'a FieldInfo> {
+        match self.variant {
+            Some(variant) => variant.field_written_as(name),
+            None => self.analyzer.field_written_as(self.owner?, name),
         }
     }
 
@@ -182,38 +204,6 @@ pub fn written_fields<'a>(
         true => (Cow::Owned(variant.effective_fields()), info.has_default),
         false => variant_written_fields(info, variant, analyzer),
     })
-}
-
-/// The type owning the fields at `position`, and the one owning the fields
-/// around the innermost struct value there, given the type `root` of the
-/// document's root value. In no struct value, both are `root`.
-///
-/// The second is what the name of that struct value is resolved in: the
-/// `ServerConfig` of `server: ServerConfig(..)` is a value of a field, not one
-/// of `ServerConfig`'s.
-pub fn owners_at<'a>(
-    analyzer: &'a RustAnalyzer,
-    root: Option<&'a TypeInfo>,
-    tree: &Tree,
-    content: &str,
-    position: Position,
-) -> (Option<&'a TypeInfo>, Option<&'a TypeInfo>) {
-    let mut place = Place::root(analyzer, root);
-    let mut around = root;
-    let Some(node) = ts_utils::node_at_position(tree, content, position) else {
-        return (root, root);
-    };
-    for step in ts_utils::ancestor_chain(tree, node).windows(2) {
-        let [node, child] = step else { continue };
-        if is_struct_value(child, content) {
-            around = place.owner;
-        }
-        let position = positional_values(node, content)
-            .iter()
-            .position(|value| value.id() == child.id());
-        place = place.child(node, child, content, position);
-    }
-    (place.owner, around)
 }
 
 /// How far [`layers`] sees into a type. Each sees through everything the ones
@@ -532,15 +522,13 @@ mod tests {
         let cursor = document.find('|').expect("a `|` marks the cursor");
         let content = document.replacen('|', "", 1);
         let tree = ts_utils::parse(&content);
-        let position = Position::new(0, cursor as u32);
-        let (owner, _) = owners_at(
-            &analyzer,
-            analyzer.root_type_info(),
-            &tree,
-            &content,
-            position,
-        );
-        owner.map(|info| info.name.clone())
+        let node = tree
+            .root_node()
+            .descendant_for_byte_range(cursor, cursor)
+            .unwrap();
+        let root = analyzer.root_type_info();
+        let place = Place::at(&analyzer, root, &tree, &node, &content);
+        place.owner.map(|info| info.name.clone())
     }
 
     /// A named value belongs to the type its own field declares. It was looked
@@ -696,12 +684,15 @@ mod tests {
         ] {
             let tree = ts_utils::parse(document);
             for (written, expected) in [("a: 1", "crate::A"), ("b: 1", "crate::B")] {
-                let cursor = document.find(written).unwrap() as u32;
-                let position = Position::new(0, cursor);
+                let cursor = document.find(written).unwrap();
+                let node = tree
+                    .root_node()
+                    .descendant_for_byte_range(cursor, cursor)
+                    .unwrap();
                 let root = analyzer.root_type_info();
-                let (owner, _) = owners_at(&analyzer, root, &tree, document, position);
+                let place = Place::at(&analyzer, root, &tree, &node, document);
                 assert_eq!(
-                    owner.map(|info| info.name.as_str()),
+                    place.owner.map(|info| info.name.as_str()),
                     Some(expected),
                     "{written} in {document}"
                 );

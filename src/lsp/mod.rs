@@ -720,22 +720,31 @@ enum Symbol<'a> {
     Type(&'a rust_analyzer::TypeInfo),
 }
 
+/// The name the cursor is on: the one it is inside of, or that starts or ends
+/// right at it. A `true` or `false` is one too, as an enum may have a variant
+/// written that way.
+fn name_node_at<'a>(
+    tree: &'a tree_sitter::Tree,
+    content: &str,
+    position: Position,
+) -> Option<tree_sitter::Node<'a>> {
+    let cursor = ts_utils::position_to_byte_offset(content, position);
+    // The node at the end of a name is whatever follows it, so the byte before
+    // the cursor is asked for too.
+    [cursor, cursor.saturating_sub(1)]
+        .into_iter()
+        .filter_map(|start| tree.root_node().descendant_for_byte_range(start, cursor))
+        .find(|node| matches!(node.kind(), "identifier" | "true" | "false"))
+}
+
 /// The identifier node of the field whose *name* contains `position`, if any.
 fn field_name_node_at<'a>(
     tree: &'a tree_sitter::Tree,
     content: &str,
     position: Position,
 ) -> Option<tree_sitter::Node<'a>> {
-    let node = ts_utils::node_at_position(tree, content, position)?;
-    let field_node = ts_utils::innermost_of_kind(tree, node, "field")?;
-    let name_node = field_node.child(0)?;
-
-    // The cursor must be on the name itself, not the value
-    let byte_offset = ts_utils::position_to_byte_offset(content, position);
-    if byte_offset < name_node.start_byte() || byte_offset > name_node.end_byte() {
-        return None;
-    }
-    Some(name_node)
+    name_node_at(tree, content, position)
+        .filter(|name| is_name(name) && name.parent().is_some_and(|p| p.kind() == "field"))
 }
 
 fn create_location_response(
@@ -787,22 +796,6 @@ fn get_word_at_position(content: &str, position: Position) -> Option<&str> {
     type_utils::is_identifier(word).then_some(word)
 }
 
-/// The name a raw identifier the cursor is on spells, without its `r#`:
-/// `max-size` for anywhere in `r#max-size`. Read off the tree, because the
-/// `-`, `.` and `+` a raw identifier may hold split it into several words for
-/// [`get_word_at_position`], none of them the name serde reads. `None` on
-/// anything else, a plain identifier included.
-fn raw_identifier_at<'a>(
-    tree: &tree_sitter::Tree,
-    content: &'a str,
-    position: Position,
-) -> Option<&'a str> {
-    let node = ts_utils::node_at_position(tree, content, position)?;
-    (node.kind() == "identifier" && ts_utils::source_text(&node, content)?.starts_with("r#"))
-        .then(|| ts_utils::node_text(&node, content))
-        .flatten()
-}
-
 impl Backend {
     /// Resolve the root TypeInfo for a document, either from the configured root type
     /// or by inferring it from the struct name at the top of the RON content.
@@ -831,9 +824,9 @@ impl Backend {
         self.resolve_symbol(&doc.tree, &doc.content, params.position)
     }
 
-    /// What the word at `position` refers to, resolved against the type that
-    /// owns the value the cursor is in: the document's root type navigated
-    /// through the nested type contexts around the position.
+    /// What the word at `position` refers to, given the place in the document
+    /// it is written in: a field of the value around it, or a variant of the
+    /// type a value there is declared as.
     ///
     /// `None` when there is no identifier at `position`, or it names nothing
     /// the analyzer knows about.
@@ -843,96 +836,49 @@ impl Backend {
         content: &str,
         position: Position,
     ) -> Option<Symbol<'_>> {
-        let word = raw_identifier_at(tree, content, position)
+        let name = name_node_at(tree, content, position);
+        let word = name
+            .and_then(|name| ts_utils::node_text(&name, content))
             .or_else(|| get_word_at_position(content, position))?;
-        let root = self.resolve_root_type_info(content, tree);
 
-        let (owner, around) =
-            navigation::owners_at(&self.rust_analyzer, root, tree, content, position);
-
-        // The name of a newtype variant holding a struct, the `One` of
-        // `mode: One(port: 1)`: the fields in its parentheses are the held
-        // struct's, so that is the type the value at `position` resolves to,
-        // and neither it nor any field of it names the variant. The variant is
-        // one of the values the type around it declares there, as on the name
-        // of any other value written with parentheses.
-        if tree_sitter_parser::on_struct_value_name(tree, content, position)
-            && let Some(around) = around
-            && let Some(variant) = self.variant_of_value_at(around, word, tree, content, position)
-        {
-            return Some(variant);
-        }
-
-        let symbol = owner.and_then(|owner| self.symbol_in(owner, word, tree, content, position));
-
-        // Nothing in the surrounding type accounts for the word, so it may name
-        // a type outright.
-        symbol.or_else(|| self.rust_analyzer.get_written_type(word).map(Symbol::Type))
+        // Nothing where it is written accounts for the word, or it is in a
+        // comment or a string, so it may name a type outright.
+        name.and_then(|name| self.symbol_named(&name, word, tree, content))
+            .or_else(|| self.rust_analyzer.get_written_type(word).map(Symbol::Type))
     }
 
-    /// What `word`, at `position`, refers to in a value whose fields `owner`
-    /// owns: one of its fields, one of its variants, the type itself, or a
-    /// variant of the type a value written inside it is declared as.
-    fn symbol_in<'a>(
-        &'a self,
-        owner: &'a rust_analyzer::TypeInfo,
-        word: &str,
-        tree: &tree_sitter::Tree,
-        content: &str,
-        position: Position,
-    ) -> Option<Symbol<'a>> {
-        let cursor_field = tree_sitter_parser::get_field_at_position(tree, content, position);
-
-        // The field the cursor is on, when the word is its name: a field of
-        // the enum variant being spelled out, or one of the type's own.
-        if cursor_field.as_deref() == Some(word) {
-            let in_variant =
-                tree_sitter_parser::find_current_variant_context(tree, content, position)
-                    .and_then(|variant_name| owner.find_variant(&variant_name))
-                    .and_then(|variant| variant.field_written_as(word));
-            if let Some(field) =
-                in_variant.or_else(|| self.rust_analyzer.field_written_as(owner, word))
-            {
-                return Some(Symbol::Field { owner, field });
-            }
-        }
-
-        // A variant of the enum the cursor is in — the `Detailed` of
-        // `Detailed(length: 1)`.
-        if let Some(variant) = owner.find_variant(word) {
-            return Some(Symbol::Variant { owner, variant });
-        }
-
-        // The name of the type itself.
-        if owner.name == word || owner.name.ends_with(&format!("::{}", word)) {
-            return Some(Symbol::Type(owner));
-        }
-
-        self.variant_of_value_at(owner, word, tree, content, position)
-    }
-
-    /// `word` as a variant of the type the value under the cursor is declared
-    /// as — the `Short` of `post_type: Short`, which `owner` is not the enum
-    /// for because the value names no variant to navigate into. The value may
-    /// sit inside containers the field's type declares — `mode: Some(Fast)`,
-    /// `modes: [Fast]`, `pair: (1, Fast)`, `by_mode: {Fast: 1}` — or in a
-    /// position of a tuple struct or a tuple variant, `Pair(1, Fast)`.
-    fn variant_of_value_at(
+    /// What the identifier `name`, spelling `word`, refers to where it is
+    /// written.
+    fn symbol_named(
         &self,
-        owner: &rust_analyzer::TypeInfo,
+        name: &tree_sitter::Node,
         word: &str,
         tree: &tree_sitter::Tree,
         content: &str,
-        position: Position,
     ) -> Option<Symbol<'_>> {
-        let value_type =
-            completion::value_type_at(tree, content, position, owner, &self.rust_analyzer)?;
-        let field_type = navigation::value_type(&self.rust_analyzer, &value_type)?;
-        let variant = field_type.find_variant(word)?;
-        Some(Symbol::Variant {
-            owner: field_type,
-            variant,
-        })
+        let root = self.resolve_root_type_info(content, tree);
+        // The name in front of a value's parentheses is that value's.
+        let value = name
+            .parent()
+            .filter(|parent| parent.kind() == "struct" && is_name(name))
+            .unwrap_or(*name);
+        let place = navigation::Place::at(&self.rust_analyzer, root, tree, &value, content);
+
+        if tree_sitter_parser::is_field_name(name, content)
+            && let Some(owner) = place.owner
+            && let Some(field) = place.field_written_as(word)
+        {
+            return Some(Symbol::Field { owner, field });
+        }
+        // The type declared for the value decides which enum a variant is of.
+        // Failing that, the value's own does, found by its name.
+        [place.value_type(), place.owner]
+            .into_iter()
+            .flatten()
+            .find_map(|owner| match owner.find_variant(word) {
+                Some(variant) => Some(Symbol::Variant { owner, variant }),
+                None => (owner.written_name() == word).then_some(Symbol::Type(owner)),
+            })
     }
 
     /// The type a completion at `position` is answered from: the one owning
@@ -949,12 +895,18 @@ impl Backend {
         tree: &tree_sitter::Tree,
         position: Position,
     ) -> Option<&'a rust_analyzer::TypeInfo> {
-        let (owner, around) =
-            navigation::owners_at(&self.rust_analyzer, Some(root), tree, content, position);
-        match tree_sitter_parser::on_struct_value_name(tree, content, position) {
-            true => around,
-            false => owner,
-        }
+        let Some(node) = ts_utils::node_at_position(tree, content, position) else {
+            return Some(root);
+        };
+        let cursor = ts_utils::position_to_byte_offset(content, position);
+        let node = ts_utils::innermost_of_kind(tree, node, "struct")
+            .filter(|value| {
+                tree_sitter_parser::is_struct_value(value, content)
+                    && tree_sitter_parser::cursor_on_struct_name(value, cursor)
+            })
+            .and_then(|value| value.parent())
+            .unwrap_or(node);
+        navigation::Place::at(&self.rust_analyzer, Some(root), tree, &node, content).owner
     }
 
     /// Every field in the document whose name is spelled `field_name`, as
@@ -962,7 +914,7 @@ impl Backend {
     /// being the type of the document's root value. A `None` type means the
     /// value the field belongs to could not be resolved.
     ///
-    /// This is [`navigation::owners_at`] for a whole document at once, and is
+    /// This is [`navigation::Place::at`] for a whole document at once, and is
     /// what a caller wanting more than one position should use. Resolving
     /// positions one at a time walks down from the root for each of them, so a
     /// pass over the document costs time proportional to its size *squared*.
@@ -3576,9 +3528,8 @@ mod tests {
 
         // The reused tree must still answer queries correctly
         let tree = &doc.tree;
-        let field =
-            tree_sitter_parser::get_field_at_position(tree, &doc.content, Position::new(2, 6));
-        assert_eq!(field, Some("name".to_string()));
+        let name = field_name_node_at(tree, &doc.content, Position::new(2, 6)).unwrap();
+        assert_eq!(ts_utils::node_text(&name, &doc.content), Some("name"));
         let fields =
             tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
         assert!(fields.contains("id"));
@@ -3613,10 +3564,8 @@ mod tests {
             tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
         assert!(fields.contains("name"), "got {fields:?}");
         assert!(fields.contains("id"), "got {fields:?}");
-        assert_eq!(
-            tree_sitter_parser::get_field_at_position(tree, &doc.content, Position::new(0, column)),
-            Some("id".to_string())
-        );
+        let name = field_name_node_at(tree, &doc.content, Position::new(0, column - 3)).unwrap();
+        assert_eq!(ts_utils::node_text(&name, &doc.content), Some("id"));
     }
 
     /// `get_word_at_position` is handed a UTF-16 column too. Enough surrogate
@@ -6001,6 +5950,73 @@ mod tests {
                 matches!(symbol(character), Some(Symbol::Variant { variant, .. }) if variant.name == "SlowIo"),
                 "variant at column {character}"
             );
+        }
+    }
+
+    /// A name refers to what is declared where it is written: a field of the
+    /// variant around it and not of another, a variant of the enum its own
+    /// field declares and not of a namesake's.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_symbol_is_resolved_where_it_is_written() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                pub struct Config { mode: Mode, source: Source, timeout: Duration, on: OnOff }
+                pub enum Mode { Fast, Prod { retries: u8 }, Dev {} }
+                pub enum Source { Local { mode: Mode }, Remote { mode: Speed } }
+                pub enum Speed { Fast }
+                pub enum Step { Run(Server) }
+                pub struct Server { host: String }
+                #[serde(rename_all = "lowercase")]
+                pub enum OnOff { True, False }
+                "#,
+            )
+            .unwrap();
+        for (root, document, expected) in [
+            ("Config", "(|mode: Fast)", "Config.mode"),
+            // A field whose value isn't typed yet.
+            ("Config", "Config(mo|de: )", "Config.mode"),
+            // A value spelled like the field it is written for is no field.
+            ("Config", "(mode: mo|de)", "none"),
+            ("Config", "(source: Local(mode: Fa|st))", "Mode::Fast"),
+            ("Config", "(source: Remote(mode: Fa|st))", "Speed::Fast"),
+            (
+                "Config",
+                "(source: Remote(mo|de: Fast))",
+                "Source.mode: Speed",
+            ),
+            ("Config", "(mode: Prod(retries|: 1))", "Mode.retries"),
+            ("Config", "(mode: Dev(retries|: 1))", "none"),
+            ("Config", "(timeout: Dura|tion(secs: 1))", "type Duration"),
+            ("Config", "(on: tr|ue)", "OnOff::True"),
+            // The root value's own name, of a newtype variant.
+            ("Step", "R|un(host: \"\")", "Step::Run"),
+            // In a string or a comment a word can only name a type.
+            ("Config", "(mode: \"Fa|st\")", "none"),
+            ("Config", "/* Ser|ver */ (mode: Fast)", "type Server"),
+        ] {
+            analyzer.root_type = Some(root.to_string());
+            let (service, _) =
+                LspService::new(|client| Backend::new(client, analyzer.clone(), true));
+            let cursor = document.find('|').unwrap() as u32;
+            let content = document.replacen('|', "", 1);
+            let tree = ts_utils::parse(&content);
+            let backend = service.inner();
+            let found = match backend.resolve_symbol(&tree, &content, Position::new(0, cursor)) {
+                Some(Symbol::Field { owner, field }) => {
+                    format!("{}.{}: {}", owner.name, field.name, field.type_name)
+                }
+                Some(Symbol::Variant { owner, variant }) => {
+                    format!("{}::{}", owner.name, variant.name)
+                }
+                Some(Symbol::Type(info)) => format!("type {}", info.name),
+                None => "none".to_string(),
+            }
+            .replace("crate::", "");
+            assert!(found.starts_with(expected), "{document}: {found}");
         }
     }
 

@@ -158,36 +158,6 @@ impl ValueStep {
     }
 }
 
-/// The declared type of the value at `position`, given `type_info`, the type
-/// owning the fields there (see [`super::navigation::owners_at`]): the type
-/// the field the value is written for declares, followed down through the
-/// containers the cursor is inside of, as completion follows it.
-///
-/// This is what tells hover and go-to-definition which enum a bare variant
-/// name belongs to wherever it is written — in a position of a tuple, a key
-/// of a map — rather than only directly behind a field's colon.
-pub fn value_type_at(
-    tree: &Tree,
-    content: &str,
-    position: Position,
-    type_info: &TypeInfo,
-    analyzer: &RustAnalyzer,
-) -> Option<String> {
-    match get_completion_context(tree, content, position, type_info) {
-        CompletionContext::FieldValue(slot) | CompletionContext::ValueName(slot) => {
-            let declared = slot.declared(type_info, analyzer)?;
-            slot.written(slot.resolve(declared.to_string(), analyzer)?, analyzer)
-        }
-        // In the parentheses of a tuple struct or a tuple variant, at one of
-        // its positions.
-        CompletionContext::FieldName => {
-            let fields = owner_fields(tree, content, position, type_info, analyzer)?;
-            let (slot, _, field) = positional_slot(tree, content, position, &fields)?;
-            slot.written(slot.resolve(field.type_name.clone(), analyzer)?, analyzer)
-        }
-    }
-}
-
 /// The fields serde accepts in the value at `position`, as
 /// `(serialized_name, field)` pairs: those of the struct `type_info`, or of
 /// the variant of the enum `type_info` the cursor is spelling out. `None` when
@@ -717,9 +687,9 @@ fn value_context(
 }
 
 /// Generate completions for `type_info`, the type owning the fields at
-/// `position`, which `lsp/mod.rs` has already found with [`owners_at`].
+/// `position`, which `lsp/mod.rs` has already found with [`Place::at`].
 ///
-/// [`owners_at`]: super::navigation::owners_at
+/// [`Place::at`]: super::navigation::Place::at
 pub fn generate_completions_for_type(
     tree: &Tree,
     content: &str,

@@ -240,6 +240,10 @@ type that is a newtype struct or a tuple struct is no exception: what its
 value holds resolves as it would in a field declared as the root type, so the
 `host` of `[(host: "a")]` is `Server`'s for a root `Servers(Vec<Server>)`.
 
+A field of an enum's variant is looked up in the variant it is written in and in
+no other, and a variant's name in the enum declared for the value there. A word
+in a comment or a string is only looked up as the name of a registered type.
+
 Go-to-definition is a debug-build feature. A server compiled without
 `debug_assertions` doesn't advertise `definitionProvider` and answers every
 definition request with nothing, even for a `TypeInfo` registered by hand with
