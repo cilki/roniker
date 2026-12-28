@@ -19,6 +19,20 @@ pub fn positional_values<'a>(node: &Node<'a>, content: &str) -> Vec<Node<'a>> {
     }
 }
 
+/// The children of `node` in document order, each with where it is among the
+/// [`positional_values`] of `node`, when it is one of them.
+pub fn positioned_children<'a>(node: &Node<'a>, content: &str) -> Vec<(Node<'a>, Option<usize>)> {
+    let values = positional_values(node, content);
+    let mut values = values.iter().enumerate().peekable();
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .map(|child| {
+            let value = values.next_if(|(_, value)| value.id() == child.id());
+            (child, value.map(|(position, _)| position))
+        })
+        .collect()
+}
+
 /// Whether `node` is a struct value, one with a type of its own that owns the
 /// fields in it. A `Some(..)` is not: the value inside it is the
 /// value of the field the `Some` is written for, and so are the values of a

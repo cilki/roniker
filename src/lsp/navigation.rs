@@ -6,7 +6,7 @@ use super::type_utils::{
     map_entry_types, newtype_payload, normalize_type, position_types, variant_written_fields,
     wrapped_type,
 };
-use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
+use crate::rust_analyzer::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
 use std::borrow::Cow;
 use tower_lsp_server::ls_types::Position;
 use tree_sitter::{Node, Tree};
@@ -27,6 +27,8 @@ pub struct Place<'a> {
     /// place is in, or in none, that of the document's root value. `None` when
     /// it doesn't resolve.
     pub owner: Option<&'a TypeInfo>,
+    /// The variant whose own fields those are, when the owner is an enum.
+    variant: Option<&'a EnumVariant>,
     /// Whether the place is in a struct value at all.
     pub in_struct_value: bool,
     /// The type declared for the value here by the field, the position or the
@@ -42,6 +44,7 @@ impl<'a> Place<'a> {
         Place {
             analyzer,
             owner: root,
+            variant: None,
             in_struct_value: false,
             declared: root.map(|root| Cow::Borrowed(root.name.as_str())),
         }
@@ -54,7 +57,10 @@ impl<'a> Place<'a> {
         let declared = match node.kind() {
             "field" => self.owner.and_then(|owner| {
                 let name = ts_utils::field_name(node, content)?;
-                let field = self.analyzer.field_written_as(owner, name)?;
+                let field = match self.variant {
+                    Some(variant) => variant.field_written_as(name),
+                    None => self.analyzer.field_written_as(owner, name),
+                }?;
                 Some(Cow::Borrowed(field.type_name.as_str()))
             }),
             "map_entry" => self.declared.as_deref().and_then(|declared| {
@@ -96,11 +102,21 @@ impl<'a> Place<'a> {
         if !is_struct_value(child, content) {
             return place;
         }
+        let owner = place.struct_type(child, content);
         Place {
-            owner: place.struct_type(child, content),
+            owner,
+            variant: owner
+                .zip(ts_utils::struct_name(child, content))
+                .and_then(|(owner, name)| owner.find_variant(name)),
             in_struct_value: true,
             ..place
         }
+    }
+
+    /// The type a struct or enum value written here is declared as (see
+    /// [`value_type`]).
+    pub fn value_type(&self) -> Option<&'a TypeInfo> {
+        value_type(self.analyzer, self.declared.as_deref()?)
     }
 
     /// The type owning the fields of the struct value `node`, written here.
@@ -111,22 +127,20 @@ impl<'a> Place<'a> {
         // values in order, so the struct value may be any number of steps
         // inside the root value, `[(host: "a")]` for a `Servers(Vec<Server>)`,
         // and resolves as it would in a field declared as the root type.
-        if !self.in_struct_value && !owner.is_positional() {
-            return Some(owner);
-        }
-        let declared = self
-            .declared
-            .as_deref()
-            .and_then(|declared| value_type(self.analyzer, declared));
+        let is_root = !self.in_struct_value && !owner.is_positional();
         // `Some(a: 1)` names no type: it is the `Option`'s value, as `(a: 1)`
         // would be.
         let name =
             ts_utils::struct_name(node, content).filter(|_| !ts_utils::is_some(node, content));
+        let declared = match is_root {
+            true => Some(owner),
+            false => self.value_type(),
+        };
         let Some(name) = name else {
             return declared;
         };
         let named = declared
-            .filter(|declared| is_written_with(declared, name))
+            .filter(|declared| is_root || is_written_with(declared, name))
             .or_else(|| guess_by_type_name(self.analyzer, owner, name))?;
         // A newtype variant holding a struct is written with that struct's
         // fields in the variant's own parentheses (`unwrap_variant_newtypes`):
@@ -483,7 +497,9 @@ mod tests {
             maybe_choice: Option<(u8, Vec<Cache>)>,
             by_cache: BTreeMap<Cache, LogTarget>,
             both: Both,
+            source: Source,
         }
+        pub enum Source { Local { from: Prod }, Remote { from: Region } }
         pub enum Both { Of(LogTarget, Cache), Held((LogTarget, Cache)) }
         pub enum Step { Run(Prod), Pr(Pair), Opt(Option<Box<Prod>>), Held(Wrapped) }
         pub struct Wrapped(Prod);
@@ -505,7 +521,12 @@ mod tests {
     /// The type owning the fields at the `|` of `document`, a one-line
     /// `Config`.
     fn owner_at(document: &str) -> Option<String> {
-        let mut analyzer = RustAnalyzer::with_root_type("Config");
+        owner_in("Config", document)
+    }
+
+    /// [`owner_at`] for a document whose root value is a `root`.
+    fn owner_in(root: &str, document: &str) -> Option<String> {
+        let mut analyzer = RustAnalyzer::with_root_type(root);
         analyzer.add_source_with_prefix("crate", SOURCE).unwrap();
 
         let cursor = document.find('|').expect("a `|` marks the cursor");
@@ -544,6 +565,31 @@ mod tests {
         ] {
             assert_eq!(owner_at(document).as_deref(), Some(expected), "{document}");
         }
+    }
+
+    /// Two variants may each declare a field of the same name, and the value
+    /// written for one is of the type the variant around it declares. The first
+    /// variant with a field of that name used to answer for all of them.
+    #[test]
+    fn test_field_resolves_in_the_variant_it_is_written_in() {
+        for (document, expected) in [
+            ("Config(source: Local(from: (region: |)))", "crate::Prod"),
+            ("Config(source: Remote(from: (name: |)))", "crate::Region"),
+        ] {
+            assert_eq!(owner_at(document).as_deref(), Some(expected), "{document}");
+        }
+        assert_eq!(
+            owner_in("Source", "Remote(from: (name: |))").as_deref(),
+            Some("crate::Region")
+        );
+    }
+
+    /// The fields in a newtype variant's parentheses are the held struct's in
+    /// the document's root value too, where they resolved to the enum.
+    #[test]
+    fn test_root_newtype_variant_resolves_to_the_struct_it_holds() {
+        assert_eq!(owner_in("Step", "Run(|)").as_deref(), Some("crate::Prod"));
+        assert_eq!(owner_in("Mode", "Prod(|)").as_deref(), Some("crate::Mode"));
     }
 
     /// A value of a tuple variant is written for no field, and is resolved

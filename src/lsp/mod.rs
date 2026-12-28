@@ -1004,19 +1004,8 @@ impl Backend {
                 found.push((name, place.owner.filter(|_| place.in_struct_value)));
             }
 
-            // Both lists are in document order, so each value's position is
-            // found by walking them side by side rather than by a search.
-            let values = tree_sitter_parser::positional_values(&node, content);
-            let mut next_value = 0;
             let first = stack.len();
-            for child in (0..node.child_count()).filter_map(|i| node.child(i)) {
-                let position = values
-                    .get(next_value)
-                    .filter(|value| value.id() == child.id())
-                    .map(|_| {
-                        next_value += 1;
-                        next_value - 1
-                    });
+            for (child, position) in tree_sitter_parser::positioned_children(&node, content) {
                 // No field is inside a leaf.
                 if child.child_count() > 0 {
                     stack.push((child, place.child(&node, &child, content, position)));

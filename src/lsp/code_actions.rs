@@ -1,8 +1,10 @@
+use super::navigation::Place;
+use super::tree_sitter_parser::positioned_children;
 use super::type_utils::ron_identifier;
 use crate::rust_analyzer::{FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
 use std::borrow::Cow;
 use tower_lsp_server::ls_types::*;
-use tree_sitter::Tree;
+use tree_sitter::{Node, Tree};
 
 /// Generate the code actions for `range` of a RON document: the ones for the
 /// root, and the ones for every nested value that `range` touches.
@@ -183,56 +185,49 @@ fn generate_missing_field_actions(
     analyzer: &RustAnalyzer,
     range: Range,
 ) -> Vec<CodeActionOrCommand> {
+    use super::ts_utils;
+
+    let mut actions = Vec::new();
+    let root = tree.root_node();
+    // A root newtype struct is written as the value it holds
+    // (`unwrap_newtypes`) and a root tuple struct as its values in order, with
+    // or without its name. What is in it is offered what a nested value is,
+    // and there is no field of the root's own to add.
+    let at_root = !type_info.is_positional();
+    let value = match at_root {
+        true => root_value(tree),
+        false => ts_utils::find_main_value(tree).filter(|value| !value.is_error()),
+    };
+    let Some(value) = value else {
+        return actions;
+    };
+    if at_root && !matches!(ts_utils::value_kind(&value, content), "struct" | "unit") {
+        return actions;
+    }
+    // The walk is recursive.
+    if ts_utils::exceeds_max_depth(&root) {
+        return actions;
+    }
+
     let walk = NestedWalk {
         content,
         url,
         analyzer,
         span: (
-            super::ts_utils::position_to_byte_offset(content, range.start),
-            super::ts_utils::position_to_byte_offset(content, range.end),
+            ts_utils::position_to_byte_offset(content, range.start),
+            ts_utils::position_to_byte_offset(content, range.end),
         ),
     };
-    let mut actions = Vec::new();
-
-    // A root newtype struct is written as the value it holds
-    // (`unwrap_newtypes`) and a root tuple struct as its values in order, with
-    // or without its name: an array, a map, a tuple, or a value of another
-    // type altogether, none of which is a struct value with the root type's
-    // fields. It is walked as the value of a field declared as the root type
-    // is, and so offered what a nested value is.
-    if type_info.is_positional() {
-        if let Some(value) = super::ts_utils::find_main_value(tree) {
-            walk.walk_value(&value, &type_info.name, "", MAX_NESTING, &mut actions);
-        }
-        return actions;
-    }
-
-    let Some(root) = root_struct_node(tree, content) else {
-        return Vec::new();
-    };
-    // The root is compared against the document's type the way every nested
-    // value is compared against the type its field declares; it is just not
-    // behind a field, so nothing resolves the type first and nothing names it.
-    let Some(target) = walk.target(type_info, &root, "") else {
-        return Vec::new();
-    };
-
-    if target.is_positional() {
-        walk.walk_positions(&root, &target, MAX_NESTING, &mut actions);
-        return actions;
-    }
-    walk.offer_missing_fields(&root, &target, true, &mut actions);
-    // The root's children are named by their field alone, not by the variant
-    // the root spells: `server`, not `Prod.server`.
-    walk.walk_struct(&root, &target.fields, "", MAX_NESTING, &mut actions);
+    let place = Place::root(analyzer, Some(type_info)).child(&root, &value, content, None);
+    walk.walk(
+        &value,
+        &place,
+        "",
+        at_root.then_some(type_info),
+        &mut actions,
+    );
     actions
 }
-
-/// How many levels below the root the nested walk descends. The walk is
-/// recursive, and [`super::ts_utils::MAX_TREE_DEPTH`] alone is too generous a
-/// bound to lean on here; nothing a configuration file legitimately contains
-/// comes anywhere near this.
-const MAX_NESTING: usize = 32;
 
 /// The nested walk's immutable context: everything it needs that doesn't change
 /// as it descends.
@@ -268,225 +263,101 @@ impl<'a> NestedWalk<'a> {
         node.start_byte() <= end && start <= node.end_byte()
     }
 
-    /// Visit each named field of `node` — a value expected to contain
-    /// `expected` — and descend into the field's value. `path` names `node`
-    /// itself, and is empty for the document root.
-    fn walk_struct(
-        &self,
-        node: &tree_sitter::Node,
-        expected: &[(String, FieldInfo)],
-        path: &str,
-        depth: usize,
-        actions: &mut Vec<CodeActionOrCommand>,
-    ) {
-        use super::ts_utils;
-
-        if depth == 0 {
-            return;
-        }
-
-        for field_node in ts_utils::struct_fields(node) {
-            if !self.touches(&field_node) {
-                continue;
-            }
-            let Some(field_name) = ts_utils::field_name(&field_node, self.content) else {
-                continue;
-            };
-            let Some(value) = ts_utils::field_value(&field_node) else {
-                continue;
-            };
-            // A field the containing type doesn't have is already reported as
-            // unknown; there is no type to validate its value against.
-            let Some(field) = crate::rust_analyzer::matching_field(expected, field_name) else {
-                continue;
-            };
-
-            let child_path = match path.is_empty() {
-                true => field_name.to_string(),
-                false => format!("{path}.{field_name}"),
-            };
-            self.walk_value(&value, &field.type_name, &child_path, depth - 1, actions);
-        }
-    }
-
-    /// Offer the required fields `value` is missing, then descend into it.
+    /// Offer the required fields missing from `node`, when it is a value with
+    /// named fields, and from every value in it that the range touches.
     ///
-    /// `declared_type` is the type the field holding `value` declares. Array
-    /// elements and the contents of a `Some(...)` are visited as values in their
-    /// own right under the field's declared type, which [`Self::resolve`] sees
-    /// through, so `Vec<T>` and `Option<T>` are walked the same as a plain `T`.
-    fn walk_value(
+    /// `place` is `node`'s own, which says what type it is written for, and
+    /// `path` names it in an action's title. `root` is the document's type for
+    /// its root value, which is offered all of its missing fields as well.
+    fn walk(
         &self,
-        value: &tree_sitter::Node,
-        declared_type: &str,
+        node: &Node,
+        place: &Place<'a>,
         path: &str,
-        depth: usize,
+        root: Option<&TypeInfo>,
         actions: &mut Vec<CodeActionOrCommand>,
     ) {
         use super::ts_utils;
 
-        if depth == 0 {
-            return;
-        }
-
-        let kind = ts_utils::value_kind(value, self.content);
-        if kind == "array" {
-            for (index, element) in ts_utils::array_elements(value, self.content)
-                .iter()
-                .enumerate()
-            {
-                if !self.touches(element) {
-                    continue;
-                }
-                self.walk_value(
-                    element,
-                    declared_type,
-                    &format!("{path}[{index}]"),
-                    depth - 1,
-                    actions,
-                );
-            }
-            return;
-        }
-
-        // Each value of a `HashMap<K, V>` or `BTreeMap<K, V>` is a value of `V`
-        // in its own right, the way each element of a `Vec<T>` is one of `T`,
-        // and each key one of `K`. The validator reports a required field
-        // missing from either, and without this the quick-fix for it never
-        // showed up.
-        if value.kind() == "map" {
-            // The map's own types, through the wrappers the walk carried
-            // `declared_type` through to get here: the `Option` of a
-            // `Some({..})`, or the `Vec` whose elements are maps.
-            let entry_types = super::navigation::map_types(self.analyzer, declared_type);
-            for (key, entry) in ts_utils::map_entries(value) {
-                let key_text = ts_utils::node_text(&key, self.content).unwrap_or("?");
-                if let Some((key_type, _)) = &entry_types
-                    && self.touches(&key)
-                {
-                    self.walk_value(
-                        &key,
-                        key_type,
-                        &format!("{path}[key {key_text}]"),
-                        depth - 1,
-                        actions,
-                    );
-                }
-                if !self.touches(&entry) {
-                    continue;
-                }
-                // Without the map's own types (a map behind a type alias, say),
-                // `value_type` still sees through the declared type to `V`.
-                let entry_type = match &entry_types {
-                    Some((_, entry_type)) => entry_type.as_str(),
-                    None => declared_type,
-                };
-                self.walk_value(
-                    &entry,
-                    entry_type,
-                    &format!("{path}[{key_text}]"),
-                    depth - 1,
-                    actions,
-                );
-            }
-            return;
-        }
-
-        // RON spells an inhabited `Option` as `Some(value)`. The field's type
-        // describes the value inside, not the `Some` wrapper.
-        if let Some(inner) = ts_utils::unwrap_some(value, self.content) {
-            self.walk_value(&inner, declared_type, path, depth - 1, actions);
-            return;
-        }
-
-        // A tuple, a fixed-size array or a tuple struct written without its
-        // name: each element is a value of the type its position declares,
-        // named by that position the way Rust names a tuple's fields
-        // (`pair.1`). The validator reports a required field missing from a
-        // struct written in one, and without this the quick-fix never showed.
-        // So is a `Some(..)` holding several values, which is a tuple's
-        // values written straight into it (`unwrap_variant_newtypes`).
-        let elements = match kind {
-            "tuple" => Some(ts_utils::tuple_elements(value, self.content)),
-            "struct"
-                if ts_utils::is_some(value, self.content)
-                    && ts_utils::struct_fields(value).is_empty() =>
-            {
-                Some(ts_utils::struct_values(value, self.content)).filter(|values| values.len() > 1)
-            }
-            _ => None,
-        };
-        if let Some(elements) = elements {
-            for (index, element) in elements.iter().enumerate() {
-                if !self.touches(element) {
-                    continue;
-                }
-                let Some(element_type) =
-                    super::navigation::position_type(self.analyzer, declared_type, index)
-                else {
-                    continue;
-                };
-                self.walk_value(
-                    element,
-                    &element_type,
-                    &format!("{path}.{index}"),
-                    depth - 1,
-                    actions,
-                );
-            }
-            return;
-        }
-
+        let content = self.content;
+        let kind = ts_utils::value_kind(node, content);
+        let mut path = Cow::Borrowed(path);
+        // Whether the value takes its contents in order rather than by name,
+        // when it is one that declares what it takes.
+        let mut in_order = None;
         // `unit` is the empty unnamed struct `()`: a value whose fields are all
-        // missing, and which has parens of its own to insert them into.
-        // A bare `None`, or any other unit variant, is an `identifier`: it
-        // supplies no fields and has nowhere to insert any.
-        if !matches!(kind, "struct" | "unit") {
-            return;
+        // missing, and which has parens of its own to insert them into. A
+        // `Some(value)` is the `Option`'s, and has no fields of its own.
+        let wraps_value = root.is_none() && ts_utils::unwrap_some(node, content).is_some();
+        if matches!(kind, "struct" | "unit") && !wraps_value {
+            match root
+                .or_else(|| place.value_type())
+                .and_then(|info| self.target(info, node, &path))
+            {
+                Some(target) => {
+                    let positional = target.is_positional();
+                    in_order = Some(positional);
+                    if !positional {
+                        self.offer_missing_fields(node, &target, root.is_some(), actions);
+                    }
+                    // The root's fields are named by themselves alone, not by
+                    // the variant the root spells: `server`, not `Prod.server`.
+                    if positional || root.is_none() {
+                        path = Cow::Owned(target.path);
+                    }
+                }
+                // A tuple's values written straight in a `Some(..)`.
+                None if ts_utils::is_some(node, content) => {}
+                // An unknown field's value or variant, or a type the analyzer
+                // doesn't know: nothing in it can be judged.
+                None => return,
+            }
         }
-        // `Option<Box<Server>>` and `Vec<Server>` resolve to `Server`, matching
-        // how the validator recurses. A type the analyzer doesn't know (a
-        // `HashMap`, say) is nothing to compare against.
-        let Some(info) = super::navigation::value_type(self.analyzer, declared_type) else {
-            return;
-        };
-        let Some(target) = self.target(info, value, path) else {
-            return;
-        };
 
-        if target.is_positional() {
-            self.walk_positions(value, &target, depth - 1, actions);
-            return;
-        }
-        self.offer_missing_fields(value, &target, false, actions);
-        self.walk_struct(value, &target.fields, &target.path, depth - 1, actions);
-    }
-
-    /// Descend into each value written in `node`'s parentheses — a named tuple
-    /// struct (`Wrap(1, Inner(..))`) or a tuple variant's payload
-    /// (`Move(1, (..))`) — as a value of the type its position declares.
-    /// Positions are matched to the declared fields in order, the way the
-    /// validator matches them. A positional value has no field of its own
-    /// that could be missing, so nothing is offered for `node` itself.
-    fn walk_positions(
-        &self,
-        node: &tree_sitter::Node,
-        target: &NestedTarget,
-        depth: usize,
-        actions: &mut Vec<CodeActionOrCommand>,
-    ) {
-        let values = super::ts_utils::struct_values(node, self.content);
-        for (index, (value, (_, field))) in values.iter().zip(target.fields.iter()).enumerate() {
-            if !self.touches(value) {
+        let key = ts_utils::map_entry_halves(node).map(|(key, _)| key);
+        let mut elements = 0..;
+        for (child, position) in positioned_children(node, content) {
+            if !child.is_named() || ts_utils::is_comment(&child) {
                 continue;
             }
-            self.walk_value(
-                value,
-                &field.type_name,
-                &format!("{}.{index}", target.path),
-                depth,
-                actions,
-            );
+            let element = elements.next().filter(|_| kind == "array");
+            // Only a `()` is a value with something to add but no children.
+            let is_leaf = child.child_count() == 0 && child.kind() != "unit";
+            // On a field's name, or on a `Some`, the range is on the value too.
+            let touched = wraps_value || node.kind() == "field" || self.touches(&child);
+            if is_leaf || child.is_missing() || child.is_error() || !touched {
+                continue;
+            }
+            // A field where values in order belong, or the other way around, is
+            // a mismatch of its own, and `ron` reads nothing in it.
+            if in_order.is_some_and(|in_order| in_order == (child.kind() == "field")) {
+                continue;
+            }
+            let child_path = if child.kind() == "field" {
+                let Some(name) = ts_utils::field_name(&child, content) else {
+                    continue;
+                };
+                Cow::Owned(match path.is_empty() {
+                    true => name.to_string(),
+                    false => format!("{path}.{name}"),
+                })
+            } else if node.kind() == "map_entry" {
+                let Some(key) = key else { continue };
+                let text = ts_utils::node_text(&key, content).unwrap_or("?");
+                Cow::Owned(match key.id() == child.id() {
+                    true => format!("{path}[key {text}]"),
+                    false => format!("{path}[{text}]"),
+                })
+            } else if let Some(index) = element {
+                Cow::Owned(format!("{path}[{index}]"))
+            } else if let Some(index) = position {
+                // The way Rust names a tuple's fields: `pair.1`.
+                Cow::Owned(format!("{path}.{index}"))
+            } else {
+                Cow::Borrowed(path.as_ref())
+            };
+            let child_place = place.child(node, &child, content, position);
+            self.walk(&child, &child_place, &child_path, None, actions);
         }
     }
 
@@ -724,32 +595,15 @@ fn insert_type_name_action(
     )
 }
 
-/// The `struct` node holding the document's root value, i.e. the one whose
-/// fields are compared against the root type.
-///
-/// `find_main_value` returns the first named, non-annotation child of the root,
-/// which already includes any `struct` or `ERROR` node. A half-typed document
-/// parses as an `ERROR` with the struct as its *sibling* rather than its child,
-/// so that case looks one level up. A document that is just `()` parses as a
-/// `unit`: an unnamed struct value with no field written, which is where the
-/// fields the root type requires most need adding. `None` when the document's
-/// root value is not a struct at all.
-fn root_struct_node<'a>(tree: &'a Tree, content: &str) -> Option<tree_sitter::Node<'a>> {
+/// The document's root value. A half-typed document parses as an `ERROR` with
+/// the struct as its *sibling* rather than its child, so that case looks one
+/// level up.
+fn root_value(tree: &Tree) -> Option<Node<'_>> {
     use super::ts_utils;
 
     match ts_utils::find_main_value(tree)? {
-        main_value
-            if matches!(
-                ts_utils::value_kind(&main_value, content),
-                "struct" | "unit"
-            ) =>
-        {
-            Some(main_value)
-        }
-        main_value if main_value.kind() == "ERROR" => {
-            ts_utils::child_by_kind(&tree.root_node(), "struct")
-        }
-        _ => None,
+        error if error.kind() == "ERROR" => ts_utils::child_by_kind(&tree.root_node(), "struct"),
+        value => Some(value),
     }
 }
 
@@ -3590,7 +3444,7 @@ mod tests {
 
     /// The edits that insert `fields` into the root struct of `content`.
     fn root_insertions(tree: &Tree, content: &str, fields: &[(&str, &str)]) -> Vec<TextEdit> {
-        let root = root_struct_node(tree, content).expect("expected a root struct");
+        let root = root_value(tree).expect("expected a root struct");
         generate_field_insertions(&root, content, &missing(fields), &RustAnalyzer::new())
             .expect("expected an insertion edit")
     }
