@@ -105,8 +105,13 @@ pub const ARRAY_WRAPPERS: [&str; 6] = [
 /// (`Box<[T]>`, and `Rc<[T]>`/`Arc<[T]>` under its `rc` feature), and reads it
 /// exactly the way it reads a `Vec<T>`: `bs: [1, 2]`, never the `(1, 2)` of a
 /// fixed-size array `[T; N]`, which is no array in this sense.
+///
+/// A `HashSet<T, S>` with a hasher of its own holds `T`s all the same: only the
+/// first type argument says anything about the document.
 pub fn array_element_type(clean: &str) -> Option<&str> {
-    wrapped_type(clean, &ARRAY_WRAPPERS).or_else(|| {
+    let collection = wrapped_type(clean, &ARRAY_WRAPPERS)
+        .and_then(|arguments| split_top_level(arguments, ',').0.first().copied());
+    collection.or_else(|| {
         let inner = clean.strip_prefix('[')?.strip_suffix(']')?;
         // A `;` outside any nested brackets is the length of a `[T; N]`; one
         // inside them belongs to the element, as in a slice of arrays

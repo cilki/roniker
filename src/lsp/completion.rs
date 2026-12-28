@@ -1759,6 +1759,8 @@ mod tests {
         assert_eq!(labels("Ipv6Addr"), vec!["\"::\""]);
         assert_eq!(labels("NonZeroU32"), vec!["1"]);
         assert_eq!(labels("Duration"), vec!["(secs: 0, nanos: 0)"]);
+        #[cfg(unix)]
+        assert_eq!(labels("Option<OsString>"), vec!["Some(Unix([]))", "None"]);
         // roniker's own `Secret` starts out as the plaintext to encrypt, a
         // string whatever the plaintext parses into.
         assert_eq!(labels("Secret<u16>"), vec!["Plaintext(\"\")"]);

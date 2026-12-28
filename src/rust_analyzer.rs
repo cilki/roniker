@@ -102,8 +102,8 @@ pub(crate) enum StdShape {
     Text,
     /// An integer literal, bounded the way the primitive behind it is.
     Integer,
-    /// A struct, whose fields the LSP describes itself since the analyzer has
-    /// no definition of it.
+    /// A struct, or for an `OsString` an enum, which the LSP describes itself
+    /// since the analyzer has no definition of it.
     Record,
     /// roniker's own `Secret<T>`: `Plaintext("...")` or `Encrypted("...")`,
     /// whatever `T` is.
@@ -144,9 +144,7 @@ pub(crate) fn std_type(clean: &str) -> Option<StdType> {
         // The string primitives are [`is_primitive`] too, but they are written
         // exactly like a path is, so this is the one table every check of
         // "is this written as a quoted string" reads.
-        "String" | "str" | "&str" | "PathBuf" | "Path" | "OsString" | "OsStr" => {
-            (StdShape::Text, "\"\"")
-        }
+        "String" | "str" | "&str" | "PathBuf" | "Path" => (StdShape::Text, "\"\""),
         "IpAddr" | "Ipv4Addr" => (StdShape::Text, "\"0.0.0.0\""),
         "Ipv6Addr" => (StdShape::Text, "\"::\""),
         "SocketAddr" | "SocketAddrV4" => (StdShape::Text, "\"0.0.0.0:0\""),
@@ -164,6 +162,16 @@ pub(crate) fn std_type(clean: &str) -> Option<StdType> {
         "SystemTime" => (
             StdShape::Record,
             "(secs_since_epoch: 0, nanos_since_epoch: 0)",
+        ),
+        // Not a string, unlike a path: serde keeps what isn't Unicode by
+        // writing the platform's own units, under a variant naming the
+        // platform. It reads only the variant of the one it runs on.
+        "OsString" | "OsStr" => (
+            StdShape::Record,
+            match cfg!(windows) {
+                true => "Windows([])",
+                false => "Unix([])",
+            },
         ),
         // Not `std`'s but roniker's, and just as absent from the workspace the
         // analyzer reads. The document holds a string whatever `T` the
@@ -1604,6 +1612,7 @@ mod tests {
             ("NonZeroIsize", StdShape::Integer),
             ("Duration", StdShape::Record),
             ("SystemTime", StdShape::Record),
+            ("OsString", StdShape::Record),
         ] {
             assert_eq!(std_type(name).map(|s| s.shape), Some(shape), "{name}");
         }

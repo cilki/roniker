@@ -348,7 +348,7 @@ fn is_written_with(info: &TypeInfo, name: &str) -> bool {
 
 /// The type named `clean`, an already-normalized type name: the one the
 /// analyzer registered, or failing that the standard-library type `ron` reads
-/// as a struct — see [`std_record_type`].
+/// as a struct or an enum — see [`std_record_type`].
 pub fn registered_or_std_record<'a>(
     analyzer: &'a RustAnalyzer,
     clean: &str,
@@ -358,10 +358,10 @@ pub fn registered_or_std_record<'a>(
         .or_else(|| std_record_type(clean))
 }
 
-/// The fields of a standard-library type that `ron` reads as a struct of its
-/// own, `Duration` as `(secs: 0, nanos: 0)` and `SystemTime` as
-/// `(secs_since_epoch: 0, nanos_since_epoch: 0)`, or `None` for any other
-/// name.
+/// The definition of a standard-library type that `ron` reads as a struct of
+/// its own, `Duration` as `(secs: 0, nanos: 0)` and `SystemTime` as
+/// `(secs_since_epoch: 0, nanos_since_epoch: 0)`, or as an enum, `OsString` as
+/// `Unix([104, 105])`, or `None` for any other name.
 ///
 /// Nothing in `std` is ever registered with the analyzer, so a value of either
 /// had no type to resolve to. A cursor inside `timeout: (|)` was completed as
@@ -428,8 +428,34 @@ fn std_record_type(type_name: &str) -> Option<&'static TypeInfo> {
         )
     });
 
+    // serde declares both variants on every platform but refuses the other
+    // one's ("cannot deserialize Windows OS string on Unix"). The server is
+    // part of the application, so it runs where the document is read.
+    static OS_STRING: LazyLock<TypeInfo> = LazyLock::new(|| {
+        let (variant, unit, docs) = match cfg!(windows) {
+            true => ("Windows", "u16", "The string's UTF-16 code units."),
+            false => ("Unix", "u8", "The string's bytes."),
+        };
+        TypeInfo {
+            name: "OsString".to_string(),
+            docs: Some("`std::ffi::OsString`, as serde writes it.".to_string()),
+            kind: TypeKind::Enum(vec![EnumVariant {
+                name: variant.to_string(),
+                fields: vec![FieldInfo {
+                    name: "0".to_string(),
+                    type_name: format!("Vec<{unit}>"),
+                    ..Default::default()
+                }],
+                docs: Some(docs.to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }
+    });
+
     match type_name {
         "Duration" => Some(&DURATION),
+        "OsString" | "OsStr" => Some(&OS_STRING),
         "SystemTime" => Some(&SYSTEM_TIME),
         _ => None,
     }

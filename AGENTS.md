@@ -440,15 +440,20 @@ only ever reads the consumer's own source: nothing in `std` is defined in the
 workspace it is given, so no build script can register a `PathBuf`. These are
 understood by name instead, by the RON spelling serde reads each one from:
 
-- written as a string: `PathBuf`, `Path`, `OsString`, `OsStr`, `IpAddr`,
-  `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, `SocketAddrV4`, `SocketAddrV6`. An
-  address is also held to its type's syntax, the way `ron` parses it:
+- written as a string: `PathBuf`, `Path`, `IpAddr`, `Ipv4Addr`, `Ipv6Addr`,
+  `SocketAddr`, `SocketAddrV4`, `SocketAddrV6`. An address is also held to its
+  type's syntax, the way `ron` parses it:
   `"127.0.0.1"` is an `IpAddr` but not a `SocketAddr`, so it is reported as
   `"127.0.0.1" is not a valid SocketAddr`
 - written as an integer: the `NonZero` family, under both the `NonZeroU32` and
   the `NonZero<u32>` spelling. A `0` in an *unsigned* one is reported as out of
   range, which is what `ron` does with it; a `0` in a signed one is refused by
   `ron` too but is not reported
+- written as an enum: `OsString` and `OsStr`, which are no strings to serde.
+  Each is written `Unix([104, 105])`, the string's bytes, by a server built for
+  Unix, and `Windows([104, 105])`, its UTF-16 code units, by one built for
+  Windows. Each platform refuses the other's variant, which is reported as an
+  `unknown-variant`
 - written as a struct of their own: `Duration` as `(secs: 0, nanos: 0)` and
   `SystemTime` as `(secs_since_epoch: 0, nanos_since_epoch: 0)`. Each
   is treated as a struct of the consumer's own with those two required fields

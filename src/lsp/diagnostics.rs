@@ -834,8 +834,8 @@ fn validate_nested_value<'a>(
             None
         }
     } else if let Some(nested_type_info) = registered_or_std_record(analyzer, clean) {
-        // A plain struct/enum the workspace defines, or a `Duration` or
-        // `SystemTime` — validate the node directly. Asked before the
+        // A plain struct/enum the workspace defines, or a `Duration`, a
+        // `SystemTime` or an `OsString` — validate the node directly. Asked before the
         // standard-library table below, so a configuration crate that defines
         // a `Path` of its own is validated against its own definition rather
         // than being mistaken for std's.
@@ -1831,7 +1831,7 @@ fn from_str_accepts(target: &str, s: &str) -> Option<bool> {
         ($($name:literal $(| $alias:literal)* => $ty:ty),* $(,)?) => {
             match target {
                 $($name $(| $alias)* => Some(s.parse::<$ty>().is_ok()),)*
-                // `String`, `PathBuf`, `OsString`: any string at all.
+                // `String`, `PathBuf`: any string at all.
                 _ => std_type(target)
                     .filter(|std| std.shape == StdShape::Text)
                     .map(|_| true),
@@ -1858,7 +1858,7 @@ fn from_str_accepts(target: &str, s: &str) -> Option<bool> {
         "NonZeroIsize" | "NonZero<isize>" => NonZeroIsize,
         "IpAddr" => IpAddr, "Ipv4Addr" => Ipv4Addr, "Ipv6Addr" => Ipv6Addr,
         "SocketAddr" => SocketAddr, "SocketAddrV4" => SocketAddrV4,
-        "SocketAddrV6" => SocketAddrV6,
+        "SocketAddrV6" => SocketAddrV6, "OsString" => std::ffi::OsString,
     }
 }
 
@@ -2938,6 +2938,7 @@ mod tests {
             ("HashSet<u8>", "(1, 2)", "written as an array, not a tuple"),
             ("BTreeSet<u8>", "(1, 2)", "written as an array, not a tuple"),
             ("Option<HashSet<u8>>", "Some([256])", "out of range for u8"),
+            ("HashSet<u8, RandomState>", "[256]", "out of range for u8"),
             (
                 "HashSet<(u8, bool)>",
                 "[(1, 2)]",
@@ -2958,6 +2959,8 @@ mod tests {
             ("HashSet<u16>", "[1, 2, 1]"),
             ("BTreeSet<String>", r#"["a", r"b"]"#),
             ("HashSet<(u8, bool)>", "[(1, true)]"),
+            // A hasher is no part of what is written.
+            ("HashSet<u8, BuildHasherDefault<FxHasher>>", "[1, 2]"),
         ] {
             assert_eq!(
                 numeric_errors(type_name, literal),
@@ -3174,6 +3177,50 @@ mod tests {
             assert!(
                 errors.is_empty(),
                 "{literal} is a valid {type_name}, got {errors:?}"
+            );
+        }
+    }
+
+    /// serde writes an `OsString` as an enum naming the platform it holds the
+    /// units of, not as a string: `ron` refuses `"a"` for one. The server had
+    /// it the other way round, on the string `ron` refuses and on the variant
+    /// it reads alike.
+    #[cfg(unix)]
+    #[test]
+    fn test_os_string_is_checked_as_the_enum_serde_writes() {
+        for (type_name, literal) in [
+            ("OsString", "Unix([104, 105])"),
+            ("std::ffi::OsString", "Unix([])"),
+            ("Option<OsString>", "Some(Unix([104]))"),
+            ("Option<OsString>", "Unix([104])"),
+            ("Box<OsStr>", "Unix([104])"),
+            ("Vec<OsString>", "[Unix([104]), Unix([])]"),
+            // Its `FromStr` still takes any string.
+            ("Secret<OsString>", r#"Plaintext("hi")"#),
+        ] {
+            assert_eq!(
+                numeric_errors(type_name, literal),
+                Vec::<String>::new(),
+                "{literal} in {type_name}"
+            );
+        }
+
+        for (type_name, literal, expected) in [
+            ("OsString", r#""hi""#, "expected OsString, got string"),
+            ("Box<OsStr>", r#""hi""#, "expected OsString, got string"),
+            (
+                "Vec<OsString>",
+                r#"["hi"]"#,
+                "expected OsString, got string",
+            ),
+            ("OsString", "Windows([104])", "Unknown variant 'Windows'"),
+            ("OsString", "Unix([256])", "256 is out of range for u8"),
+            ("OsString", r#"Unix("hi")"#, "expected Vec<u8>, got string"),
+        ] {
+            let errors = numeric_errors(type_name, literal);
+            assert!(
+                errors.len() == 1 && errors[0].contains(expected),
+                "{literal} in {type_name} should report {expected:?}, got {errors:?}"
             );
         }
     }
