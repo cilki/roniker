@@ -171,13 +171,8 @@ fn broken_by(rule: &Rule, node: &Node, content: &str, declared: &str) -> Option<
                 "f64" => out_of_float_range::<f64>(text, min, max)?,
                 _ => {
                     integer_bounds(declared)?;
-                    let ron::Value::Number(number) = crate::ron_options().from_str(text).ok()?
-                    else {
-                        return None;
-                    };
-                    let value = IntegerValue::of(&number)?;
                     outside(
-                        value,
+                        IntegerValue::parse(text)?,
                         min.and_then(IntegerValue::parse),
                         max.and_then(IntegerValue::parse),
                     )
