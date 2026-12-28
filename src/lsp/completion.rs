@@ -55,12 +55,23 @@ impl ValueSlot {
 
     /// The type declared for the value the steps start from, given
     /// `type_info`, the type owning the fields there — which for the root
-    /// value is its own.
-    fn declared<'a>(&self, type_info: &'a TypeInfo, analyzer: &'a RustAnalyzer) -> Option<&'a str> {
-        match &self.field {
-            Some(field) => Some(&analyzer.field_written_as(type_info, field)?.type_name),
-            None => Some(&type_info.name),
-        }
+    /// value is its own — and `variant`, the one of its variants they are
+    /// written in. Another variant may declare a field of the same name as
+    /// something else.
+    fn declared<'a>(
+        &self,
+        type_info: &'a TypeInfo,
+        variant: Option<&'a EnumVariant>,
+        analyzer: &'a RustAnalyzer,
+    ) -> Option<&'a str> {
+        let Some(name) = &self.field else {
+            return Some(&type_info.name);
+        };
+        let field = match variant {
+            Some(variant) => variant.field_written_as(name),
+            None => analyzer.field_written_as(type_info, name),
+        };
+        Some(&field?.type_name)
     }
 
     /// The type of the value at the cursor, given the type the field is
@@ -700,8 +711,13 @@ pub fn generate_completions_for_type(
     // The type of the value being completed: the declared type of the field it
     // is written for, found under the name serde reads it by, followed down
     // through the containers the cursor is inside of.
-    let field_type =
-        |slot: ValueSlot| slot.resolve(slot.declared(type_info, analyzer)?.to_string(), analyzer);
+    let variant = tree_sitter_parser::find_current_variant_node(tree, content, position)
+        .and_then(|node| super::ts_utils::struct_name(&node, content))
+        .and_then(|name| type_info.find_variant(name));
+    let field_type = |slot: ValueSlot| {
+        let declared = slot.declared(type_info, variant, analyzer)?;
+        slot.resolve(declared.to_string(), analyzer)
+    };
 
     // Outside the root value's parentheses there are no fields to name: before
     // them is where the root value itself is written, and after them nothing
@@ -2411,6 +2427,57 @@ mod tests {
             .into_iter()
             .map(|item| item.label)
             .collect()
+    }
+
+    /// Two variants may each declare a field of the same name as something
+    /// else. The value used to be completed as whichever variant came first
+    /// declares it, so the `mode: |` of a `Wait` was offered `Idle`'s `0`.
+    #[test]
+    fn test_value_completed_by_the_variant_it_is_written_in() {
+        let (_, mut analyzer) = nested_fixture();
+        let variant = |name: &str, fields: &[(&str, &str)]| EnumVariant {
+            name: name.to_string(),
+            fields: fields
+                .iter()
+                .map(|(name, type_name)| FieldInfo {
+                    name: name.to_string(),
+                    type_name: type_name.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let op = TypeInfo {
+            name: "Op".to_string(),
+            kind: TypeKind::Enum(vec![
+                variant("Idle", &[("mode", "u8"), ("modes", "bool")]),
+                variant(
+                    "Wait",
+                    &[("mode", "ServerMode"), ("modes", "Vec<ServerMode>")],
+                ),
+            ]),
+            ..Default::default()
+        };
+        analyzer.add_type(op.clone());
+
+        let modes = vec!["Development", "Production"];
+        for (marked, expected) in [
+            ("Idle(mode: |)", vec!["0"]),
+            ("Wait(mode: |)", modes.clone()),
+            ("Wait(mode: P|)", modes.clone()),
+            ("Wait(mode: |, modes: [])", modes.clone()),
+            ("Wait(modes: [|])", modes),
+            ("Idle(modes: |)", vec!["true", "false"]),
+        ] {
+            let offset = marked.find('|').unwrap();
+            let content = marked.replace('|', "");
+            let position = Position::new(0, offset as u32);
+            assert_eq!(
+                labels_at(&content, position, &op, &analyzer),
+                expected,
+                "at the `|` of {marked}"
+            );
+        }
     }
 
     #[test]
