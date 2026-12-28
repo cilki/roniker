@@ -449,15 +449,11 @@ impl LanguageServer for Backend {
             (content, position) = (Cow::Owned(filled), moved);
         }
 
-        let Some(type_info) = self.resolve_completion_owner_at(root, &content, &tree, position)
-        else {
-            return Ok(None);
-        };
         let completions = completion::generate_completions_for_type(
             &tree,
             &content,
             position,
-            type_info,
+            root,
             &self.rust_analyzer,
         );
         Ok(Some(CompletionResponse::Array(
@@ -879,34 +875,6 @@ impl Backend {
                 Some(variant) => Some(Symbol::Variant { owner, variant }),
                 None => (owner.written_name() == word).then_some(Symbol::Type(owner)),
             })
-    }
-
-    /// The type a completion at `position` is answered from: the one owning
-    /// the fields there, `root` navigated through the nested type contexts
-    /// around the position — except on the name of a struct value, `Serv|erConfig(..)`. What is
-    /// completed there is the value's name, which the type the value sits in
-    /// decides; the value's own type only has field names to offer, and none
-    /// of them is the field being completed, so every type in the workspace
-    /// used to be offered instead, an enum field's variants among them never.
-    fn resolve_completion_owner_at<'a>(
-        &'a self,
-        root: &'a rust_analyzer::TypeInfo,
-        content: &str,
-        tree: &tree_sitter::Tree,
-        position: Position,
-    ) -> Option<&'a rust_analyzer::TypeInfo> {
-        let Some(node) = ts_utils::node_at_position(tree, content, position) else {
-            return Some(root);
-        };
-        let cursor = ts_utils::position_to_byte_offset(content, position);
-        let node = ts_utils::innermost_of_kind(tree, node, "struct")
-            .filter(|value| {
-                tree_sitter_parser::is_struct_value(value, content)
-                    && tree_sitter_parser::cursor_on_struct_name(value, cursor)
-            })
-            .and_then(|value| value.parent())
-            .unwrap_or(node);
-        navigation::Place::at(&self.rust_analyzer, Some(root), tree, &node, content).owner
     }
 
     /// Every field in the document whose name is spelled `field_name`, as
@@ -3513,6 +3481,12 @@ mod tests {
         assert_eq!(word, Some("x"));
     }
 
+    /// The field names of the document's root value, read off its tree.
+    fn root_field_names(doc: &Document) -> std::collections::HashSet<&str> {
+        let value = ts_utils::find_main_value(&doc.tree).unwrap();
+        ts_utils::struct_field_names(&value, &doc.content)
+    }
+
     #[test]
     fn test_incremental_change_mid_document() {
         let mut doc = Document::new("User(\n    id: 1,\n    name: \"Bob\",\n)".to_string());
@@ -3530,8 +3504,7 @@ mod tests {
         let tree = &doc.tree;
         let name = field_name_node_at(tree, &doc.content, Position::new(2, 6)).unwrap();
         assert_eq!(ts_utils::node_text(&name, &doc.content), Some("name"));
-        let fields =
-            tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
+        let fields = root_field_names(&doc);
         assert!(fields.contains("id"));
         assert!(fields.contains("name"));
     }
@@ -3559,12 +3532,11 @@ mod tests {
         assert_eq!(doc.content, "User(name: \"🚀\", id: 2)");
 
         // The reused tree must still agree with the content.
-        let tree = &doc.tree;
-        let fields =
-            tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
+        let fields = root_field_names(&doc);
         assert!(fields.contains("name"), "got {fields:?}");
         assert!(fields.contains("id"), "got {fields:?}");
-        let name = field_name_node_at(tree, &doc.content, Position::new(0, column - 3)).unwrap();
+        let name =
+            field_name_node_at(&doc.tree, &doc.content, Position::new(0, column - 3)).unwrap();
         assert_eq!(ts_utils::node_text(&name, &doc.content), Some("id"));
     }
 
@@ -3593,9 +3565,7 @@ mod tests {
             text: ", name: \"X\"".to_string(),
         });
         assert_eq!(doc.content, "User(id: 1, name: \"X\")");
-        let tree = &doc.tree;
-        let fields =
-            tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
+        let fields = root_field_names(&doc);
         assert!(fields.contains("name"));
 
         // A change without a range replaces the whole document
@@ -3605,9 +3575,7 @@ mod tests {
             text: "Post(title: \"hi\")".to_string(),
         });
         assert_eq!(doc.content, "Post(title: \"hi\")");
-        let tree = &doc.tree;
-        let fields =
-            tree_sitter_parser::extract_fields_from_ron(tree, &doc.content, Position::new(0, 0));
+        let fields = root_field_names(&doc);
         assert_eq!(fields, std::collections::HashSet::from(["title"]));
     }
 

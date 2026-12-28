@@ -1006,7 +1006,7 @@ they are tabbed to, and each of them is completed from the type its position
 declares — in a tuple, a fixed-size array, a tuple struct or a tuple variant.
 
 Nothing is offered inside a comment or a string, so typing `// port: 80` or
-`"a, b"` doesn't pop up suggestions.
+`"a, b"` doesn't pop up suggestions, nor inside the `#![enable(..)]` header.
 
 The tab stops above are snippet syntax, which only a client that declares
 `snippetSupport` in `initialize` is sent. Any other client gets the same text
