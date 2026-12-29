@@ -11,18 +11,23 @@ use anyhow::{Context, Result};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use syn::ext::IdentExt;
+use syn::visit_mut::VisitMut;
 use syn::{Attribute, Fields, Item};
 
 impl RustAnalyzer {
     /// Add a Rust source file to the analyzer.
     ///
     /// Parses the file and extracts all type definitions (structs, enums, type aliases).
-    /// The module path is inferred from the file path by treating the first
-    /// `src` component as the crate root (e.g., `src/models/user.rs` ->
-    /// `crate::models::user`). A path with no `src` component gets no prefix at
-    /// all, and its types are registered under their bare names.
+    /// The module path is inferred from the file path, below the `src` directory
+    /// of the package the file is in (e.g., `src/models/user.rs` ->
+    /// `crate::models::user`). A file of another package than the one whose
+    /// build script is running is registered under that package's crate name
+    /// (`shared_types::models::user`). Without a `Cargo.toml` next to any `src`
+    /// above the file, the first `src` component is taken for the crate root,
+    /// and a path with no `src` component gets no prefix at all: its types are
+    /// registered under their bare names.
     ///
     /// In a debug build `file_path` is also recorded on every type extracted
     /// from it and is what go-to-definition resolves to, so pass an absolute
@@ -59,10 +64,34 @@ impl RustAnalyzer {
     /// * `Ok(usize)` - Number of types extracted from the source
     /// * `Err` - If the source cannot be parsed
     pub fn add_source(&mut self, file_path: &Path, source: &str) -> Result<usize> {
-        let syntax_tree = syn::parse_file(source).with_context(|| {
+        let building = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+        self.add_source_built_by(file_path, source, building.as_deref())
+    }
+
+    /// [`RustAnalyzer::add_source`], run by the build script of the package in
+    /// `building`.
+    fn add_source_built_by(
+        &mut self,
+        file_path: &Path,
+        source: &str,
+        building: Option<&Path>,
+    ) -> Result<usize> {
+        let mut syntax_tree = syn::parse_file(source).with_context(|| {
             format!("Failed to parse Rust source from: {}", file_path.display())
         })?;
-        let module_prefix = file_path_to_module_path(file_path);
+        let module_prefix = match Package::of(file_path) {
+            Some(package) if package.is_in(building) => {
+                self.imports.library = Some(package.library);
+                module_path("crate", package.below_src)
+            }
+            Some(package) => {
+                // `crate` is this package in its own source, and the one being
+                // built everywhere else.
+                NameCrate(&package.library).visit_file_mut(&mut syntax_tree);
+                module_path(&package.library, package.below_src)
+            }
+            None => file_path_to_module_path(file_path),
+        };
         Ok(self.add_items(
             &syntax_tree.items,
             &module_prefix,
@@ -379,23 +408,99 @@ fn cfg_holds(predicate: &CfgPredicate, vars: &HashMap<String, String>) -> bool {
     }
 }
 
-/// Convert a file path to a module path
+/// The Cargo package a source file is in.
+struct Package<'a> {
+    manifest: PathBuf,
+    /// The name its library goes by in the source of other crates, and in that
+    /// of its own binaries.
+    library: String,
+    /// The file's path from the package's `src` directory.
+    below_src: &'a Path,
+}
+
+impl<'a> Package<'a> {
+    /// The package whose `src` directory holds `file_path`: the nearest `src`
+    /// above it with a package's `Cargo.toml` next to it.
+    fn of(file_path: &'a Path) -> Option<Self> {
+        file_path
+            .ancestors()
+            .skip(1)
+            .filter(|dir| dir.file_name().is_some_and(|name| name == "src"))
+            .find_map(|src| {
+                let manifest = src.parent()?.join("Cargo.toml");
+                Some(Self {
+                    library: library_name(&fs::read_to_string(&manifest).ok()?)?,
+                    below_src: file_path.strip_prefix(src).ok()?,
+                    manifest,
+                })
+            })
+    }
+
+    /// Whether this is the package in the directory `building`. Every package
+    /// is, when nothing says which one is being built.
+    fn is_in(&self, building: Option<&Path>) -> bool {
+        building.is_none_or(|dir| {
+            fs::canonicalize(&self.manifest).ok() == fs::canonicalize(dir.join("Cargo.toml")).ok()
+        })
+    }
+}
+
+/// The crate name of the library of the package `manifest` describes: the one
+/// `[lib]` gives it, or else the package's, with its hyphens made underscores.
+/// `None` for a workspace's manifest, which describes no package.
+fn library_name(manifest: &str) -> Option<String> {
+    let mut table = "";
+    let (mut package, mut lib) = (None, None);
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            table = line.split('#').next().unwrap_or(line).trim();
+        } else if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "name"
+        {
+            let name = value.trim().split(['"', '\'']).nth(1);
+            match table {
+                "[package]" => package = name,
+                "[lib]" => lib = name,
+                _ => {}
+            }
+        }
+    }
+    package.map(|package| lib.unwrap_or(package).replace('-', "_"))
+}
+
+/// Writes the crate name it holds wherever a path or a `use` says `crate`.
+struct NameCrate<'a>(&'a str);
+
+impl VisitMut for NameCrate<'_> {
+    fn visit_ident_mut(&mut self, ident: &mut syn::Ident) {
+        if ident == "crate" {
+            *ident = syn::Ident::new(self.0, ident.span());
+        }
+    }
+}
+
+/// Convert the path of a file in no known package to a module path, taking its
+/// first `src` component for the crate root.
 ///
 /// Example: `"src/models/user.rs"` -> `"crate::models::user"`
 fn file_path_to_module_path(file_path: &Path) -> String {
-    let components: Vec<&str> = file_path
+    let mut components = file_path.components();
+    if !components.any(|c| c.as_os_str() == "src") {
+        return String::new();
+    }
+    module_path("crate", components.as_path())
+}
+
+/// The path of the module in the file `below_src`, relative to the `src`
+/// directory of the crate named `root`.
+fn module_path(root: &str, below_src: &Path) -> String {
+    let mut parts: Vec<&str> = below_src
         .components()
         .filter_map(|c| match c {
             Component::Normal(os) => os.to_str(),
             _ => None,
         })
         .collect();
-
-    let Some(src_index) = components.iter().position(|c| *c == "src") else {
-        return String::new();
-    };
-
-    let mut parts = components[src_index + 1..].to_vec();
     if let Some(last) = parts.last_mut() {
         *last = last.strip_suffix(".rs").unwrap_or(last);
         if matches!(*last, "lib" | "main" | "mod") {
@@ -403,7 +508,7 @@ fn file_path_to_module_path(file_path: &Path) -> String {
         }
     }
 
-    std::iter::once("crate")
+    std::iter::once(root)
         .chain(parts)
         .collect::<Vec<_>>()
         .join("::")
@@ -667,6 +772,11 @@ struct ModuleNames {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Imports {
     modules: HashMap<String, ModuleImports>,
+    /// The name of the library of the package being built. Its types are
+    /// registered under `crate`, which is what the library calls itself, but a
+    /// `main.rs` next to its `lib.rs` is a crate of its own and names them
+    /// `my_app::config::Server`.
+    library: Option<String>,
     /// The value, in decimal, of every constant declared as an integer
     /// literal, by its path. An array's length is part of how a document
     /// writes it, and `[u16; CHANNELS]` names it no less than `[u16; 4]`.
@@ -785,6 +895,12 @@ impl Imports {
         }
         if visited.len() == MAX_FOLLOWED_PATHS || !visited.insert(path.to_string()) {
             return None;
+        }
+        if let Some(library) = &self.library
+            && let Some(rest) = path.strip_prefix(library.as_str())
+            && rest.starts_with("::")
+        {
+            return self.follow(&format!("crate{rest}"), known, visited);
         }
         for (end, separator) in path.match_indices("::") {
             let Some(imports) = self.modules.get(&path[..end]) else {
@@ -941,7 +1057,6 @@ impl<'a> Scope<'a> {
     /// A raw identifier is spelled without its `r#`, which is how the type it
     /// names was registered: `r#type::r#Kind` is `type::Kind`.
     fn type_name(mut self, ty: &syn::Type) -> String {
-        use syn::visit_mut::VisitMut;
         struct Unraw;
         impl VisitMut for Unraw {
             fn visit_ident_mut(&mut self, ident: &mut syn::Ident) {
@@ -1029,7 +1144,7 @@ impl<'a> Scope<'a> {
     }
 }
 
-impl syn::visit_mut::VisitMut for Scope<'_> {
+impl VisitMut for Scope<'_> {
     /// `(u8)` is `u8`, and not the tuple its parentheses make it look like.
     fn visit_type_mut(&mut self, node: &mut syn::Type) {
         while let syn::Type::Paren(paren) = node {
@@ -2111,6 +2226,105 @@ mod tests {
                 "module path for {path}"
             );
         }
+    }
+
+    /// The library a package's manifest declares, by the name Rust source uses.
+    #[test]
+    fn test_library_name() {
+        for (manifest, expected) in [
+            ("[package]\nname = \"my-app\" # hyphenated", Some("my_app")),
+            (
+                "[lib]\nname = 'core'\n[package] # late\nname=\"my-app\"",
+                Some("core"),
+            ),
+            (
+                "[package]\nname = \"app\"\n[[bin]]\nname = \"tool\"",
+                Some("app"),
+            ),
+            ("[workspace]\nmembers = [\"app\"]", None),
+        ] {
+            assert_eq!(library_name(manifest).as_deref(), expected, "{manifest}");
+        }
+    }
+
+    /// A type is named through its crate's name from every crate but its own:
+    /// from the `main.rs` next to the `lib.rs` declaring it, and from another
+    /// member of the workspace. The workspace is below a directory named `src`,
+    /// which is no part of any module path, and both packages declare an
+    /// `Options`.
+    #[test]
+    fn test_types_named_through_a_crate_name() {
+        let root = std::env::temp_dir().join(format!("roniker-crates-{}/src", std::process::id()));
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"shared\"]"),
+            ("app/Cargo.toml", "[package]\nname = \"my-app\""),
+            ("shared/Cargo.toml", "[package]\nname = \"shared-types\""),
+            (
+                "app/src/main.rs",
+                "use my_app::{config::Server, LEN}; use shared_types::{net, Options, Tls as Cert};
+                 pub struct Configuration {
+                     a: Server, b: my_app::config::Options, c: [u8; LEN], d: Options,
+                     e: Vec<net::Mode>, f: Cert, g: my_app::Missing, h: other::Options,
+                 }",
+            ),
+            (
+                "app/src/lib.rs",
+                "pub mod config; pub const LEN: usize = 3;",
+            ),
+            (
+                "app/src/config.rs",
+                "pub struct Server { o: crate::config::Options } pub struct Options;",
+            ),
+            (
+                "shared/src/lib.rs",
+                "pub mod net; pub use crate::net::Tls; pub struct Options { t: crate::Tls }",
+            ),
+            (
+                "shared/src/net/mod.rs",
+                "pub struct Tls { o: super::Options } pub enum Mode { Fast }",
+            ),
+        ];
+        for (path, content) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+
+        let sources = files.iter().filter(|(path, _)| path.ends_with(".rs"));
+        for sources in [
+            sources.clone().collect::<Vec<_>>(),
+            sources.rev().collect::<Vec<_>>(),
+        ] {
+            let mut analyzer = RustAnalyzer::with_root_type("my_app::Configuration");
+            for (path, source) in sources {
+                analyzer
+                    .add_source_built_by(&root.join(path), source, Some(&root.join("app")))
+                    .unwrap();
+            }
+            let types = |name: &str| -> Vec<String> {
+                let info = analyzer.get_type_info(name).expect(name);
+                let fields = info.fields().expect("a struct");
+                fields.iter().map(|f| f.type_name.clone()).collect()
+            };
+            assert_eq!(analyzer.root_type.as_deref(), Some("crate::Configuration"));
+            assert_eq!(
+                types("crate::Configuration"),
+                [
+                    "crate::config::Server",
+                    "crate::config::Options",
+                    "[u8; 3]",
+                    "shared_types::Options",
+                    "Vec<shared_types::net::Mode>",
+                    "shared_types::net::Tls",
+                    "my_app::Missing",
+                    "other::Options",
+                ]
+            );
+            assert_eq!(types("crate::config::Server"), ["crate::config::Options"]);
+            assert_eq!(types("shared_types::Options"), ["shared_types::net::Tls"]);
+            assert_eq!(types("shared_types::net::Tls"), ["shared_types::Options"]);
+        }
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
     /// Because a lookup accepts any `::`-delimited tail of a registered path,

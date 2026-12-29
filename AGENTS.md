@@ -137,27 +137,33 @@ paths and `cargo build --release` drops them; a profile that forces
 path is inferred from `file_path` either way, so type names don't depend on the
 profile.
 
-The type paths come from the file path as well: `add_file` takes the **first**
-path component named `src` as the crate root and builds the module path out of
-what follows it, dropping a trailing `lib.rs`, `main.rs` or `mod.rs` the way
-Rust itself does.
+The type paths come from the file path as well: `add_file` takes the nearest
+`src` directory above the file that has a package's `Cargo.toml` next to it as
+the crate root and builds the module path out of what follows it, dropping a
+trailing `lib.rs`, `main.rs` or `mod.rs` the way Rust itself does.
 
 - `src/config.rs` and `src/config/mod.rs` both register a `Configuration`
   struct as `crate::config::Configuration`.
 - `src/lib.rs` and `src/main.rs` register under `crate::`, so a config type that
   lives next to `fn main` is `crate::Configuration`, not
   `crate::main::Configuration`.
+- A file of another package, a member of the same workspace say, registers its
+  types under that package's crate name, the `[lib]` `name` or else the
+  package's: `../shared/src/net.rs` of a `shared-types` package declares
+  `shared_types::net::Tls`, and a `crate::` in its source is read as
+  `shared_types::`. "Another" is any but the one in `CARGO_MANIFEST_DIR`; where
+  that isn't set, every package is `crate`.
 - A path with no `src` component at all gets no prefix, and its types are
   registered under their bare names (`Configuration`).
 
-And "first component named `src`" is not always the crate's own: the absolute
-path `add_file` requires is equally happy to match a `src` directory *above*
-the crate, so the same `src/config.rs` in a crate at `/home/you/src/app`
-registers `crate::app::src::config::Configuration`.
+A path with no such `Cargo.toml`, which only one made up for `add_source` tends
+to be, has its **first** component named `src` taken for the crate root, so
+`/home/you/src/app/src/config.rs` then registers
+`crate::app::src::config::Configuration`.
 
 None of which a build script has to work out, which is why the README's build
 script asks for `Configuration` and not for a full path: a root type is looked up by any
-`::`-delimited tail of a registered path, so the bare type name finds all four
+`::`-delimited tail of a registered path, so the bare type name finds all
 of those spellings. Spell out as much of the path as it takes to be unambiguous
 — two registered types sharing a final segment resolve to the one whose full
 path sorts first, `crate::a::Options` ahead of `crate::b::Options`, whatever
@@ -178,7 +184,12 @@ field declared `crate::config::ServerConfig` is read as
 one, a chain of them and one of a type outside the crate (`pub use
 std::time::Duration`), for a root type given by its full path, and whatever
 order the files are added in — but the file holding the `use` has to be added
-too, even if it declares no type of its own. Only a name none of this accounts
+too, even if it declares no type of its own. A path that starts
+with a crate's name is read the same way, whether it is a workspace member's
+(`shared_types::Options`) or that of the package's own library, which its
+`main.rs` names `my_app::config::Server` and which is registered as
+`crate::config::Server`; the name a dependency is given in `Cargo.toml` in place
+of its own is not known. Only a name none of this accounts
 for is left as written and looked up by tail like the root type.
 
 A struct, enum, type alias, inline module, field or variant behind a
