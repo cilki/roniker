@@ -731,9 +731,18 @@ own: an `Option<(String, u16)>` is `Some("a", 2)` (or the bare `("a", 2)`),
 and `Some(("a", 2))` is a `type-mismatch` — see
 [RON extensions](#ron-extensions).
 
-An array whose length is a const generic has no arity for the type name to
-fix: it is still written as a tuple, but nothing checks how many elements it
-has. A slice `[T]` is no array in this sense. serde reads one only through a
+An array's length is read from an integer literal in any form (`4`, `0x10`,
+`16usize`) or from a constant declared as one (`const KEY_LEN: usize = 32;`),
+in the same module or in any analyzed file, by its path or through a `use`.
+Hover and the messages show the number: `[u8; KEY_LEN]` is `[u8; 32]`. The
+analyzer does no arithmetic, so any other length (`N * 2`, a constant computed
+from another) has no known arity, and an array of more than 256 elements is
+treated the same way: it is still written as a tuple and each element
+is checked, but not how many there are (and in a `Some(..)` or a newtype
+variant nothing is), and *Add N required fields* fills it in as `()`, to be
+completed by hand.
+
+A slice `[T]` is no array in this sense. serde reads one only through a
 pointer that owns it (`Box<[T]>`), and reads it exactly like a `Vec<T>`, so
 `[1, 2]` is the spelling and every element is checked, while `(1, 2)` is
 reported as written as a tuple.

@@ -175,7 +175,8 @@ pub enum NewtypePayload<'a> {
     /// holds as though it stood anywhere else, `Run(8080)` for a `Run(Port)`.
     Value,
     /// A type whose spelling can't be told: one the analyzer never
-    /// registered, one with a `Deserialize` of its own, a `ron::Value`.
+    /// registered, one with a `Deserialize` of its own, a `ron::Value`, an
+    /// array whose positions [`tuple_element_types`] can't list.
     Unknown,
 }
 
@@ -213,6 +214,10 @@ pub fn newtype_payload<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> Newty
             fields,
             has_default: false,
         };
+    }
+    // As many values as the array is long, which is not known here.
+    if fixed_array(&clean).is_some() {
+        return NewtypePayload::Unknown;
     }
     if let Some(info) = super::navigation::registered_or_std_record(analyzer, &clean) {
         if info.custom_deserialize {
@@ -336,8 +341,9 @@ const MAX_TUPLE_ARITY: usize = 256;
 /// [`array_element_type`]), and `ron` refuses them for either of these.
 ///
 /// `None` for anything else, which includes a slice `[T]` and the composites
-/// with no fixed list of positions to return: an array whose length is a const
-/// generic rather than a literal, and one longer than [`MAX_TUPLE_ARITY`].
+/// with no fixed list of positions to return: an array whose length the
+/// analyzer couldn't tell, and one longer than [`MAX_TUPLE_ARITY`]. Those are
+/// written as a tuple all the same: see [`fixed_array`].
 pub fn tuple_element_types(clean: &str) -> Option<Vec<&str>> {
     if let Some(inner) = clean.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
         // `()` is the unit type: a tuple of no elements at all.
@@ -355,10 +361,21 @@ pub fn tuple_element_types(clean: &str) -> Option<Vec<&str>> {
         );
     }
 
-    let inner = clean.strip_prefix('[').and_then(|r| r.strip_suffix(']'))?;
-    let (element, length) = inner.rsplit_once(';')?;
+    let (element, length) = fixed_array(clean)?;
     match length.parse::<usize>() {
         Ok(length) if length <= MAX_TUPLE_ARITY => Some(vec![element; length]),
+        _ => None,
+    }
+}
+
+/// The element type and the length, as it is spelled, of a fixed-size array:
+/// `("u8", "3")` for `[u8;3]`, and `("u8", "N*2")` for a `[u8;N*2]`, whose
+/// length is only known to the compiler. `None` for anything else, a slice
+/// included.
+pub fn fixed_array(clean: &str) -> Option<(&str, &str)> {
+    let inner = clean.strip_prefix('[')?.strip_suffix(']')?;
+    match split_top_level(inner, ';').0.as_slice() {
+        [element, length] => Some((element, length)),
         _ => None,
     }
 }
@@ -755,6 +772,17 @@ mod tests {
         // Nor one too long to be worth enumerating.
         assert_eq!(tuple_element_types("[u8;257]"), None);
         assert_eq!(tuple_element_types("[u8;256]").map(|e| e.len()), Some(256));
+    }
+
+    /// A fixed-size array is told by its shape, whether or not its length is a
+    /// number.
+    #[test]
+    fn test_fixed_array() {
+        assert_eq!(fixed_array("[u8;3]"), Some(("u8", "3")));
+        assert_eq!(fixed_array("[[u8;2];N*2]"), Some(("[u8;2]", "N*2")));
+        assert_eq!(fixed_array("[[u8;2]]"), None);
+        assert_eq!(fixed_array("[u8]"), None);
+        assert_eq!(fixed_array("(u8,[u8;2])"), None);
     }
 
     /// The sequence types and a slice are written as an array; a fixed-size

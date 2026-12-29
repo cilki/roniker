@@ -4,8 +4,8 @@
 use super::diagnostics::{IntegerValue, codes, error, first_line_range};
 use super::ts_utils;
 use super::type_utils::{
-    MAP_WRAPPERS, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type, is_wrapped_by,
-    normalize_type, tuple_element_types, wrapped_type,
+    MAP_WRAPPERS, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type, fixed_array,
+    is_wrapped_by, normalize_type, wrapped_type,
 };
 use crate::rust_analyzer::{Bound, FieldInfo, LengthMode, Rule, integer_bounds};
 use std::collections::HashSet;
@@ -136,9 +136,7 @@ fn inner_values<'t, 'd>(
     }
     let (elements, element_type) = if let Some(element) = array_element_type(declared) {
         (ts_utils::array_elements(node, content), element)
-    } else if declared.starts_with('[')
-        && let Some(element) = tuple_element_types(declared).and_then(|t| t.first().copied())
-    {
+    } else if let Some((element, _)) = fixed_array(declared) {
         (ts_utils::tuple_elements(node, content), element)
     } else {
         return Vec::new();

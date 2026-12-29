@@ -1,9 +1,9 @@
 use super::navigation::registered_or_std_record;
 use super::rules::{drop_rule_violations, is_rule_violation, rule_violations};
 use super::type_utils::{
-    MAP_WRAPPERS, NewtypePayload, array_element_type, closest_name, is_custom_type, is_wrapped_by,
-    map_entry_types, missing_required_fields, newtype_payload, normalize_type, short_name,
-    single_value_wrapped_type, tuple_element_types,
+    MAP_WRAPPERS, NewtypePayload, array_element_type, closest_name, fixed_array, is_custom_type,
+    is_wrapped_by, map_entry_types, missing_required_fields, newtype_payload, normalize_type,
+    short_name, single_value_wrapped_type, tuple_element_types,
 };
 use crate::rust_analyzer::{
     FieldInfo, IntegerBounds, RustAnalyzer, StdShape, TypeInfo, TypeKind, integer_bounds,
@@ -678,6 +678,15 @@ fn validate_nested_value<'a>(
         // A tuple or a fixed-size array, which RON writes the same way: a
         // parenthesized list of a fixed number of values, each with a type of
         // its own.
+        validate_tuple_value(value_node, content, field_type, &element_types, analyzer)
+    } else if let Some((element_type, _)) = fixed_array(clean) {
+        // An array of a length that isn't known, or too long to list: written
+        // as a tuple like any other, of however many elements there are.
+        let count = match super::ts_utils::value_kind(value_node, content) {
+            "tuple" => super::ts_utils::tuple_elements(value_node, content).len(),
+            _ => 0,
+        };
+        let element_types = vec![element_type; count];
         validate_tuple_value(value_node, content, field_type, &element_types, analyzer)
     } else if let Some((key_type, entry_type)) = map_entry_types(clean) {
         // A `HashMap`/`BTreeMap` written as a map: every key and every value is
@@ -2700,6 +2709,9 @@ mod tests {
             ("Option<(String, u16)>", "None"),
             ("Option<()>", "Some()"),
             ("Box<[u32; 2]>", "(1, 2)"),
+            // The number of elements is only the compiler's to know.
+            ("[u32; N * 2]", "(1, 2, 3)"),
+            ("Option<[u32; N * 2]>", "Some(1, 2, 3)"),
             // A sequence type still takes the bracket spelling.
             ("Vec<u8>", "[1, 2]"),
         ] {
@@ -2728,6 +2740,11 @@ mod tests {
                 r#"["a", 2]"#,
                 "written as a tuple, not an array",
             ),
+            // Nor does it take knowing how many there should be.
+            ("[u32; N * 2]", "[1, 2]", "written as a tuple, not an array"),
+            ("[u32; 300]", "[1, 2]", "written as a tuple, not an array"),
+            ("[u32; N * 2]", r#"(1, "x")"#, "expected u32, got string"),
+            ("[u32; N * 2]", "Pair(1, 2)", "not as Pair(..)"),
             // Arity is the type's to fix, not the value's.
             ("[u32; 3]", "(1, 2)", "expected 3 elements"),
             ("(String, u16)", r#"("a", 2, 3)"#, "expected 2 elements"),

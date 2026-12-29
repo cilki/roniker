@@ -854,6 +854,12 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
         }
         return format!("({})", elements.join(", "));
     }
+    // An array of a length that isn't known, or one nobody writes out: only
+    // the parentheses are certain. `[u8;N*2]()` is not RON, and took every
+    // other field the action adds down with it.
+    if super::type_utils::fixed_array(&clean).is_some() {
+        return "()".to_string();
+    }
 
     // A custom type is spelled by its last path segment: a field declared
     // `config::Server` is written `Server(...)` in RON.
@@ -1076,6 +1082,10 @@ mod tests {
         // way RON spells a type: by its last path segment.
         assert_eq!(default_value("Server"), "Server()");
         assert_eq!(default_value("config::Server"), "Server()");
+
+        // An array that can't be filled in is still written in parentheses.
+        assert_eq!(default_value("[u8; N * 2]"), "()");
+        assert_eq!(default_value("[u8; 300]"), "()");
 
         // A value that takes anything is filled in with the one that says
         // nothing, rather than a `Value()` that `ron` reads as `[]`. A

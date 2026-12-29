@@ -4,8 +4,8 @@
 //! the feature gate lives once on the `mod analyze;` declaration in the parent
 //! rather than being repeated on each item.
 use super::{
-    EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind, declared_fields_mut, is_custom_type,
-    normalize_type_name, replace_paths,
+    EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind, declared_fields_mut,
+    generic_arguments, is_custom_type, normalize_type_name, replace_paths,
 };
 use anyhow::{Context, Result};
 use std::cell::Cell;
@@ -122,7 +122,10 @@ impl RustAnalyzer {
             .map(|alias| alias.split('<').next().unwrap_or(alias).to_string())
             .collect();
         let types = &self.type_cache;
-        let known = |path: &str| types.contains_key(path) || aliases.contains(path);
+        let constants = &self.imports.constants;
+        let known = |path: &str| {
+            types.contains_key(path) || aliases.contains(path) || constants.contains_key(path)
+        };
 
         for (alias, target) in &mut self.type_aliases {
             if let (Some(followed), _) = self.imports.follow_in_type(target, alias, &known) {
@@ -231,6 +234,18 @@ impl RustAnalyzer {
                     ),
                     &Scope::new(module_prefix, None, &names).type_name(&item.ty),
                 ),
+                Item::Const(item) if cfg.keeps(&item.attrs) => {
+                    if let syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Int(value),
+                        ..
+                    }) = &*item.expr
+                    {
+                        self.imports.constants.insert(
+                            qualified_name(module_prefix, &item.ident.unraw().to_string()),
+                            value.base10_digits().to_string(),
+                        );
+                    }
+                }
                 // Recurse into inline modules, extending the module path.
                 Item::Mod(item) if cfg.keeps(&item.attrs) => {
                     if let Some((_, items)) = &item.content {
@@ -629,6 +644,9 @@ struct Scope<'a> {
 #[derive(Default)]
 struct ModuleNames {
     declared: HashSet<String>,
+    /// The constants it declares, apart from `declared` because a `const N`
+    /// of an alias's own hides them.
+    constants: HashSet<String>,
     /// The name each `use` brings in, and the path it names — from the crate
     /// root where it can be spelled from there, as written otherwise.
     imports: HashMap<String, syn::Path>,
@@ -649,6 +667,10 @@ struct ModuleNames {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Imports {
     modules: HashMap<String, ModuleImports>,
+    /// The value, in decimal, of every constant declared as an integer
+    /// literal, by its path. An array's length is part of how a document
+    /// writes it, and `[u16; CHANNELS]` names it no less than `[u16; 4]`.
+    constants: HashMap<String, String>,
     /// The registered types with a field declared as something not known yet,
     /// which a file added later may account for.
     unsettled: HashSet<String>,
@@ -681,6 +703,7 @@ impl Imports {
         // `main.rs` and `lib.rs` are both `crate`, so there may be some already.
         let imports = self.modules.entry(module.to_string()).or_default();
         imports.declared.extend(names.declared.iter().cloned());
+        imports.declared.extend(names.constants.iter().cloned());
         imports.names.extend(
             names
                 .imports
@@ -691,9 +714,10 @@ impl Imports {
     }
 
     /// `type_name`, written in the declaration of `declared_by`, with every
-    /// path in it that leads through an import followed to what it names, or
-    /// `None` when there is none; and whether every path in it is accounted
-    /// for, so that no file added later has anything to say about it.
+    /// path in it that leads through an import followed to what it names and
+    /// every constant replaced by its value, or `None` when there is neither;
+    /// and whether every path in it is accounted for, so that no file added
+    /// later has anything to say about it.
     fn follow_in_type(
         &self,
         type_name: &str,
@@ -703,10 +727,25 @@ impl Imports {
         // A generic of the standard library is told by its name and the `<`
         // after it, which is not part of the path.
         let is_std = |name: &str| !is_custom_type(&normalize_type_name(name));
-        let is_settled = |path: &str| known(path) || is_std(path) || is_std(&format!("{path}<>"));
+        let is_number = |path: &str| path.starts_with(|c: char| c.is_ascii_digit());
+        let is_settled = |path: &str| {
+            known(path) || is_number(path) || is_std(path) || is_std(&format!("{path}<>"))
+        };
         let module = declared_by.rsplit_once("::").map(|(module, _)| module);
+        // The `N` of a `type Bytes<const N: usize> = [u8; N]` is the alias's
+        // own, whatever else goes by that name.
+        let is_parameter = |path: &str| {
+            generic_arguments(declared_by.trim_start_matches(|c| c != '<'))
+                .is_some_and(|(parameters, _)| parameters.iter().any(|p| p == path))
+        };
         let settled = Cell::new(true);
         let followed = replace_paths(type_name, |path, after| {
+            if is_parameter(path) {
+                return None;
+            }
+            if let Some(value) = self.constants.get(path) {
+                return Some((value.clone(), after));
+            }
             if is_settled(path) {
                 return None;
             }
@@ -722,7 +761,10 @@ impl Imports {
             if followed.is_none() {
                 settled.set(false);
             }
-            followed.map(|followed| (followed, after))
+            followed.map(|followed| {
+                let value = self.constants.get(&followed).cloned();
+                (value.unwrap_or(followed), after)
+            })
         });
         (followed, settled.get())
     }
@@ -785,6 +827,10 @@ impl ModuleNames {
                 Item::Enum(item) if cfg.keeps(&item.attrs) => &item.ident,
                 Item::Type(item) if cfg.keeps(&item.attrs) => &item.ident,
                 Item::Mod(item) if cfg.keeps(&item.attrs) => &item.ident,
+                Item::Const(item) if cfg.keeps(&item.attrs) => {
+                    names.constants.insert(item.ident.unraw().to_string());
+                    continue;
+                }
                 _ => continue,
             };
             names.declared.insert(ident.unraw().to_string());
@@ -984,6 +1030,30 @@ impl<'a> Scope<'a> {
 }
 
 impl syn::visit_mut::VisitMut for Scope<'_> {
+    /// `(u8)` is `u8`, and not the tuple its parentheses make it look like.
+    fn visit_type_mut(&mut self, node: &mut syn::Type) {
+        while let syn::Type::Paren(paren) = node {
+            *node = (*paren.elem).clone();
+        }
+        syn::visit_mut::visit_type_mut(self, node);
+    }
+
+    /// An array's length is read back from the type's name in plain decimal:
+    /// `[u8; 0x10]` and `[u8; 16usize]` are both `[u8; 16]`.
+    fn visit_lit_int_mut(&mut self, node: &mut syn::LitInt) {
+        *node = syn::LitInt::new(node.base10_digits(), node.span());
+    }
+
+    /// The constant an array's length names: `[u8; super::KEY_LEN]`.
+    fn visit_expr_path_mut(&mut self, node: &mut syn::ExprPath) {
+        if node.qself.is_none()
+            && node.path.leading_colon.is_none()
+            && let Some(resolved) = self.resolve(&node.path)
+        {
+            node.path = resolved;
+        }
+    }
+
     fn visit_type_path_mut(&mut self, node: &mut syn::TypePath) {
         // `<T as Trait>::Assoc` and `::std::...` are not relative to anything.
         if node.qself.is_none()
@@ -2440,6 +2510,86 @@ mod tests {
                 "Vec<crate::config::net::Options>",
             ]
         );
+    }
+
+    /// An array's length decides how its value is written, so it is read
+    /// however the source spells it: a literal of any form, or a constant
+    /// declared as one, wherever that is and whichever file is added first.
+    #[test]
+    fn test_array_lengths_are_read_as_plain_numbers() {
+        let files = [
+            (
+                "crate::config",
+                r#"
+                use crate::limits::{self, KEY_LEN, SLOTS as COUNT};
+                const LOCAL: usize = 2;
+                const COMPUTED: usize = LOCAL * 2;
+                type Key = [u8; KEY_LEN];
+                type Bytes<const LOCAL: usize> = [u8; LOCAL];
+                pub struct App {
+                    pub hex: [u8; 0x10],
+                    pub suffixed: [u8; 1_0usize],
+                    pub local: Option<[u8; LOCAL]>,
+                    pub imported: [[u8; KEY_LEN]; COUNT],
+                    pub by_module: [u8; limits::SLOTS],
+                    pub by_path: [u8; crate::limits::SLOTS],
+                    pub alias: Key,
+                    pub generic: Bytes<0x3>,
+                    pub computed: [u8; COMPUTED],
+                    pub expression: [u8; LOCAL + 1],
+                    pub parenthesized: Option<(u8)>,
+                }
+                pub mod inner {
+                    use crate::limits::*;
+                    const SLOTS: usize = 1 + 1;
+                    pub enum Mode {
+                        Pins([u8; super::LOCAL]),
+                        Glob([u8; KEY_LEN]),
+                        // Not the `SLOTS` the glob would bring in.
+                        Own([u8; SLOTS]),
+                    }
+                }
+                "#,
+            ),
+            (
+                "crate::limits",
+                "pub const KEY_LEN: usize = 4; pub const SLOTS: usize = 3;",
+            ),
+        ];
+        for order in [[0, 1], [1, 0]] {
+            let mut analyzer = RustAnalyzer::new();
+            for file in order {
+                let (module, source) = files[file];
+                analyzer.add_source_with_prefix(module, source).unwrap();
+            }
+            let declared = |path: &str| -> Vec<String> {
+                let info = analyzer.get_type_info(path).expect(path);
+                info.all_fields().map(|f| f.type_name.clone()).collect()
+            };
+            assert_eq!(
+                declared("crate::config::App"),
+                [
+                    "[u8; 16]",
+                    "[u8; 10]",
+                    "Option<[u8; 2]>",
+                    "[[u8; 4]; 3]",
+                    "[u8; 3]",
+                    "[u8; 3]",
+                    "[u8; 4]",
+                    "[u8; 3]",
+                    // The analyzer reads literals, and does no arithmetic.
+                    "[u8; COMPUTED]",
+                    "[u8; 2 + 1]",
+                    "Option<u8>",
+                ],
+                "added in order {order:?}"
+            );
+            assert_eq!(
+                declared("crate::config::inner::Mode"),
+                ["[u8; 2]", "[u8; 4]", "[u8; SLOTS]"],
+                "added in order {order:?}"
+            );
+        }
     }
 
     /// A type is registered where it is declared and named through whatever
