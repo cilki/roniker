@@ -1240,7 +1240,6 @@ dependencies = [
  "syn 3.0.10",
  "tokio",
  "tower-lsp-server",
- "tower-service",
  "tree-sitter",
 ]
 

@@ -28,7 +28,6 @@ tokio = { version = "1", features = ["full"], optional = true }
 tower-lsp-server = { version = "0.23", optional = true }
 proc-macro2 = { version = "1", features = ["span-locations"], optional = true }
 quote = { version = "1", optional = true }
-tower-service = { version = "0.3", optional = true }
 tree-sitter = { version = "0.25.10", optional = true }
 
 [dev-dependencies]
@@ -56,7 +55,6 @@ analyze = ["dep:syn", "dep:quote", "dep:proc-macro2"]
 lsp = [
   "secrets",
   "dep:tower-lsp-server",
-  "dep:tower-service",
   "dep:tokio",
   "dep:tree-sitter",
   "dep:ron-lsp-tree-sitter",

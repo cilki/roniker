@@ -13,24 +13,13 @@ use crate::rust_analyzer::{self, RustAnalyzer};
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::RwLock;
-use tokio::sync::mpsc;
-use tokio::sync::oneshot;
 use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::*;
 use tower_lsp_server::{Client, LanguageServer, LspService, Server};
-use tower_service::Service;
-
-/// The JSON-RPC message types the server loop deals in, named out of the way of
-/// the `ls_types` glob above.
-type RpcRequest = tower_lsp_server::jsonrpc::Request;
-type RpcResponse = tower_lsp_server::jsonrpc::Response;
 
 #[derive(Clone)]
 pub struct Document {
@@ -980,75 +969,26 @@ pub async fn serve(analyzer: RustAnalyzer, info_diagnostics: bool) {
 /// a `#[tokio::main]` application drops its runtime. Reading on a plain OS
 /// thread leaves the shutdown nothing to join; the thread goes when the process
 /// does.
-fn stdin_stream() -> ThreadedStdin {
-    let (chunks_tx, chunks_rx) = mpsc::channel(4);
+fn stdin_stream() -> DuplexStream {
+    use std::io::Read;
+
+    let (mut chunks, stream) = tokio::io::duplex(8192);
+    let runtime = tokio::runtime::Handle::current();
 
     std::thread::spawn(move || {
-        use std::io::Read;
-
         let mut stdin = std::io::stdin().lock();
-        loop {
-            let mut chunk = vec![0; 8192];
-            match stdin.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(read) => {
-                    chunk.truncate(read);
-                    // The server is gone; so is any reason to keep reading.
-                    if chunks_tx.blocking_send(Ok(chunk)).is_err() {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    let _ = chunks_tx.blocking_send(Err(error));
-                    break;
-                }
+        let mut chunk = [0; 8192];
+        // Dropping `chunks`, at the end of the input or on an error, ends the
+        // stream.
+        while let Ok(read @ 1..) = stdin.read(&mut chunk) {
+            // The server is gone; so is any reason to keep reading.
+            if runtime.block_on(chunks.write_all(&chunk[..read])).is_err() {
+                break;
             }
         }
     });
 
-    ThreadedStdin {
-        chunks: chunks_rx,
-        chunk: Vec::new(),
-        handed_out: 0,
-    }
-}
-
-/// The reading half of [`stdin_stream`]: the chunks that thread sends, handed to
-/// the server loop as an [`AsyncRead`].
-struct ThreadedStdin {
-    chunks: mpsc::Receiver<std::io::Result<Vec<u8>>>,
-    /// The chunk currently being handed out, and how much of it already was.
-    chunk: Vec<u8>,
-    handed_out: usize,
-}
-
-impl AsyncRead for ThreadedStdin {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-
-        if this.handed_out == this.chunk.len() {
-            match this.chunks.poll_recv(cx) {
-                Poll::Ready(Some(Ok(chunk))) => {
-                    this.chunk = chunk;
-                    this.handed_out = 0;
-                }
-                Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(error)),
-                // The reading thread is done, which is end of input.
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        let take = buf.remaining().min(this.chunk.len() - this.handed_out);
-        buf.put_slice(&this.chunk[this.handed_out..this.handed_out + take]);
-        this.handed_out += take;
-
-        Poll::Ready(Ok(()))
-    }
+    stream
 }
 
 /// [`serve`] over an arbitrary pair of streams, so the shutdown handshake can be
@@ -1061,66 +1001,8 @@ where
     let (service, socket) =
         LspService::new(|client| Backend::new(client, analyzer, info_diagnostics));
 
-    let (exited_tx, exited_rx) = oneshot::channel();
-    let service = ExitNotifier {
-        inner: service,
-        exited: Some(exited_tx),
-    };
-
-    // `tower_lsp_server`'s loop only learns that the service has exited when it tries
-    // to dispatch the *next* message, and after `exit` there is no next message:
-    // it parks on the input stream forever. A client that sends `exit` and then
-    // waits for the process to go away — which is what the protocol says `exit`
-    // means — waits until it gives up and kills us. Stop as soon as the
-    // notification has been handled instead.
-    tokio::select! {
-        _ = Server::new(input, output, socket).serve(service) => {}
-        _ = exited_rx => {}
-    }
-}
-
-/// Wraps the LSP service to signal `exited` once the client's `exit`
-/// notification has been handled.
-///
-/// `exit` is answered by `tower_lsp_server`'s own router rather than by [`Backend`],
-/// so this is the only place the request is visible to us.
-struct ExitNotifier<S> {
-    inner: S,
-    exited: Option<oneshot::Sender<()>>,
-}
-
-impl<S> Service<RpcRequest> for ExitNotifier<S>
-where
-    S: Service<RpcRequest, Response = Option<RpcResponse>>,
-    S::Future: Send + 'static,
-    S::Error: Send + 'static,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<S::Response, S::Error>> + Send>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, req: RpcRequest) -> Self::Future {
-        // Claim the sender before handing the request on: `req` is moved into
-        // the inner service, and only one `exit` can be the one that stops us.
-        let exited = if req.method() == "exit" {
-            self.exited.take()
-        } else {
-            None
-        };
-
-        let response = self.inner.call(req);
-        Box::pin(async move {
-            let response = response.await;
-            if let Some(exited) = exited {
-                let _ = exited.send(());
-            }
-            response
-        })
-    }
+    // Returns once `exit` is handled, whether or not the client closes `input`.
+    Server::new(input, output, socket).serve(service).await;
 }
 
 /// Build the Markdown hover shown when the cursor is on an enum variant name,
@@ -1507,45 +1389,6 @@ mod tests {
         );
 
         serving.abort();
-    }
-
-    /// A JSON-RPC frame doesn't arrive in one `read(2)`, so the reader behind
-    /// [`stdin_stream`] has to hand a chunk out across as many `poll_read`s as
-    /// the caller's buffer needs, then go back for the next one. Read a pair of
-    /// chunks two bytes at a time and check nothing is lost or repeated at the
-    /// seam, that the error the thread reports surfaces, and that the thread
-    /// hanging up reads as end of input.
-    #[tokio::test]
-    async fn threaded_stdin_hands_out_chunks_in_order() {
-        use tokio::io::AsyncReadExt;
-
-        let (chunks_tx, chunks_rx) = mpsc::channel(4);
-        chunks_tx.send(Ok(b"Content-Len".to_vec())).await.unwrap();
-        chunks_tx.send(Ok(b"gth: 2".to_vec())).await.unwrap();
-
-        let mut stdin = ThreadedStdin {
-            chunks: chunks_rx,
-            chunk: Vec::new(),
-            handed_out: 0,
-        };
-
-        let mut read = Vec::new();
-        let mut buf = [0u8; 2];
-        for _ in 0.."Content-Length: 2".len().div_ceil(2) {
-            let n = stdin.read(&mut buf).await.unwrap();
-            read.extend_from_slice(&buf[..n]);
-        }
-        assert_eq!(read, b"Content-Length: 2");
-
-        chunks_tx
-            .send(Err(std::io::Error::other("pipe broke")))
-            .await
-            .unwrap();
-        let error = stdin.read(&mut buf).await.unwrap_err();
-        assert_eq!(error.to_string(), "pipe broke");
-
-        drop(chunks_tx);
-        assert_eq!(stdin.read(&mut buf).await.unwrap(), 0);
     }
 
     /// A document names a variant the way serde serializes it, so hover has to
