@@ -21,7 +21,7 @@ use tree_sitter::{Node, Tree};
 /// rather than copied.
 #[derive(Clone)]
 pub struct Place<'a> {
-    analyzer: &'a RustAnalyzer,
+    pub analyzer: &'a RustAnalyzer,
     /// The type owning the fields here: that of the innermost struct value the
     /// place is in, or in none, that of the document's root value. `None` when
     /// it doesn't resolve.

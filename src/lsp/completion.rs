@@ -15,87 +15,96 @@ use tower_lsp_server::ls_types::{
 };
 use tree_sitter::{Node, Tree};
 
-/// What the cursor is positioned to complete. The value contexts carry the field
-/// being given a value, which the tree node under the cursor cannot always be
-/// used to recover: at the end of a value being typed it resolves to the
-/// enclosing struct rather than to the field.
-#[derive(Debug, PartialEq)]
-enum CompletionContext {
-    /// Completing field names (e.g., after comma or opening paren)
-    FieldName,
-    /// Completing a value after a colon, whether none of it is typed yet
-    /// (`mode: |`) or it is a word half typed (`mode: Pr|`): the client
-    /// filters what is offered by that word, so both are offered the same.
-    FieldValue(ValueSlot),
-    /// Completing the name of a value whose parentheses are already written —
-    /// `Serv|erConfig(host: "x")`, `cus|tom(verbosity: 3)` — so only the name
-    /// is inserted, not another pair of them.
-    ValueName(ValueSlot),
-}
-
-/// Where a value being completed sits: the field it is written for, and the
-/// containers between that field's colon and the cursor.
-#[derive(Debug, Clone, PartialEq, Default)]
+/// A value the cursor is at, or where one is about to be written: none of it is
+/// typed yet (`mode: |`), or a word is half typed (`mode: Pr|`), which the
+/// client filters what is offered by, so both are offered the same.
 struct ValueSlot {
-    /// The field whose value it is, or `None` for the document's root value,
-    /// which is written for no field.
-    field: Option<String>,
-    /// The containers the cursor is inside of, outermost first.
-    steps: Vec<ValueStep>,
+    /// The type of the value. Directly in a `Some(..)` it is the whole of what
+    /// the `Option` holds: a struct or a tuple held there is written without
+    /// parentheses of its own, so the cursor may be at a field name or a
+    /// position of it. For the type of a value written there, see
+    /// [`Self::written`].
+    ///
+    /// `None` when nothing declares it: the field is unknown, or a container
+    /// around the cursor is not what its type is written as.
+    declared: Option<String>,
+    /// The last step taken into the containers between the start of the field's
+    /// value and the cursor, if it is inside of any.
+    step: Option<ValueStep>,
+    /// The type of the value whose position this is, after a
+    /// [`ValueStep::TupleElement`].
+    tuple: Option<String>,
+    /// Whether the cursor is on the name of a value whose parentheses are
+    /// already written — `Serv|erConfig(host: "x")`, `cus|tom(verbosity: 3)` —
+    /// so only the name is inserted, not another pair of them.
+    on_name: bool,
 }
 
 impl ValueSlot {
-    fn field(field: impl Into<String>) -> Self {
+    /// The slot `cursor` (a byte offset) is at in `value`, a value declared as
+    /// `declared`, or in the space for one when `value` is `None`: found by
+    /// descending through the containers the cursor is inside of, an array, a
+    /// `Some(...)`, a map, a tuple.
+    fn at(
+        declared: Option<String>,
+        value: Option<Node>,
+        content: &str,
+        cursor: usize,
+        analyzer: &RustAnalyzer,
+    ) -> Self {
+        let mut slot = Self {
+            declared,
+            step: None,
+            tuple: None,
+            on_name: false,
+        };
+        let mut current = value;
+        while let Some(node) = current {
+            let Some((step, inner)) = step_into(&node, content, cursor) else {
+                slot.on_name = tree_sitter_parser::is_struct_value(&node, content)
+                    && tree_sitter_parser::cursor_on_struct_name(&node, cursor);
+                break;
+            };
+            slot = slot.inside(step, analyzer);
+            // A value tree-sitter had to make up (`{"a": }`) has nothing written.
+            current = inner.filter(|node| !node.is_missing());
+        }
+        slot
+    }
+
+    /// The slot one `step` inside the value written in this one.
+    fn inside(self, step: ValueStep, analyzer: &RustAnalyzer) -> Self {
+        // `Some(Some(..))` is the inner `Option`'s own spelling.
+        let nested_option = matches!(step, ValueStep::Some(_))
+            && self
+                .declared
+                .as_deref()
+                .is_some_and(|held| is_option_through_wrappers(&normalize_type(held)));
+        let container = match nested_option {
+            true => self.declared,
+            false => self.written(analyzer),
+        };
         Self {
-            field: Some(field.into()),
-            steps: Vec::new(),
+            declared: container
+                .as_deref()
+                .and_then(|container| step.apply(container, analyzer)),
+            step: Some(step),
+            tuple: container.filter(|_| matches!(step, ValueStep::TupleElement(_))),
+            on_name: false,
         }
     }
 
-    /// The type of the value at the cursor, given the type the field is
-    /// declared as, followed down through [`Self::steps`].
-    ///
-    /// Directly in a `Some(..)` it is the whole of what the `Option` holds: a
-    /// struct or a tuple held there is written without parentheses of its own,
-    /// so the cursor may be at a field name or a position of it. For the type
-    /// of a value already written there, see [`Self::written`].
-    fn resolve(&self, declared: String, analyzer: &RustAnalyzer) -> Option<String> {
-        let mut steps = self.steps.iter().peekable();
-        let mut current = declared;
-        while let Some(step) = steps.next() {
-            current = step.apply(&current, analyzer)?;
-            if let (ValueStep::Some(index), Some(next)) = (step, steps.peek()) {
-                // `Some(Some(..))` is the inner `Option`'s own spelling.
-                let nested_option = matches!(next, ValueStep::Some(_))
-                    && is_option_through_wrappers(&normalize_type(&current));
-                if !nested_option {
-                    current = position_in_some(current, *index, analyzer)?;
-                }
-            }
+    /// The type of the value written out here: in a `Some(1, Fast)`, whose
+    /// values go straight in the `Some` (see [`NewtypePayload`]), that of the
+    /// position it is written in, and otherwise [`Self::declared`].
+    fn written(self, analyzer: &RustAnalyzer) -> Option<String> {
+        let declared = self.declared?;
+        if let Some(ValueStep::Some(index)) = self.step
+            && let NewtypePayload::Tuple { fields, .. } = newtype_payload(&declared, analyzer)
+        {
+            return fields.get(index).map(|field| field.type_name.clone());
         }
-        Some(current)
-    }
-
-    /// The type of the value written out at the cursor, given what
-    /// [`Self::resolve`] made of this slot: in a `Some(1, Fast)`, the type of
-    /// the position it is written in.
-    fn written(&self, resolved: String, analyzer: &RustAnalyzer) -> Option<String> {
-        match self.steps.last() {
-            Some(ValueStep::Some(index)) => position_in_some(resolved, *index, analyzer),
-            _ => Some(resolved),
-        }
-    }
-}
-
-/// The type of the `index`-th value written in the `Some(..)` of an `Option`
-/// of `held`: that of the position when `held` is a tuple, whose values go
-/// straight in the `Some` (see [`NewtypePayload`]), and otherwise `held`.
-fn position_in_some(held: String, index: usize, analyzer: &RustAnalyzer) -> Option<String> {
-    match newtype_payload(&held, analyzer) {
-        NewtypePayload::Tuple { fields, .. } => {
-            fields.get(index).map(|field| field.type_name.clone())
-        }
-        _ => Some(held),
+        Some(declared)
     }
 }
 
@@ -147,116 +156,91 @@ impl ValueStep {
     }
 }
 
-/// Descend from a field's `value` through the containers the cursor (a byte
-/// offset) is inside of: an array, a `Some(...)`, a map. Returns the steps
-/// taken, outermost first, and the value the cursor is on inside the innermost
-/// of them — `None` when it is in the space between values, where a new one is
-/// about to be written.
-fn value_steps<'a>(
-    value: tree_sitter::Node<'a>,
+/// The step into `value` when it is a container that `cursor` (a byte offset)
+/// is inside of: an array, a `Some(...)`, a map, a tuple. With it comes the
+/// value the cursor is on in there — `None` when it is in the space between
+/// values, where a new one is about to be written.
+fn step_into<'a>(
+    value: &Node<'a>,
     content: &str,
     cursor: usize,
-) -> (Vec<ValueStep>, Option<tree_sitter::Node<'a>>) {
+) -> Option<(ValueStep, Option<Node<'a>>)> {
     use super::ts_utils;
 
-    let contains =
-        |node: &tree_sitter::Node| node.start_byte() <= cursor && cursor <= node.end_byte();
-    let mut steps = Vec::new();
-    let mut current = value;
-    loop {
-        let (step, inner) = match ts_utils::value_kind(&current, content) {
-            "array" => (
-                ValueStep::Element,
-                ts_utils::array_elements(&current, content)
-                    .into_iter()
-                    .find(contains),
-            ),
-            // A `Some(..)` holding a tuple's values (`Some(1, |)`) is stepped
-            // into like one holding a single value, at the position the
-            // cursor is at.
-            "struct" if !tree_sitter_parser::is_struct_value(&current, content) => (
-                ValueStep::Some(element_index(&current, cursor)),
-                ts_utils::struct_values(&current, content)
-                    .into_iter()
-                    .find(contains),
-            ),
-            "map" => {
-                // The entry the cursor is in is the last one started before it
-                // with no comma since. Its span is no guide: an entry whose
-                // value is not typed yet (`"a": |`) ends at its colon.
-                let mut walk = current.walk();
-                let mut entry = None;
-                for child in current.children(&mut walk) {
-                    if child.start_byte() > cursor {
-                        break;
-                    }
-                    match child.kind() {
-                        "map_entry" => entry = Some(child),
-                        "," if child.end_byte() <= cursor => entry = None,
-                        _ => {}
-                    }
-                }
-                match entry {
-                    // Past the entry's colon is its value; before it, its key.
-                    // A comment on either side of the colon is neither.
-                    Some(entry) => {
-                        let mut walk = entry.walk();
-                        let mut halves = entry
-                            .named_children(&mut walk)
-                            .filter(|child| !ts_utils::is_comment(child));
-                        let key = halves.next();
-                        match ts_utils::child_by_kind(&entry, ":") {
-                            Some(colon) if cursor >= colon.end_byte() => (
-                                ValueStep::MapValue,
-                                halves.find(|value| {
-                                    value.start_byte() >= colon.end_byte() && contains(value)
-                                }),
-                            ),
-                            _ => (ValueStep::MapKey, key),
-                        }
-                    }
-                    // Between entries a new key is about to be written.
-                    None => (ValueStep::MapKey, None),
-                }
-            }
-            "tuple" => {
-                // The element the cursor is at is the one after however many
-                // commas precede it; one not typed yet (`(1, |)`) is a
-                // `MISSING` node, which `tuple_elements` leaves out.
-                (
-                    ValueStep::TupleElement(element_index(&current, cursor)),
-                    ts_utils::tuple_elements(&current, content)
-                        .into_iter()
-                        .find(contains),
-                )
-            }
-            // An empty `( )`, where a tuple's first element is about to be
-            // written.
-            "unit" if current.child_count() > 0 => (ValueStep::TupleElement(0), None),
-            // `()` is a single token, so the cursor is inside it only when it
-            // sits between its two characters.
-            "unit" if cursor == current.start_byte() + 1 => {
-                steps.push(ValueStep::TupleElement(0));
-                return (steps, None);
-            }
-            _ => return (steps, Some(current)),
-        };
-        if !inside_delimiters(&current, cursor) {
-            return (steps, Some(current));
-        }
-        steps.push(step);
-        // A value tree-sitter had to make up (`{"a": }`) has nothing written.
-        match inner.filter(|node| !node.is_missing()) {
-            Some(inner) => current = inner,
-            None => return (steps, None),
-        }
+    if !inside_delimiters(value, cursor) {
+        return None;
     }
+    let contains = |node: &Node| node.start_byte() <= cursor && cursor <= node.end_byte();
+    let at_cursor = |values: Vec<Node<'a>>| values.into_iter().find(contains);
+    Some(match ts_utils::value_kind(value, content) {
+        "array" => (
+            ValueStep::Element,
+            at_cursor(ts_utils::array_elements(value, content)),
+        ),
+        // A `Some(..)` holding a tuple's values (`Some(1, |)`) is stepped
+        // into like one holding a single value, at the position the
+        // cursor is at.
+        "struct" if !tree_sitter_parser::is_struct_value(value, content) => (
+            ValueStep::Some(element_index(value, cursor)),
+            at_cursor(ts_utils::struct_values(value, content)),
+        ),
+        "map" => {
+            // The entry the cursor is in is the last one started before it
+            // with no comma since. Its span is no guide: an entry whose
+            // value is not typed yet (`"a": |`) ends at its colon.
+            let mut walk = value.walk();
+            let mut entry = None;
+            for child in value.children(&mut walk) {
+                if child.start_byte() > cursor {
+                    break;
+                }
+                match child.kind() {
+                    "map_entry" => entry = Some(child),
+                    "," if child.end_byte() <= cursor => entry = None,
+                    _ => {}
+                }
+            }
+            // Between entries a new key is about to be written.
+            let Some(entry) = entry else {
+                return Some((ValueStep::MapKey, None));
+            };
+            // Past the entry's colon is its value; before it, its key. A
+            // comment on either side of the colon is neither.
+            let mut walk = entry.walk();
+            let mut halves = entry
+                .named_children(&mut walk)
+                .filter(|child| !ts_utils::is_comment(child));
+            let key = halves.next();
+            match ts_utils::child_by_kind(&entry, ":") {
+                Some(colon) if cursor >= colon.end_byte() => (
+                    ValueStep::MapValue,
+                    halves.find(|value| value.start_byte() >= colon.end_byte() && contains(value)),
+                ),
+                _ => (ValueStep::MapKey, key),
+            }
+        }
+        // The element the cursor is at is the one after however many
+        // commas precede it; one not typed yet (`(1, |)`) is a
+        // `MISSING` node, which `tuple_elements` leaves out.
+        "tuple" => (
+            ValueStep::TupleElement(element_index(value, cursor)),
+            at_cursor(ts_utils::tuple_elements(value, content)),
+        ),
+        // Where a tuple's first element is about to be written.
+        "unit" => (ValueStep::TupleElement(0), None),
+        _ => return None,
+    })
 }
 
 /// Whether `cursor` is between a container's opening delimiter and its
 /// closing one (or its end, if it is not closed yet), rather than on the
 /// container as a whole — the `Some` of `Some(..)`, or past its closing `]`.
 fn inside_delimiters(node: &tree_sitter::Node, cursor: usize) -> bool {
+    // `()` is a single token, so the cursor is inside it only when it sits
+    // between its two characters.
+    if node.kind() == "unit" && node.child_count() == 0 {
+        return cursor == node.start_byte() + 1;
+    }
     let mut walk = node.walk();
     let children: Vec<_> = node.children(&mut walk).collect();
     let Some(open) = children
@@ -461,22 +445,17 @@ pub fn with_filled_positions(content: &str, position: Position) -> Option<(Strin
     ))
 }
 
-/// Determine what we're completing based on cursor position using tree-sitter.
-/// `owner` is the type owning the fields there: the root type, when the
-/// cursor is in no struct value.
-fn get_completion_context(
+/// The value `cursor` is completing, or `None` when it is at a field's name
+/// instead. `node` is the tree's node there, and `place` that of the innermost
+/// struct value the cursor is in the parentheses of.
+fn value_slot(
     tree: &Tree,
+    node: Node,
     content: &str,
-    position: Position,
-    owner: &TypeInfo,
-) -> CompletionContext {
+    cursor: usize,
+    place: &Place,
+) -> Option<ValueSlot> {
     use super::ts_utils;
-
-    let cursor = ts_utils::position_to_byte_offset(content, position);
-    let node = match ts_utils::node_at_position(tree, content, position) {
-        Some(n) => n,
-        None => return CompletionContext::FieldName,
-    };
 
     // Walk outward from the cursor and stop at whichever comes first: the body
     // of a struct, or a field. Looking only for a `field` ancestor is not
@@ -491,9 +470,9 @@ fn get_completion_context(
             // enclosing field instead. A `Some(..)` has no fields to name
             // either: what it wraps is the enclosing field's value.
             "struct" if inside_struct_body(&ancestor, content, cursor) => {
-                return struct_body_context(&ancestor, content, cursor);
+                return value_slot_in_struct(&ancestor, content, cursor, place);
             }
-            "field" => return field_completion_context(&ancestor, content, cursor),
+            "field" => return value_slot_in_field(&ancestor, content, cursor, place),
             _ => {}
         }
     }
@@ -501,16 +480,18 @@ fn get_completion_context(
     // In no struct value and no field. A root newtype or tuple struct is
     // written as the value it holds or as its values in order, `[..]` or
     // `("a", ..)`, so what is completed is that value, or one inside it.
-    let root_value = ts_utils::find_main_value(tree)
-        .filter(|value| owner.is_positional() && !value.is_error())
-        .filter(|value| value.start_byte() <= cursor && cursor <= value.end_byte());
-    match root_value {
-        Some(value) => {
-            let (steps, innermost) = value_steps(value, content, cursor);
-            value_context(ValueSlot { field: None, steps }, innermost, content, cursor)
-        }
-        None => CompletionContext::FieldName,
-    }
+    let root = place.owner.filter(|root| root.is_positional())?;
+    let value = ts_utils::find_main_value(tree)
+        .filter(|value| !value.is_error())
+        .filter(|value| value.start_byte() <= cursor && cursor <= value.end_byte())?;
+    let declared = Some(root.name.clone());
+    Some(ValueSlot::at(
+        declared,
+        Some(value),
+        content,
+        cursor,
+        place.analyzer,
+    ))
 }
 
 /// Whether `node` is a struct value and `cursor` is inside its parentheses
@@ -546,14 +527,19 @@ fn element_index(node: &tree_sitter::Node, cursor: usize) -> usize {
     commas(node) + stray
 }
 
-/// The context for a cursor inside a struct's parentheses: the value position of
-/// the field it is in the middle of, or a field name when it sits in the space
-/// between fields.
+/// The value `cursor` is completing inside the parentheses of `struct_node`,
+/// whose fields are those of `place`: that of the field it is in the middle of,
+/// or `None` when it sits in the space between fields.
 ///
 /// The cursor's deepest node is unreliable here — at the end of a value being
 /// typed it resolves to the enclosing struct rather than the value — so the
 /// struct's own children are what decide.
-fn struct_body_context(struct_node: &Node, content: &str, cursor: usize) -> CompletionContext {
+fn value_slot_in_struct(
+    struct_node: &Node,
+    content: &str,
+    cursor: usize,
+    place: &Place,
+) -> Option<ValueSlot> {
     use super::ts_utils;
 
     let mut walk = struct_node.walk();
@@ -561,7 +547,7 @@ fn struct_body_context(struct_node: &Node, content: &str, cursor: usize) -> Comp
         child.kind() == "field" && cursor >= child.start_byte() && cursor <= child.end_byte()
     });
     if let Some(field) = field {
-        return field_completion_context(&field, content, cursor);
+        return value_slot_in_field(&field, content, cursor, place);
     }
 
     // In a value written without a name, `(mode: )`, tree-sitter does build the
@@ -580,64 +566,52 @@ fn struct_body_context(struct_node: &Node, content: &str, cursor: usize) -> Comp
                     .get(child.end_byte()..cursor)
                     .is_some_and(|gap| gap.trim().is_empty())
         });
-    if let Some(name) = valueless.and_then(|field| ts_utils::field_name(&field, content)) {
-        return CompletionContext::FieldValue(ValueSlot::field(name));
-    }
-
     // A value with no terminator yet (`mode: `) defeats tree-sitter's `field`
     // production entirely, so there is no field child to find above.
-    match tree_sitter_parser::unterminated_value_field(struct_node, content, cursor) {
-        Some(field) => CompletionContext::FieldValue(ValueSlot::field(field)),
-        None => CompletionContext::FieldName,
-    }
+    let name = valueless
+        .and_then(|field| ts_utils::field_name(&field, content))
+        .or_else(|| tree_sitter_parser::unterminated_value_field(struct_node, content, cursor))?;
+    let declared = declared_type(place, name);
+    Some(ValueSlot::at(
+        declared,
+        None,
+        content,
+        cursor,
+        place.analyzer,
+    ))
 }
 
-/// The context for a cursor somewhere within `field_node`: a value (or the name
-/// of one whose parentheses are already written) once the cursor is past the
-/// field's name, and otherwise the field name itself.
-fn field_completion_context(field_node: &Node, content: &str, cursor: usize) -> CompletionContext {
+/// The value `cursor` is completing somewhere within `field_node`, a field of
+/// `place`: `None` until the cursor is past the field's name.
+fn value_slot_in_field(
+    field_node: &Node,
+    content: &str,
+    cursor: usize,
+    place: &Place,
+) -> Option<ValueSlot> {
     use super::ts_utils;
 
     // The grammar makes every `field` an identifier, a colon and a value —
     // tree-sitter fills one not typed yet in as `MISSING`.
-    let (Some(name_node), Some(value_node)) =
-        (field_node.child(0), ts_utils::field_value(field_node))
-    else {
-        return CompletionContext::FieldName;
-    };
-
-    // Only a cursor past the field's name is completing its value.
+    let name_node = field_node.child(0)?;
+    let value_node = ts_utils::field_value(field_node)?;
     if cursor <= name_node.end_byte() {
-        return CompletionContext::FieldName;
+        return None;
     }
-
-    let (steps, innermost) = value_steps(value_node, content, cursor);
-    let slot = ValueSlot {
-        field: ts_utils::node_text(&name_node, content).map(str::to_string),
-        steps,
-    };
-    value_context(slot, innermost, content, cursor)
+    let declared =
+        ts_utils::node_text(&name_node, content).and_then(|name| declared_type(place, name));
+    Some(ValueSlot::at(
+        declared,
+        Some(value_node),
+        content,
+        cursor,
+        place.analyzer,
+    ))
 }
 
-/// The context for a cursor completing the value `slot` describes, given the
-/// value it is on inside the innermost container — `None` in the space where a
-/// new one is about to be written.
-fn value_context(
-    slot: ValueSlot,
-    innermost: Option<tree_sitter::Node>,
-    content: &str,
-    cursor: usize,
-) -> CompletionContext {
-    // On the name of a struct value or variant that already has its
-    // parentheses.
-    let on_name = innermost.is_some_and(|value| {
-        tree_sitter_parser::is_struct_value(&value, content)
-            && tree_sitter_parser::cursor_on_struct_name(&value, cursor)
-    });
-    match on_name {
-        true => CompletionContext::ValueName(slot),
-        false => CompletionContext::FieldValue(slot),
-    }
+/// The type the field a document names `name` is declared as in `place`.
+fn declared_type(place: &Place, name: &str) -> Option<String> {
+    Some(place.field_written_as(name)?.type_name.clone())
 }
 
 /// Generate completions for `position` in a document whose root value is of the
@@ -679,7 +653,8 @@ pub fn generate_completions_for_type(
     // The innermost struct value the cursor is in the parentheses of, whose
     // fields are the ones completed. On the name of a value, `Serv|er(..)`, it
     // is the one around that value: the name is the outer one's to decide.
-    let value = ts_utils::node_at_position(tree, content, position).and_then(|node| {
+    let node = ts_utils::node_at_position(tree, content, position);
+    let value = node.and_then(|node| {
         ts_utils::ancestors(tree, node).find(|node| inside_struct_body(node, content, cursor))
     });
     let place = match &value {
@@ -690,78 +665,42 @@ pub fn generate_completions_for_type(
         return Vec::new();
     };
 
-    match get_completion_context(tree, content, position, owner) {
-        CompletionContext::FieldName => {
-            generate_field_completions(value.as_ref(), content, cursor, owner, analyzer)
-        }
-        // The type of the value being completed: the declared type of the
-        // field it is written for, followed down through the containers the
-        // cursor is inside of. The root value is written for no field, and is
-        // of the root type.
-        context => value_completions(
-            context,
-            |slot| {
-                let declared = match &slot.field {
-                    Some(name) => &place.field_written_as(name)?.type_name,
-                    None => &owner.name,
-                };
-                slot.resolve(declared.clone(), analyzer)
-            },
-            analyzer,
-        ),
+    match node.and_then(|node| value_slot(tree, node, content, cursor, &place)) {
+        Some(slot) => value_completions(slot, analyzer),
+        None => generate_field_completions(value.as_ref(), content, cursor, owner, analyzer),
     }
 }
 
-/// Completions for a value being written, given the context the cursor is in
-/// and how to find the type of the value a [`ValueSlot`] stands for.
-fn value_completions(
-    context: CompletionContext,
-    field_type: impl Fn(ValueSlot) -> Option<String>,
-    analyzer: &RustAnalyzer,
-) -> Vec<CompletionItem> {
-    match context {
-        // Not a value: answered by `generate_field_completions`.
-        CompletionContext::FieldName => Vec::new(),
-        CompletionContext::FieldValue(slot) => {
-            let last = slot.steps.last().copied();
-            let container = ValueSlot {
-                field: slot.field.clone(),
-                steps: slot.steps[..slot.steps.len().saturating_sub(1)].to_vec(),
-            };
-            let container = match last {
-                Some(ValueStep::TupleElement(_)) => field_type(container.clone())
-                    .and_then(|resolved| container.written(resolved, analyzer)),
-                _ => None,
-            };
-            // A struct value written without its name has nothing but its
-            // fields to tell it apart from a unit or a tuple, and parses as
-            // one until the first `name:` is typed: `(|)`, `(ho|)`.
-            if let Some(info) = container
-                .as_deref()
-                .and_then(|container| super::navigation::value_type(analyzer, container))
-                && info.fields().is_some_and(|fields| !fields.is_empty())
-                && !info.is_positional()
-            {
-                return struct_field_completions(info, analyzer);
-            }
-            match (field_type(slot), last) {
-                (Some(t), Some(ValueStep::Some(index))) => {
-                    some_payload_completions(&t, index, analyzer)
-                }
-                (Some(t), _) => value_or_any_completions(&t, analyzer),
-                // A tuple whose type is known has no type for a position only
-                // when the cursor is past its last one.
-                (None, _) if container.is_some() => Vec::new(),
-                (None, _) => get_all_workspace_types(analyzer),
-            }
-        }
-        CompletionContext::ValueName(slot) => field_type(slot.clone())
-            .and_then(|resolved| slot.written(resolved, analyzer))
+/// Completions for the value being written in `slot`.
+fn value_completions(slot: ValueSlot, analyzer: &RustAnalyzer) -> Vec<CompletionItem> {
+    if slot.on_name {
+        return slot
+            .written(analyzer)
             .map(|t| generate_type_completions_by_type(&t, analyzer))
             .unwrap_or_default()
             .into_iter()
             .map(name_only)
-            .collect(),
+            .collect();
+    }
+    // A struct value written without its name has nothing but its
+    // fields to tell it apart from a unit or a tuple, and parses as
+    // one until the first `name:` is typed: `(|)`, `(ho|)`.
+    if let Some(info) = slot
+        .tuple
+        .as_deref()
+        .and_then(|tuple| super::navigation::value_type(analyzer, tuple))
+        && info.fields().is_some_and(|fields| !fields.is_empty())
+        && !info.is_positional()
+    {
+        return struct_field_completions(info, analyzer);
+    }
+    match (slot.declared, slot.step) {
+        (Some(t), Some(ValueStep::Some(index))) => some_payload_completions(&t, index, analyzer),
+        (Some(t), _) => value_or_any_completions(&t, analyzer),
+        // A tuple whose type is known has no type for a position only
+        // when the cursor is past its last one.
+        (None, _) if slot.tuple.is_some() => Vec::new(),
+        (None, _) => get_all_workspace_types(analyzer),
     }
 }
 
@@ -1020,7 +959,7 @@ fn positional_completions(
     analyzer: &RustAnalyzer,
 ) -> Vec<CompletionItem> {
     // Past the last element there is nothing more to write.
-    let Some((name, field)) = fields.get(element_index(body, cursor)) else {
+    let Some((_, field)) = fields.get(element_index(body, cursor)) else {
         return Vec::new();
     };
     let element = super::ts_utils::struct_values(body, content)
@@ -1028,17 +967,9 @@ fn positional_completions(
         .find(|value| {
             !value.is_missing() && value.start_byte() <= cursor && cursor <= value.end_byte()
         });
-    let (steps, innermost) = match element {
-        Some(element) => value_steps(element, content, cursor),
-        None => (Vec::new(), None),
-    };
-    let slot = ValueSlot {
-        field: Some(name.clone()),
-        steps,
-    };
+    let declared = Some(field.type_name.clone());
     value_completions(
-        value_context(slot, innermost, content, cursor),
-        |slot| slot.resolve(field.type_name.clone(), analyzer),
+        ValueSlot::at(declared, element, content, cursor, analyzer),
         analyzer,
     )
 }
