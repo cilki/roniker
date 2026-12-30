@@ -1376,7 +1376,9 @@ fn replace_paths<'a>(
     type_name: &'a str,
     replace: impl Fn(&'a str, &'a str) -> Option<(String, &'a str)>,
 ) -> Option<String> {
-    let is_path_char = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
+    // A module is named after its file, which may hold a `-`:
+    // `crate::bin::my-tool::Config`.
+    let is_path_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | ':' | '-');
 
     let mut out = String::with_capacity(type_name.len());
     let mut changed = false;
@@ -1388,7 +1390,12 @@ fn replace_paths<'a>(
             .unwrap_or(from_path.len());
         let (path, after) = from_path.split_at(end);
         out.push_str(before);
-        match replace(path, after) {
+        // The `a` of a lifetime `'a` names no type or module.
+        let replacement = match before.ends_with('\'') {
+            true => None,
+            false => replace(path, after),
+        };
+        match replacement {
             Some((replacement, past)) => {
                 changed = true;
                 out.push_str(&replacement);

@@ -171,12 +171,14 @@ impl RustAnalyzer {
             for field in declared_fields_mut(&mut info) {
                 let (followed, settled) =
                     self.imports.follow_in_type(&field.type_name, name, &known);
+                // What it was followed to may be an alias, whose own target
+                // is not accounted for yet.
+                if followed.is_some() || !settled {
+                    unsettled.insert(name.clone());
+                }
                 if let Some(followed) = followed {
                     field.type_name = followed;
                     changed = true;
-                }
-                if !settled {
-                    unsettled.insert(name.clone());
                 }
             }
             if changed {
@@ -746,7 +748,7 @@ struct Scope<'a> {
 /// imported under another name (`use db::Options as DbOptions`) is
 /// registered under no path ending in `DbOptions` at all, so every field
 /// declared with it was an `unknown-type`.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct ModuleNames {
     declared: HashSet<String>,
     /// The constants it declares, apart from `declared` because a `const N`
@@ -754,9 +756,9 @@ struct ModuleNames {
     constants: HashSet<String>,
     /// The name each `use` brings in, and the path it names — from the crate
     /// root where it can be spelled from there, as written otherwise.
-    imports: HashMap<String, syn::Path>,
+    imports: HashMap<String, String>,
     /// The path of every `use path::*`, spelled like those of `imports`.
-    globs: Vec<syn::Path>,
+    globs: Vec<String>,
 }
 
 /// What the `use` items of each analyzed module bring into it, by the module's
@@ -771,7 +773,7 @@ struct ModuleNames {
 /// to the modules inside, and one that isn't visible is not named.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Imports {
-    modules: HashMap<String, ModuleImports>,
+    modules: HashMap<String, ModuleNames>,
     /// The name of the library of the package being built. Its types are
     /// registered under `crate`, which is what the library calls itself, but a
     /// `main.rs` next to its `lib.rs` is a crate of its own and names them
@@ -784,14 +786,6 @@ pub(super) struct Imports {
     /// The registered types with a field declared as something not known yet,
     /// which a file added later may account for.
     unsettled: HashSet<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct ModuleImports {
-    /// The names the module declares itself, which no import replaces.
-    declared: HashSet<String>,
-    names: HashMap<String, String>,
-    globs: Vec<String>,
 }
 
 /// How many paths [`Imports::follow`] tries for one name. Valid source needs a
@@ -811,16 +805,17 @@ impl Imports {
             return;
         }
         // `main.rs` and `lib.rs` are both `crate`, so there may be some already.
-        let imports = self.modules.entry(module.to_string()).or_default();
-        imports.declared.extend(names.declared.iter().cloned());
-        imports.declared.extend(names.constants.iter().cloned());
-        imports.names.extend(
-            names
-                .imports
-                .iter()
-                .map(|(name, path)| (name.clone(), path_to_string(path))),
-        );
-        imports.globs.extend(names.globs.iter().map(path_to_string));
+        let module = self.modules.entry(module.to_string()).or_default();
+        let ModuleNames {
+            declared,
+            constants,
+            imports,
+            globs,
+        } = names.clone();
+        module.declared.extend(declared);
+        module.constants.extend(constants);
+        module.imports.extend(imports);
+        module.globs.extend(globs);
     }
 
     /// `type_name`, written in the declaration of `declared_by`, with every
@@ -903,20 +898,20 @@ impl Imports {
             return self.follow(&format!("crate{rest}"), known, visited);
         }
         for (end, separator) in path.match_indices("::") {
-            let Some(imports) = self.modules.get(&path[..end]) else {
+            let Some(module) = self.modules.get(&path[..end]) else {
                 continue;
             };
             let rest = &path[end + separator.len()..];
             let (name, tail) = rest.split_at(rest.find("::").unwrap_or(rest.len()));
             // `mod server; use server::server;` imports a function.
-            if imports.declared.contains(name) {
+            if module.declared.contains(name) || module.constants.contains(name) {
                 continue;
             }
-            if let Some(target) = imports.names.get(name) {
+            if let Some(target) = module.imports.get(name) {
                 let target = format!("{target}{tail}");
                 return Some(self.follow(&target, known, visited).unwrap_or(target));
             }
-            let through_glob = imports.globs.iter().find_map(|glob| {
+            let through_glob = module.globs.iter().find_map(|glob| {
                 self.follow(&format!("{glob}::{rest}"), known, visited)
                     .filter(|followed| known(followed))
             });
@@ -926,12 +921,6 @@ impl Imports {
         }
         None
     }
-}
-
-/// The names of `path`'s segments joined by `::`, any arguments left out.
-fn path_to_string(path: &syn::Path) -> String {
-    let segments: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
-    segments.join("::")
 }
 
 impl ModuleNames {
@@ -959,27 +948,24 @@ impl ModuleNames {
                 && cfg.keeps(&item.attrs)
                 && item.leading_colon.is_none()
             {
-                collect_imports(&item.tree, &mut Vec::new(), &mut imports, &mut globs);
+                collect_imports(&item.tree, "", &mut imports, &mut globs);
             }
         }
         // A `use` path is resolved the way a type's path is, against what the
         // module declares — `use net::Options` where `mod net` is declared —
         // but not against the other imports.
         let scope = Scope::new(module, None, &names);
-        let imports: HashMap<String, syn::Path> = imports
+        let resolve = |path: String| scope.resolve(&path).unwrap_or(path);
+        let imports = imports
             .into_iter()
-            .map(|(name, path)| {
-                let resolved = scope.resolve(&path).unwrap_or(path);
-                (name, resolved)
-            })
+            .map(|(name, path)| (name, resolve(path)))
             .collect();
-        let globs = globs
-            .into_iter()
-            .map(|path| scope.resolve(&path).unwrap_or(path))
-            .collect();
-        names.imports = imports;
-        names.globs = globs;
-        names
+        let globs = globs.into_iter().map(resolve).collect();
+        Self {
+            imports,
+            globs,
+            ..names
+        }
     }
 }
 
@@ -988,44 +974,30 @@ impl ModuleNames {
 /// all.
 fn collect_imports(
     tree: &syn::UseTree,
-    prefix: &mut Vec<syn::Ident>,
-    out: &mut Vec<(String, syn::Path)>,
-    globs: &mut Vec<syn::Path>,
+    prefix: &str,
+    out: &mut Vec<(String, String)>,
+    globs: &mut Vec<String>,
 ) {
-    let path_of = |idents: &[syn::Ident]| syn::Path {
-        leading_colon: None,
-        segments: idents
-            .iter()
-            .map(|ident| syn::PathSegment::from(ident.unraw()))
-            .collect(),
-    };
+    let below = |ident: &syn::Ident| qualified_name(prefix, &ident.unraw().to_string());
     let mut import = |ident: &syn::Ident, name: &syn::Ident| {
         // `use a::b::{self}` imports `b` itself.
-        let mut target = prefix.clone();
-        if ident != "self" {
-            target.push(ident.clone());
-        }
-        let name = if name == "self" {
-            prefix.last()
-        } else {
-            Some(name)
+        let target = match ident == "self" {
+            true => prefix.to_string(),
+            false => below(ident),
         };
-        if let Some(name) = name
-            && name != "_"
-            && !target.is_empty()
-        {
-            out.push((name.unraw().to_string(), path_of(&target)));
+        let name = match name == "self" {
+            true => prefix.rsplit("::").next().unwrap_or(prefix).to_string(),
+            false => name.unraw().to_string(),
+        };
+        if name != "_" && !target.is_empty() {
+            out.push((name, target));
         }
     };
     match tree {
-        syn::UseTree::Path(path) => {
-            prefix.push(path.ident.clone());
-            collect_imports(&path.tree, prefix, out, globs);
-            prefix.pop();
-        }
+        syn::UseTree::Path(path) => collect_imports(&path.tree, &below(&path.ident), out, globs),
         syn::UseTree::Name(name) => import(&name.ident, &name.ident),
         syn::UseTree::Rename(rename) => import(&rename.ident, &rename.rename),
-        syn::UseTree::Glob(_) => globs.push(path_of(prefix)),
+        syn::UseTree::Glob(_) => globs.push(prefix.to_string()),
         syn::UseTree::Group(group) => {
             for tree in &group.items {
                 collect_imports(tree, prefix, out, globs);
@@ -1053,98 +1025,64 @@ impl<'a> Scope<'a> {
     /// with it. Left as written, a field declared that way was reported as an
     /// `unknown-type` on every document, and the value written for it was never
     /// checked or completed.
-    ///
-    /// A raw identifier is spelled without its `r#`, which is how the type it
-    /// names was registered: `r#type::r#Kind` is `type::Kind`.
-    fn type_name(mut self, ty: &syn::Type) -> String {
-        struct Unraw;
-        impl VisitMut for Unraw {
-            fn visit_ident_mut(&mut self, ident: &mut syn::Ident) {
-                *ident = ident.unraw();
-            }
-        }
+    fn type_name(self, ty: &syn::Type) -> String {
         let mut ty = ty.clone();
-        Unraw.visit_type_mut(&mut ty);
-        self.visit_type_mut(&mut ty);
-        type_to_string(&ty)
+        PlainSpelling.visit_type_mut(&mut ty);
+        let name = type_to_string(&ty);
+        replace_paths(&name, |path, after| Some((self.resolve(path)?, after))).unwrap_or(name)
     }
 
     /// `path` from the crate root, if it is relative to this scope; `None` for
     /// one that already isn't, or that can't be spelled from the root.
-    fn resolve(&self, path: &syn::Path) -> Option<syn::Path> {
-        use syn::parse::Parser;
-
-        let first = path.segments.first()?;
-        if first.ident == "Self" {
+    fn resolve(&self, path: &str) -> Option<String> {
+        let mut segments = path.split("::").peekable();
+        match *segments.peek()? {
             // `Self` alone is the type being declared. `Self::Assoc` names an
             // associated type, which a struct or enum doesn't have.
-            if path.segments.len() != 1 || !first.arguments.is_none() {
-                return None;
+            "Self" => {
+                return self
+                    .self_type
+                    .filter(|_| path == "Self")
+                    .map(str::to_string);
             }
-            // Segment by segment, since a raw identifier's name may be a
-            // keyword (`crate::type`), which a path parser refuses.
-            let mut resolved = syn::Path {
-                leading_colon: None,
-                segments: Default::default(),
-            };
-            for segment in self.self_type?.split("::") {
-                let ident = syn::Ident::parse_any.parse_str(segment).ok()?;
-                resolved.segments.push(ident.into());
-            }
-            return Some(resolved);
-        }
-
-        let mut module: Vec<&str> = self.module.split("::").filter(|s| !s.is_empty()).collect();
-        let mut rest = path.segments.iter().peekable();
-        let mut relative = false;
-        if rest.next_if(|s| s.ident == "self").is_some() {
-            relative = true;
-        }
-        while rest.next_if(|s| s.ident == "super").is_some() {
-            relative = true;
-            // `super` of the crate root doesn't compile; there is nothing above
-            // `crate` to step to.
-            if module.last().is_some_and(|m| *m != "crate") {
-                module.pop();
-            }
-        }
-        if !relative {
+            "self" | "super" => {}
             // A path that starts with a name the module declares is relative
             // to the module; one that starts with an imported name is
             // relative to what the import names.
-            if self.names.declared.contains(&first.ident.to_string()) {
-                rest = path.segments.iter().peekable();
-            } else if let Some(import) = self.names.imports.get(&first.ident.to_string()) {
-                let mut resolved = import.clone();
-                if let Some(last) = resolved.segments.last_mut() {
-                    last.arguments = first.arguments.clone();
-                }
-                resolved
-                    .segments
-                    .extend(path.segments.iter().skip(1).cloned());
-                return Some(resolved);
-            } else {
-                return None;
+            first if self.names.declared.contains(first) => {
+                return Some(qualified_name(self.module, path));
+            }
+            first => {
+                let target = self.names.imports.get(first)?;
+                return Some(format!("{target}{}", &path[first.len()..]));
             }
         }
 
-        let mut resolved = syn::Path {
-            leading_colon: None,
-            segments: Default::default(),
-        };
-        for segment in module {
-            // A module named after a file that isn't an identifier (a
-            // `src/bin/my-tool.rs`) can't be written as a path; such a type is
-            // left as it was.
-            let ident = syn::Ident::parse_any.parse_str(segment).ok()?;
-            resolved.segments.push(ident.into());
+        let mut module = self.module;
+        segments.next_if_eq(&"self");
+        while segments.next_if_eq(&"super").is_some() {
+            // `super` of the crate root doesn't compile; there is nothing above
+            // `crate` to step to.
+            if module != "crate" {
+                module = module.rsplit_once("::").map_or("", |(parent, _)| parent);
+            }
         }
-        resolved.segments.extend(rest.cloned());
-        (!resolved.segments.is_empty()).then_some(resolved)
+        let resolved = segments.fold(module.to_string(), |path, name| qualified_name(&path, name));
+        (!resolved.is_empty()).then_some(resolved)
     }
 }
 
-impl VisitMut for Scope<'_> {
+/// Takes out of a type what Rust lets it be written with that says nothing
+/// about which type it is.
+struct PlainSpelling;
+
+impl VisitMut for PlainSpelling {
+    /// A raw identifier is spelled without its `r#`, which is how the type it
+    /// names was registered: `r#type::r#Kind` is `type::Kind`.
+    fn visit_ident_mut(&mut self, ident: &mut syn::Ident) {
+        *ident = ident.unraw();
+    }
+
     /// `(u8)` is `u8`, and not the tuple its parentheses make it look like.
     fn visit_type_mut(&mut self, node: &mut syn::Type) {
         while let syn::Type::Paren(paren) = node {
@@ -1157,28 +1095,6 @@ impl VisitMut for Scope<'_> {
     /// `[u8; 0x10]` and `[u8; 16usize]` are both `[u8; 16]`.
     fn visit_lit_int_mut(&mut self, node: &mut syn::LitInt) {
         *node = syn::LitInt::new(node.base10_digits(), node.span());
-    }
-
-    /// The constant an array's length names: `[u8; super::KEY_LEN]`.
-    fn visit_expr_path_mut(&mut self, node: &mut syn::ExprPath) {
-        if node.qself.is_none()
-            && node.path.leading_colon.is_none()
-            && let Some(resolved) = self.resolve(&node.path)
-        {
-            node.path = resolved;
-        }
-    }
-
-    fn visit_type_path_mut(&mut self, node: &mut syn::TypePath) {
-        // `<T as Trait>::Assoc` and `::std::...` are not relative to anything.
-        if node.qself.is_none()
-            && node.path.leading_colon.is_none()
-            && let Some(resolved) = self.resolve(&node.path)
-        {
-            node.path = resolved;
-        }
-        // Generic arguments are paths of their own: `Vec<super::Mode>`.
-        syn::visit_mut::visit_type_path_mut(self, node);
     }
 }
 
@@ -1342,6 +1258,7 @@ fn normalize_type_tokens(s: &str) -> String {
     let mut out = s.to_string();
     for (from, to) in [
         (" :: ", "::"),
+        (":: ", "::"),
         (" < ", "<"),
         (" > ", ">"),
         (" >", ">"),
@@ -1806,6 +1723,7 @@ mod tests {
             ("&mut Foo", "&mut Foo"),
             ("Box<dyn Trait>", "Box<dyn Trait>"),
             ("crate::config::AppConfig", "crate::config::AppConfig"),
+            ("::std::path::PathBuf", "::std::path::PathBuf"),
         ];
         for (input, expected) in cases {
             let ty: syn::Type = syn::parse_str(input).unwrap();
@@ -2650,6 +2568,44 @@ mod tests {
         assert_eq!(types, ["Vec<Node>", "Mode", "Mode"]);
     }
 
+    /// The names in a type that are no path from the module are left alone, and
+    /// a module named after its file may hold a `-`.
+    #[test]
+    fn test_only_paths_from_the_module_are_resolved() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate::bin::my-tool",
+                r#"
+                mod a {}
+                mod chrono {}
+                type Port = u16;
+                pub struct App<'a> {
+                    pub name: Cow<'a, str>,
+                    pub at: ::chrono::NaiveDate,
+                    pub mode: Vec<self::Mode>,
+                    pub next: Option<Box<Self>>,
+                    pub port: Port,
+                }
+                pub enum Mode { Fast }
+                "#,
+            )
+            .unwrap();
+        let app = analyzer.get_type_info("App").unwrap();
+        let types: Vec<&str> = app.all_fields().map(|f| f.type_name.as_str()).collect();
+        assert_eq!(
+            types,
+            [
+                "Cow<'a, str>",
+                "::chrono::NaiveDate",
+                "Vec<crate::bin::my-tool::Mode>",
+                "Option<Box<crate::bin::my-tool::App>>",
+                "u16",
+            ]
+        );
+        assert!(analyzer.has_type("crate::bin::my-tool::Mode"));
+    }
+
     /// A bare type name means the type the module declares or imports under
     /// that name, not whichever registered type happens to end in it: with an
     /// `Options` in two modules, a field of either was checked against the
@@ -2916,6 +2872,27 @@ mod tests {
         };
         check(&files.iter().collect::<Vec<_>>());
         check(&files.iter().rev().collect::<Vec<_>>());
+    }
+
+    /// An alias named through a re-export stands for a type that may itself be
+    /// named through one, in a file added later still.
+    #[test]
+    fn test_re_exported_alias_of_a_re_exported_type() {
+        let mut analyzer = RustAnalyzer::new();
+        for (module, source) in [
+            (
+                "crate::app",
+                "use crate::net::Main; pub struct App { pub main: Main }",
+            ),
+            ("crate::net::alias", "pub type Main = crate::Server;"),
+            ("crate::net", "pub use self::alias::Main;"),
+            ("crate", "pub use crate::server::Server;"),
+            ("crate::server", "pub struct Server { pub port: u16 }"),
+        ] {
+            analyzer.add_source_with_prefix(module, source).unwrap();
+        }
+        let app = analyzer.get_type_info("crate::app::App").unwrap();
+        assert_eq!(app.fields().unwrap()[0].type_name, "crate::server::Server");
     }
 
     #[test]
