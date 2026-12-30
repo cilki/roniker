@@ -2,10 +2,16 @@
 use crate::rust_analyzer::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, split_top_level};
 use std::borrow::Cow;
 
-/// Get the last path segment of a fully-qualified type name.
-/// For example: `crate::models::User` -> `User`
+/// Get the last path segment of a fully-qualified type name, with the arguments
+/// of a generic one.
+/// For example: `crate::models::User` -> `User`, and
+/// `crate::Limits<crate::Size>` -> `Limits<crate::Size>`
 pub fn short_name(path: &str) -> &str {
-    path.rsplit("::").next().unwrap_or(path)
+    let head = path.split('<').next().unwrap_or(path);
+    match head.rfind("::") {
+        Some(separator) => &path[separator + 2..],
+        None => path,
+    }
 }
 
 /// Normalize a type name for comparison by removing all spaces, so that
@@ -503,6 +509,10 @@ mod tests {
     fn test_short_name() {
         assert_eq!(short_name("crate::models::User"), "User");
         assert_eq!(short_name("User"), "User");
+        assert_eq!(
+            short_name("crate::Limits<crate::a::B>"),
+            "Limits<crate::a::B>"
+        );
     }
 
     #[test]

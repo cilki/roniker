@@ -4,7 +4,7 @@
 //! the feature gate lives once on the `mod analyze;` declaration in the parent
 //! rather than being repeated on each item.
 use super::{
-    EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind, declared_fields_mut,
+    EnumVariant, FieldInfo, GenericParam, RustAnalyzer, TypeInfo, TypeKind, declared_fields_mut,
     generic_arguments, is_custom_type, normalize_type_name, replace_paths,
 };
 use anyhow::{Context, Result};
@@ -168,9 +168,11 @@ impl RustAnalyzer {
                 continue;
             };
             let mut changed = false;
+            let declared_by = generic_name(name, &info.generics);
             for field in declared_fields_mut(&mut info) {
                 let (followed, settled) =
-                    self.imports.follow_in_type(&field.type_name, name, &known);
+                    self.imports
+                        .follow_in_type(&field.type_name, &declared_by, &known);
                 // What it was followed to may be an alias, whose own target
                 // is not accounted for yet.
                 if followed.is_some() || !settled {
@@ -215,10 +217,13 @@ impl RustAnalyzer {
             match item {
                 Item::Struct(item) if cfg.keeps(&item.attrs) => {
                     let name = qualified_name(module_prefix, &item.ident.unraw().to_string());
-                    let scope = Scope::new(module_prefix, Some(&name), &names);
-                    self.imports.unsettled.insert(name.clone());
+                    let generics = generic_params(&item.generics, module_prefix, &names);
+                    let self_type = generic_name(&name, &generics);
+                    let scope = Scope::new(module_prefix, Some(&self_type), &names, &generics);
+                    self.imports.unsettled.insert(name);
                     self.add_type(TypeInfo {
                         unit: matches!(item.fields, Fields::Unit),
+                        generics: generics.clone(),
                         ..type_info(
                             &item.ident,
                             &item.attrs,
@@ -231,40 +236,44 @@ impl RustAnalyzer {
                 }
                 Item::Enum(item) if cfg.keeps(&item.attrs) => {
                     let name = qualified_name(module_prefix, &item.ident.unraw().to_string());
-                    let scope = Scope::new(module_prefix, Some(&name), &names);
+                    let generics = generic_params(&item.generics, module_prefix, &names);
+                    let self_type = generic_name(&name, &generics);
+                    let scope = Scope::new(module_prefix, Some(&self_type), &names, &generics);
                     let rename_all_fields =
                         serde_attributes::extract_serde_attributes(&item.attrs).rename_all_fields;
-                    self.imports.unsettled.insert(name.clone());
-                    self.add_type(type_info(
-                        &item.ident,
-                        &item.attrs,
-                        TypeKind::Enum(
-                            item.variants
-                                .iter()
-                                .filter(|variant| cfg.keeps(&variant.attrs))
-                                .filter_map(|variant| {
-                                    extract_variant(
-                                        variant,
-                                        &item.attrs,
-                                        rename_all_fields.as_deref(),
-                                        scope,
-                                        cfg,
-                                    )
-                                })
-                                .collect(),
-                        ),
-                        module_prefix,
-                        file_path,
-                        &hand_written,
-                    ))
+                    let variants = item
+                        .variants
+                        .iter()
+                        .filter(|variant| cfg.keeps(&variant.attrs))
+                        .filter_map(|variant| {
+                            extract_variant(
+                                variant,
+                                &item.attrs,
+                                rename_all_fields.as_deref(),
+                                scope,
+                                cfg,
+                            )
+                        })
+                        .collect();
+                    self.imports.unsettled.insert(name);
+                    self.add_type(TypeInfo {
+                        generics: generics.clone(),
+                        ..type_info(
+                            &item.ident,
+                            &item.attrs,
+                            TypeKind::Enum(variants),
+                            module_prefix,
+                            file_path,
+                            &hand_written,
+                        )
+                    })
                 }
-                Item::Type(item) if cfg.keeps(&item.attrs) => self.add_type_alias(
-                    &generic_alias_name(
-                        &qualified_name(module_prefix, &item.ident.unraw().to_string()),
-                        &item.generics,
-                    ),
-                    &Scope::new(module_prefix, None, &names).type_name(&item.ty),
-                ),
+                Item::Type(item) if cfg.keeps(&item.attrs) => {
+                    let name = qualified_name(module_prefix, &item.ident.unraw().to_string());
+                    let generics = generic_params(&item.generics, module_prefix, &names);
+                    let scope = Scope::new(module_prefix, None, &names, &generics);
+                    self.add_type_alias(&generic_name(&name, &generics), &scope.type_name(&item.ty))
+                }
                 Item::Const(item) if cfg.keeps(&item.attrs) => {
                     if let syn::Expr::Lit(syn::ExprLit {
                         lit: syn::Lit::Int(value),
@@ -616,6 +625,7 @@ fn type_info(
         has_default: serde_attrs.has_default,
         rename_all: serde_attrs.rename_all,
         unit: false,
+        generics: Vec::new(),
         rename,
         not_externally_tagged,
         untagged,
@@ -712,22 +722,41 @@ fn qualified_name(module_prefix: &str, name: &str) -> String {
     }
 }
 
-/// The name a type alias is registered under: its path, followed for a generic
-/// alias by its type and const parameters in angle brackets
-/// (`crate::ByName<V>`), which is how [`RustAnalyzer::add_type_alias`] learns
-/// what to substitute the arguments of a use (`ByName<u8>`) for. Lifetime
-/// parameters are left out, since the arguments they would pair with are
-/// stripped from a declared type before it is read.
-fn generic_alias_name(name: &str, generics: &syn::Generics) -> String {
-    let params: Vec<String> = generics
+/// The type and const parameters `generics` declares, in a module that brings
+/// `names` into scope. Lifetime parameters are left out, since the arguments
+/// they would pair with are stripped from a declared type before it is read.
+fn generic_params(
+    generics: &syn::Generics,
+    module: &str,
+    names: &ModuleNames,
+) -> Vec<GenericParam> {
+    let scope = Scope::new(module, None, names, &[]);
+    generics
         .params
         .iter()
         .filter_map(|param| match param {
-            syn::GenericParam::Type(param) => Some(param.ident.to_string()),
-            syn::GenericParam::Const(param) => Some(param.ident.to_string()),
+            syn::GenericParam::Type(param) => Some(GenericParam {
+                name: param.ident.to_string(),
+                default: param.default.as_ref().map(|(_, ty)| scope.type_name(ty)),
+            }),
+            syn::GenericParam::Const(param) => Some(GenericParam {
+                name: param.ident.to_string(),
+                default: param
+                    .default
+                    .as_ref()
+                    .map(|(_, value)| quote::quote!(#value).to_string()),
+            }),
             syn::GenericParam::Lifetime(_) => None,
         })
-        .collect();
+        .collect()
+}
+
+/// `name`, followed for a generic type or alias by its parameters in angle
+/// brackets (`crate::ByName<V>`), which is how
+/// [`RustAnalyzer::add_type_alias`] learns what to substitute the arguments of
+/// a use (`ByName<u8>`) for, and what `Self` stands for in a generic type.
+fn generic_name(name: &str, generics: &[GenericParam]) -> String {
+    let params: Vec<&str> = generics.iter().map(|param| param.name.as_str()).collect();
     match params.is_empty() {
         true => name.to_string(),
         false => format!("{name}<{}>", params.join(", ")),
@@ -736,12 +765,14 @@ fn generic_alias_name(name: &str, generics: &syn::Generics) -> String {
 
 /// Where a type is written, which is what the relative paths in it are relative
 /// to: the module the item is declared in, and the struct or enum `Self` names
-/// inside it.
+/// inside it. The item's own parameters are relative to nothing, and hide
+/// whatever else the module calls by their names.
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     module: &'a str,
     self_type: Option<&'a str>,
     names: &'a ModuleNames,
+    generics: &'a [GenericParam],
 }
 
 /// The names a module brings into scope for the types declared in it: the
@@ -846,7 +877,7 @@ impl Imports {
         };
         let module = declared_by.rsplit_once("::").map(|(module, _)| module);
         // The `N` of a `type Bytes<const N: usize> = [u8; N]` is the alias's
-        // own, whatever else goes by that name.
+        // own, whatever else goes by that name, and so is a struct's.
         let is_parameter = |path: &str| {
             generic_arguments(declared_by.trim_start_matches(|c| c != '<'))
                 .is_some_and(|(parameters, _)| parameters.iter().any(|p| p == path))
@@ -962,7 +993,7 @@ impl ModuleNames {
         // A `use` path is resolved the way a type's path is, against what the
         // module declares — `use net::Options` where `mod net` is declared —
         // but not against the other imports.
-        let scope = Scope::new(module, None, &names);
+        let scope = Scope::new(module, None, &names, &[]);
         let resolve = |path: String| scope.resolve(&path).unwrap_or(path);
         let imports = imports
             .into_iter()
@@ -1015,11 +1046,17 @@ fn collect_imports(
 }
 
 impl<'a> Scope<'a> {
-    fn new(module: &'a str, self_type: Option<&'a str>, names: &'a ModuleNames) -> Self {
+    fn new(
+        module: &'a str,
+        self_type: Option<&'a str>,
+        names: &'a ModuleNames,
+        generics: &'a [GenericParam],
+    ) -> Self {
         Self {
             module,
             self_type,
             names,
+            generics,
         }
     }
 
@@ -1054,6 +1091,7 @@ impl<'a> Scope<'a> {
                     .map(str::to_string);
             }
             "self" | "super" => {}
+            first if self.generics.iter().any(|param| param.name == first) => return None,
             // A path that starts with a name the module declares is relative
             // to the module; one that starts with an imported name is
             // relative to what the import names.
@@ -2880,6 +2918,81 @@ mod tests {
         };
         check(&files.iter().collect::<Vec<_>>());
         check(&files.iter().rev().collect::<Vec<_>>());
+    }
+
+    /// Each use of a generic type is a type of its own, with its arguments where
+    /// the declaration has its parameters, whichever file comes first.
+    #[test]
+    fn test_generic_type_is_read_with_its_arguments() {
+        let mut analyzer = RustAnalyzer::with_root_type("App");
+        for (module, source) in [
+            (
+                "crate::app",
+                r#"
+                use crate::net::{Limits, Mode};
+                const N: usize = 7;
+                pub struct Settings<T> {
+                    pub plain: Limits<u32>,
+                    pub list: Vec<Limits<Vec<Mode>>>,
+                    pub tree: Tree<'static, Mode>,
+                    pub bytes: Bytes<4>,
+                    pub two: Two<u8>,
+                    pub bare: Two,
+                    pub root: T,
+                }
+                pub type App = Settings<Mode>;
+                pub struct Tree<'a, T> { pub item: Cow<'a, T>, pub kids: Vec<Self>, pub own: Limits<T> }
+                pub struct Bytes<const N: usize> { pub bytes: [u8; N] }
+                pub struct Two<A = Mode, B = Vec<A>> { pub a: A, pub b: B }
+                "#,
+            ),
+            (
+                "crate::net",
+                r#"
+                pub struct T;
+                pub struct Limits<T> { pub min: T, pub max: Option<T> }
+                pub enum Mode { Fast }
+                "#,
+            ),
+        ] {
+            analyzer.add_source_with_prefix(module, source).unwrap();
+        }
+        assert_eq!(analyzer.validate_field_types(), []);
+
+        // As the application has it.
+        let json = serde_json::to_string(&analyzer).unwrap();
+        let analyzer: RustAnalyzer = serde_json::from_str(&json).unwrap();
+        let fields = |name: &str| -> Vec<String> {
+            let info = analyzer.get_type_info(name).expect(name);
+            info.all_fields().map(|f| f.type_name.clone()).collect()
+        };
+        let root = analyzer.root_type_info().unwrap();
+        assert_eq!(root.written_name(), "Settings");
+        assert_eq!(
+            root.find_field("root").unwrap().type_name,
+            "crate::net::Mode"
+        );
+        assert_eq!(fields("crate::net::Limits<u32>"), ["u32", "Option<u32>"]);
+        assert_eq!(
+            fields("crate::net::Limits<Vec<crate::net::Mode>>"),
+            ["Vec<crate::net::Mode>", "Option<Vec<crate::net::Mode>>"]
+        );
+        // `Self` is the use it is in, whose own uses are found in turn.
+        assert_eq!(
+            fields(&root.find_field("tree").unwrap().type_name),
+            [
+                "Cow<'a, crate::net::Mode>",
+                "Vec<crate::app::Tree<crate::net::Mode>>",
+                "crate::net::Limits<crate::net::Mode>",
+            ]
+        );
+        // The parameter hides the module's own `N`.
+        assert_eq!(fields("crate::app::Bytes<4>"), ["[u8; 4]"]);
+        assert_eq!(fields("crate::app::Two<u8>"), ["u8", "Vec<u8>"]);
+        assert_eq!(
+            fields("crate::app::Two"),
+            ["crate::net::Mode", "Vec<crate::net::Mode>"]
+        );
     }
 
     /// An alias named through a re-export stands for a type that may itself be

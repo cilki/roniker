@@ -51,7 +51,7 @@
 pub mod rust_analyzer;
 
 pub use rust_analyzer::{
-    Bound, EnumVariant, FieldInfo, LengthMode, Rule, RustAnalyzer, TypeInfo, TypeKind,
+    Bound, EnumVariant, FieldInfo, GenericParam, LengthMode, Rule, RustAnalyzer, TypeInfo, TypeKind,
 };
 
 /// The [`ron::Options`] an application reads its configuration with, and the

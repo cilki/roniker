@@ -567,10 +567,12 @@ fn generate_explicit_type_actions(
 /// `#[serde(rename)]`, whose name it is written by instead.
 fn written_type_name(type_name: &str, analyzer: &RustAnalyzer) -> String {
     let clean = super::navigation::written_through(type_name, analyzer, true);
-    let head = clean.split('<').next().unwrap_or(&clean);
-    match analyzer.get_type_info(head) {
+    match analyzer.get_type_info(&clean) {
         Some(info) => info.written_name().to_string(),
-        None => super::type_utils::short_name(head).to_string(),
+        None => {
+            let head = clean.split('<').next().unwrap_or(&clean);
+            super::type_utils::short_name(head).to_string()
+        }
     }
 }
 
@@ -863,7 +865,8 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
 
     // A custom type is spelled by its last path segment: a field declared
     // `config::Server` is written `Server(...)` in RON.
-    let short = super::type_utils::short_name(&clean).to_string();
+    let head = clean.split('<').next().unwrap_or(&clean);
+    let short = super::type_utils::short_name(head).to_string();
     // Constructor notation with no contents, for a named struct whose own
     // required fields come back as a `missing-required-field` diagnostic with a
     // nested action to finish the job.
@@ -3756,5 +3759,43 @@ mod tests {
             "Cfg(\n    srv: (host: \"\"),\n)",
             "the field goes into the empty value's own parens"
         );
+    }
+
+    /// A generic type's name is written without its arguments, which are no
+    /// RON, whether or not the analyzer has a definition of it.
+    #[test]
+    fn test_generic_type_is_written_without_its_arguments() {
+        let mut analyzer = RustAnalyzer::new();
+        for type_name in ["Limits<crate::Mode>", "crate::Unknown<crate::Mode>"] {
+            analyzer.add_type(TypeInfo {
+                name: format!("crate::{}", analyzer.type_count()),
+                kind: TypeKind::Struct(vec![FieldInfo {
+                    name: "f".to_string(),
+                    type_name: type_name.to_string(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+        }
+        analyzer.add_type(TypeInfo {
+            name: "crate::Limits".to_string(),
+            generics: vec![crate::GenericParam {
+                name: "T".to_string(),
+                default: None,
+            }],
+            ..Default::default()
+        });
+        for (type_name, name) in [
+            ("Option<Limits<crate::Mode>>", "Limits"),
+            ("crate::Unknown<crate::Mode>", "Unknown"),
+        ] {
+            assert_eq!(written_type_name(type_name, &analyzer), name);
+        }
+        for (type_name, value) in [
+            ("Limits<crate::Mode>", "Limits()"),
+            ("crate::Unknown<crate::Mode>", "Unknown()"),
+        ] {
+            assert_eq!(generate_default_value(type_name, &analyzer), value);
+        }
     }
 }

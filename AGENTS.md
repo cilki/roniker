@@ -10,8 +10,8 @@ a language server over stdin/stdout.
   read with, by the application and by the server alike (see
   [RON extensions](#ron-extensions)).
 - `src/rust_analyzer.rs` holds the type model shared by both halves:
-  `RustAnalyzer`, `TypeInfo`, `TypeKind`, `FieldInfo`, `EnumVariant`, and the
-  serde `rename_all` conventions.
+  `RustAnalyzer`, `TypeInfo`, `TypeKind`, `FieldInfo`, `EnumVariant`,
+  `GenericParam`, and the serde `rename_all` conventions.
 - `src/rust_analyzer/rules.rs` holds `Rule`, what a field's `garde` attribute
   asks of its value (see [Value rules](#value-rules)).
 - `src/rust_analyzer/analyze.rs` parses Rust source with `syn` and extracts type
@@ -191,6 +191,21 @@ with a crate's name is read the same way, whether it is a workspace member's
 `crate::config::Server`; the name a dependency is given in `Cargo.toml` in place
 of its own is not known. Only a name none of this accounts
 for is left as written and looked up by tail like the root type.
+
+A generic struct or enum is read once for every use the registered types make
+of it, with the arguments in place of its type and const parameters: a field
+declared `Limits<u32>`, for a `struct Limits<T> { min: T, max: Option<T> }`, is
+checked, completed and hovered as a struct with a `min: u32` and a
+`max: Option<u32>`, and written `Limits(..)` or `(..)`. Arguments left out are
+filled in from the parameters' defaults (`struct Limits<T = u32>`). It works at
+any depth (`Vec<Limits<Setting<u8>>>`, a generic type's own fields), up to
+eight generic types inside each other, and for a root type that is such a use,
+either by its name (`Settings<Production>`) or through an alias
+(`type Configuration = Settings<Production>`). Renaming a field renames it in
+every use of the type. A type registered by hand lists its parameters in
+`TypeInfo::generics`. Two things are not followed: an associated type
+(`T::Port`) and the default of a generic *alias*'s parameter
+(`type Pair<T = u8> = (T, T)` used as a bare `Pair`), both an `unknown-type`.
 
 A struct, enum, type alias, inline module, field or variant behind a
 `#[cfg(...)]` is read only if the predicate holds for the build the analyzer

@@ -644,7 +644,7 @@ impl LanguageServer for Backend {
         for (node, owner) in fields {
             // When either side can't be resolved, fall back to matching by name
             if let (Some(target), Some(owner)) = (target_type, owner)
-                && target.name != owner.name
+                && target.declared_path() != owner.declared_path()
             {
                 continue;
             }
@@ -3929,6 +3929,64 @@ mod tests {
         assert_eq!(renamed(1, 8).await, keys);
         assert_eq!(renamed(1, 24).await, keys);
         assert_eq!(renamed(2, 13).await, values);
+    }
+
+    /// `Limits<u8>` and `Limits<String>` are one declaration, whose field is
+    /// renamed in both; hover tells them apart.
+    #[cfg(feature = "analyze")]
+    #[tokio::test]
+    async fn test_rename_covers_every_use_of_a_generic_type() {
+        let mut analyzer = RustAnalyzer::with_root_type("crate::Config");
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                pub struct Config { a: Limits<u8>, b: Limits<String>, c: Other }
+                pub struct Limits<T> { min: T }
+                pub struct Other { min: u8 }
+                "#,
+            )
+            .unwrap();
+        let service = create_test_backend_with_analyzer(analyzer).await;
+        let backend = service.inner();
+        let uri = "file:///test.ron".parse::<Uri>().unwrap();
+        let content = "(a: (min: 1), b: (min: \"x\"), c: (min: 1))";
+        backend
+            .documents
+            .write()
+            .await
+            .insert(uri.to_string(), Document::new(content.to_string()));
+        let at = |character| TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: Position::new(0, character),
+        };
+
+        let edit = backend
+            .rename(RenameParams {
+                text_document_position: at(5),
+                new_name: "least".to_string(),
+                work_done_progress_params: Default::default(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let columns: Vec<u32> = edit.changes.unwrap()[&uri]
+            .iter()
+            .map(|edit| edit.range.start.character)
+            .collect();
+        assert_eq!(columns, [5, 18]);
+
+        for (character, expected) in [(5, "min: u8"), (18, "min: String")] {
+            let hover = backend
+                .hover(HoverParams {
+                    text_document_position_params: at(character),
+                    work_done_progress_params: Default::default(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(format!("{hover:?}").contains(expected), "{hover:?}");
+        }
     }
 
     /// A tuple held by a `Some(..)` is written straight in its parentheses

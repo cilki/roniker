@@ -820,6 +820,23 @@ pub struct TypeInfo {
     /// them.
     #[serde(default)]
     pub custom_deserialize: bool,
+    /// The type and const parameters of a generic struct or enum, in order,
+    /// which its fields are declared with: the `T` of a
+    /// `struct Limits<T> { min: T, max: T }`. A field declared `Limits<u32>` is
+    /// read as a type of its own with the arguments in their place, which
+    /// [`RustAnalyzer::get_type_info`] finds under that name.
+    #[serde(default)]
+    pub generics: Vec<GenericParam>,
+}
+
+/// A type or const parameter of a generic type. Lifetimes are not listed: a
+/// document says nothing about them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenericParam {
+    pub name: String,
+    /// What it stands for where a use leaves it out, `struct Limits<T = u32>`.
+    #[serde(default)]
+    pub default: Option<String>,
 }
 
 impl TypeInfo {
@@ -827,9 +844,16 @@ impl TypeInfo {
     /// container `rename` if it has one, otherwise the last segment of its
     /// path (`crate::config::Server` is written `Server(..)`).
     pub fn written_name(&self) -> &str {
-        self.rename
-            .as_deref()
-            .unwrap_or_else(|| self.name.rsplit("::").next().unwrap_or(&self.name))
+        self.rename.as_deref().unwrap_or_else(|| {
+            let path = self.declared_path();
+            path.rsplit("::").next().unwrap_or(path)
+        })
+    }
+
+    /// The path the type is declared under: its name, without the arguments
+    /// that tell one use of a generic type (`crate::Limits<u32>`) from another.
+    pub(crate) fn declared_path(&self) -> &str {
+        self.name.split('<').next().unwrap_or(&self.name)
     }
 
     pub fn fields(&self) -> Option<&Vec<FieldInfo>> {
@@ -986,6 +1010,11 @@ pub struct RustAnalyzer {
     /// `path_tails`; never serialized, since it is derivable.
     #[serde(skip)]
     effective_fields: OnceLock<HashMap<String, Vec<(String, FieldInfo)>>>,
+    /// The generic types as the registered types use them, each with its
+    /// arguments in place of its parameters: see [`Self::instances`]. Built on
+    /// first use and dropped whenever the cache changes, like `path_tails`.
+    #[serde(skip)]
+    instances: OnceLock<HashMap<String, TypeInfo>>,
 }
 
 impl Default for RustAnalyzer {
@@ -1005,6 +1034,7 @@ impl RustAnalyzer {
             imports: Default::default(),
             path_tails: OnceLock::new(),
             effective_fields: OnceLock::new(),
+            instances: OnceLock::new(),
         }
     }
 
@@ -1018,9 +1048,16 @@ impl RustAnalyzer {
 
     /// Get the TypeInfo for the root type, if one is set.
     pub fn root_type_info(&self) -> Option<&TypeInfo> {
-        self.root_type
-            .as_deref()
-            .and_then(|t| self.get_type_info(t))
+        let root = self.root_type.as_deref()?;
+        self.get_type_info(root)
+            .or_else(|| self.get_type_info(&self.aliased_root_type()?))
+    }
+
+    /// What the root type stands for when it is an alias, as in
+    /// `type Configuration = Settings<Production>`.
+    fn aliased_root_type(&self) -> Option<String> {
+        let root = self.root_type.as_deref()?;
+        expand_type_aliases(root, &self.type_aliases, ALIAS_EXPANSION_DEPTH)
     }
 
     /// Register a type directly with the analyzer.
@@ -1091,6 +1128,7 @@ impl RustAnalyzer {
     fn invalidate_derived(&mut self) {
         self.path_tails.take();
         self.effective_fields.take();
+        self.instances.take();
     }
 
     /// Every `::`-delimited tail of every registered type path, mapped to the
@@ -1173,20 +1211,97 @@ impl RustAnalyzer {
     fn effective_fields_index(&self) -> &HashMap<String, Vec<(String, FieldInfo)>> {
         self.effective_fields.get_or_init(|| {
             self.type_cache
-                .iter()
-                .map(|(name, info)| (name.clone(), info.effective_fields(self)))
+                .values()
+                .chain(self.instances().values())
+                .map(|info| (info.name.clone(), info.effective_fields(self)))
                 .collect()
         })
     }
 
-    pub fn get_type_info(&self, type_path: &str) -> Option<&TypeInfo> {
-        // Strip whitespace from the lookup key. Type names extracted from `syn`
-        // via `quote!(#ty).to_string()` are tokenized with spaces around `::`
-        // and `<>`, but cache keys are stored space-free. Without this every
-        // call site would have to remember to pre-normalize.
-        let normalized = normalize_type_name(type_path);
-        let lookup = normalized.as_ref();
+    /// Every use the registered types and the root type make of a generic
+    /// type, keyed by the way it is written (`Limits<u32>`) and by its full
+    /// name (`crate::config::Limits<u32>`).
+    ///
+    /// The rest of the crate reads a type by its name, and `Limits<u32>` was
+    /// the name of nothing: every value written for a field declared that way
+    /// was an `unknown-type`, and what was inside it went unchecked. With each
+    /// use a type like any other, nothing else has to know about parameters.
+    fn instances(&self) -> &HashMap<String, TypeInfo> {
+        self.instances.get_or_init(|| {
+            let mut instances = HashMap::new();
+            if self.type_cache.values().all(|t| t.generics.is_empty()) {
+                return instances;
+            }
+            // The fields of a generic type itself say nothing until it is
+            // used: a `Vec<Limits<T>>` is one of whatever `T` then is.
+            for info in self.type_cache.values().filter(|t| t.generics.is_empty()) {
+                for field in info.all_fields() {
+                    self.instantiate_in(&field.type_name, INSTANCE_DEPTH, &mut instances);
+                }
+            }
+            for root in [self.root_type.clone(), self.aliased_root_type()] {
+                self.instantiate_in(&root.unwrap_or_default(), INSTANCE_DEPTH, &mut instances);
+            }
+            instances
+        })
+    }
 
+    /// Adds to `instances` every use of a generic type in `type_name`, and
+    /// those its own fields make in turn, `depth` types deep.
+    fn instantiate_in(
+        &self,
+        type_name: &str,
+        depth: usize,
+        instances: &mut HashMap<String, TypeInfo>,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        // The spelling a use is looked up by, at whatever depth in the type.
+        let clean = normalize_type_name(type_name);
+        let mut uses = Vec::new();
+        replace_paths(&clean, |path, after| {
+            let generic = self
+                .registered_type(path)
+                .filter(|info| !info.generics.is_empty())?;
+            let (arguments, past) = generic_arguments(after).unwrap_or((Vec::new(), after));
+            let written = &after[..after.len() - past.len()];
+            uses.push((format!("{path}{written}"), generic, arguments));
+            // Left as written, so that the arguments are gone through too.
+            None
+        });
+        for (key, generic, arguments) in uses {
+            if instances.contains_key(&key) {
+                continue;
+            }
+            let Some(instance) = generic.instantiated(arguments) else {
+                continue;
+            };
+            instances.insert(key, instance.clone());
+            instances.insert(instance.name.clone(), instance.clone());
+            for field in instance.all_fields() {
+                self.instantiate_in(&field.type_name, depth - 1, instances);
+            }
+        }
+    }
+
+    /// The type registered under `type_path`, or a `::`-delimited tail of its
+    /// path, or that a type alias of that name stands for. A use of a generic
+    /// type, `Limits<u32>`, is found the way a registered type's field spells
+    /// it or by its full name, with its arguments in place of its parameters.
+    pub fn get_type_info(&self, type_path: &str) -> Option<&TypeInfo> {
+        let clean = normalize_type_name(type_path);
+        match self.registered_type(&clean) {
+            Some(info) if info.generics.is_empty() => Some(info),
+            // A generic type named without arguments may have defaults for
+            // them all, and is a use of it like any other.
+            registered => self.instances().get(clean.as_ref()).or(registered),
+        }
+    }
+
+    /// The type registered under the already-normalized `lookup`, a generic
+    /// one as it is declared.
+    fn registered_type(&self, lookup: &str) -> Option<&TypeInfo> {
         // Resolve type aliases first
         let resolved_type = self
             .type_aliases
@@ -1256,15 +1371,19 @@ impl RustAnalyzer {
     /// `#[serde(deserialize_with = "...")]` is not asked: its value is never
     /// held to its declared type, so the type has no need to be known. Nor
     /// are the fields of a type with a `Deserialize` of its own
-    /// ([`TypeInfo::custom_deserialize`]), which no document writes.
+    /// ([`TypeInfo::custom_deserialize`]), which no document writes. A generic
+    /// type is asked about as it is used, its parameters being no types.
     ///
     /// # Returns
     /// A list of (type_name, field_name, unknown_type) tuples for any unknown types found.
     pub fn validate_field_types(&self) -> Vec<(String, String, String)> {
         let mut errors = Vec::new();
 
-        for type_info in self.type_cache.values() {
-            if type_info.custom_deserialize {
+        // An instance is listed under the way it is written as well.
+        let instances = self.instances().iter();
+        let instances = instances.filter_map(|(key, info)| (*key == info.name).then_some(info));
+        for type_info in self.type_cache.values().chain(instances) {
+            if type_info.custom_deserialize || !type_info.generics.is_empty() {
                 continue;
             }
             for field in type_info.all_fields() {
@@ -1315,6 +1434,44 @@ impl RustAnalyzer {
 /// another. Rust rejects a cyclic alias, so this only bounds a cycle handed
 /// to [`RustAnalyzer::add_type_alias`] by hand.
 const ALIAS_EXPANSION_DEPTH: usize = 8;
+
+/// How many generic types deep [`RustAnalyzer::instances`] goes into the fields
+/// of one for the uses it makes of others. Rust rejects a type whose fields
+/// make ever larger uses of it (`next: Box<Node<(T, T)>>`) once it is
+/// deserialized, so this only bounds one that no document is written for.
+const INSTANCE_DEPTH: usize = 8;
+
+impl TypeInfo {
+    /// This generic type with `arguments` in place of its parameters, the
+    /// ones left out filled in from their defaults. `None` when they don't
+    /// pair up.
+    fn instantiated(&self, mut arguments: Vec<String>) -> Option<Self> {
+        if arguments.len() > self.generics.len() {
+            return None;
+        }
+        // A default may name the parameters before it: `<T, U = Vec<T>>`.
+        let substitute = |type_name: &str, arguments: &[String]| {
+            replace_paths(type_name, |path, after| {
+                let index = self.generics.iter().position(|param| param.name == path)?;
+                Some((arguments.get(index)?.clone(), after))
+            })
+            .unwrap_or_else(|| type_name.to_string())
+        };
+        for param in &self.generics[arguments.len()..] {
+            let default = substitute(param.default.as_deref()?, &arguments);
+            arguments.push(normalize_type_name(&default).into_owned());
+        }
+        let mut instance = Self {
+            name: format!("{}<{}>", self.name, arguments.join(",")),
+            generics: Vec::new(),
+            ..self.clone()
+        };
+        for field in declared_fields_mut(&mut instance) {
+            field.type_name = substitute(&field.type_name, &arguments);
+        }
+        Some(instance)
+    }
+}
 
 /// Rewrite the declared type of every field of `type_info`, a variant's
 /// fields included, with the aliases in `aliases` expanded.
@@ -1379,7 +1536,7 @@ fn expand_type_aliases(
 /// the path's place and where to carry on from, or `None` to leave it.
 fn replace_paths<'a>(
     type_name: &'a str,
-    replace: impl Fn(&'a str, &'a str) -> Option<(String, &'a str)>,
+    mut replace: impl FnMut(&'a str, &'a str) -> Option<(String, &'a str)>,
 ) -> Option<String> {
     // A module is named after its file, which may hold a `-`:
     // `crate::bin::my-tool::Config`.
@@ -2111,5 +2268,36 @@ mod tests {
                 "Other<u8>",
             ]
         );
+    }
+
+    /// A type whose fields make ever larger uses of it is no type serde can
+    /// deserialize, and looking one up has to end all the same.
+    #[test]
+    fn test_ever_larger_uses_of_a_generic_type_end() {
+        let mut analyzer = RustAnalyzer::new();
+        let type_with = |name: &str, generics: &[&str], type_name: &str| TypeInfo {
+            name: name.to_string(),
+            kind: TypeKind::Struct(vec![FieldInfo {
+                name: "next".to_string(),
+                type_name: type_name.to_string(),
+                ..Default::default()
+            }]),
+            generics: generics
+                .iter()
+                .map(|name| GenericParam {
+                    name: name.to_string(),
+                    default: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        analyzer.add_type(type_with("crate::Node", &["T"], "Box<Node<(T, T)>>"));
+        analyzer.add_type(type_with("crate::Config", &[], "Node<u8>"));
+
+        let node = analyzer.get_type_info("Node<u8>").unwrap();
+        assert_eq!(node.name, "crate::Node<u8>");
+        assert_eq!(node.fields().unwrap()[0].type_name, "Box<Node<(u8, u8)>>");
+        // Arguments that don't pair up with the parameters name no use of it.
+        assert!(analyzer.get_type_info("Node<u8,u8>").is_none());
     }
 }

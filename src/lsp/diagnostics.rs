@@ -8822,6 +8822,98 @@ fBnNXu8s8S6j2kLDdwBJtDmoUaWE2/PoOHUyskPh";
         assert_eq!(header("Config(host: \"h\", port: 1)"), Vec::new());
     }
 
+    /// A value written for a generic type is checked with the arguments the
+    /// field gives it, and against `ron`'s own verdict. It was an `unknown-type`
+    /// whatever was written.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_generic_type_is_checked_with_its_arguments() {
+        use serde::Deserialize;
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Config {
+            #[serde(default)]
+            limits: Option<Limits<u8>>,
+            #[serde(default)]
+            named: Option<Limits<Mode>>,
+            #[serde(default)]
+            lists: Vec<Limits<Vec<u8>>>,
+            #[serde(default)]
+            setting: Option<Setting<Limits<u8>>>,
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Limits<T> {
+            min: T,
+            max: Option<T>,
+        }
+        #[derive(Deserialize)]
+        enum Mode {
+            Fast,
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        enum Setting<T> {
+            Auto,
+            Fixed(T),
+        }
+
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                pub struct Config {
+                    #[serde(default)] pub limits: Option<Limits<u8>>,
+                    #[serde(default)] pub named: Option<Limits<Mode>>,
+                    #[serde(default)] pub lists: Vec<Limits<Vec<u8>>>,
+                    #[serde(default)] pub setting: Option<Setting<Limits<u8>>>,
+                }
+                pub struct Limits<T> { pub min: T, pub max: Option<T> }
+                pub enum Mode { Fast }
+                pub enum Setting<T> { Auto, Fixed(T) }
+                "#,
+            )
+            .unwrap();
+        let config = analyzer.get_type_info("crate::Config").unwrap();
+        for (content, expected) in [
+            ("(limits: (min: 1, max: 2))", None),
+            ("(limits: Limits(min: 1))", None),
+            ("(limits: Some(min: 1))", None),
+            ("(limits: (min: 300))", Some("300 is out of range for u8")),
+            ("(limits: (max: 1))", Some("Required fields: min")),
+            ("(limits: 5)", Some("expected Limits, got integer")),
+            ("(named: (min: Fast))", None),
+            ("(named: (min: 1))", Some("expected Mode, got integer")),
+            ("(lists: [(min: [1])])", None),
+            ("(lists: [(min: [\"a\"])])", Some("expected u8, got string")),
+            ("(setting: Auto)", None),
+            ("(setting: Fixed(min: 1))", None),
+            (
+                "(setting: Fixed(min: \"a\"))",
+                Some("expected u8, got string"),
+            ),
+        ] {
+            assert_eq!(
+                crate::ron_options().from_str::<Config>(content).is_ok(),
+                expected.is_none(),
+                "ron on {content}"
+            );
+            let errors: Vec<String> = validate_ron_with_analyzer(content, None, config, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect();
+            match expected {
+                None => assert!(errors.is_empty(), "{content}: {errors:?}"),
+                Some(expected) => assert!(
+                    matches!(errors.as_slice(), [only] if only.contains(expected)),
+                    "{content} should report {expected:?}, got {errors:?}"
+                ),
+            }
+        }
+    }
+
     /// Parentheses around nothing but space, `( )`, and around a single value,
     /// `(5)`, are read as `ron` reads them: a struct with no field written or a
     /// unit, and a tuple of one. The grammar knows neither, and the field
