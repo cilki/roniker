@@ -1,10 +1,12 @@
-use super::navigation::{Place, holds_itself, written_fields};
+use super::navigation::{
+    Place, Slot, holds_itself, type_in_some, type_inside, value_type, written_fields,
+    written_through,
+};
 use super::tree_sitter_parser;
 use super::type_utils::{
     MAP_WRAPPERS, NewtypePayload, TRANSPARENT_WRAPPERS, array_element_type, extract_inner_type,
-    is_number_type, is_option_through_wrappers, is_wrapped_by, map_entry_types, missing_fields,
-    newtype_payload, normalize_type, position_types, ron_identifier, tuple_element_types,
-    variant_written_fields, wrapped_type,
+    is_number_type, is_wrapped_by, missing_fields, newtype_payload, normalize_type, position_types,
+    ron_identifier, tuple_element_types, variant_written_fields, wrapped_type,
 };
 use crate::rust_analyzer::{
     EnumVariant, FieldInfo, RustAnalyzer, StdShape, TypeInfo, TypeKind, std_type,
@@ -15,155 +17,11 @@ use tower_lsp_server::ls_types::{
 };
 use tree_sitter::{Node, Tree};
 
-/// A value the cursor is at, or where one is about to be written: none of it is
-/// typed yet (`mode: |`), or a word is half typed (`mode: Pr|`), which the
-/// client filters what is offered by, so both are offered the same.
-struct ValueSlot {
-    /// The type of the value. Directly in a `Some(..)` it is the whole of what
-    /// the `Option` holds: a struct or a tuple held there is written without
-    /// parentheses of its own, so the cursor may be at a field name or a
-    /// position of it. For the type of a value written there, see
-    /// [`Self::written`].
-    ///
-    /// `None` when nothing declares it: the field is unknown, or a container
-    /// around the cursor is not what its type is written as.
-    declared: Option<String>,
-    /// The last step taken into the containers between the start of the field's
-    /// value and the cursor, if it is inside of any.
-    step: Option<ValueStep>,
-    /// The type of the value whose position this is, after a
-    /// [`ValueStep::TupleElement`].
-    tuple: Option<String>,
-    /// Whether the cursor is on the name of a value whose parentheses are
-    /// already written — `Serv|erConfig(host: "x")`, `cus|tom(verbosity: 3)` —
-    /// so only the name is inserted, not another pair of them.
-    on_name: bool,
-}
-
-impl ValueSlot {
-    /// The slot `cursor` (a byte offset) is at in `value`, a value declared as
-    /// `declared`, or in the space for one when `value` is `None`: found by
-    /// descending through the containers the cursor is inside of, an array, a
-    /// `Some(...)`, a map, a tuple.
-    fn at(
-        declared: Option<String>,
-        value: Option<Node>,
-        content: &str,
-        cursor: usize,
-        analyzer: &RustAnalyzer,
-    ) -> Self {
-        let mut slot = Self {
-            declared,
-            step: None,
-            tuple: None,
-            on_name: false,
-        };
-        let mut current = value;
-        while let Some(node) = current {
-            let Some((step, inner)) = step_into(&node, content, cursor) else {
-                slot.on_name = tree_sitter_parser::is_struct_value(&node, content)
-                    && tree_sitter_parser::cursor_on_struct_name(&node, cursor);
-                break;
-            };
-            slot = slot.inside(step, analyzer);
-            current = inner;
-        }
-        slot
-    }
-
-    /// The slot one `step` inside the value written in this one.
-    fn inside(self, step: ValueStep, analyzer: &RustAnalyzer) -> Self {
-        // `Some(Some(..))` is the inner `Option`'s own spelling.
-        let nested_option = matches!(step, ValueStep::Some(_))
-            && self
-                .declared
-                .as_deref()
-                .is_some_and(|held| is_option_through_wrappers(&normalize_type(held)));
-        let container = match nested_option {
-            true => self.declared,
-            false => self.written(analyzer),
-        };
-        Self {
-            declared: container
-                .as_deref()
-                .and_then(|container| step.apply(container, analyzer)),
-            step: Some(step),
-            tuple: container.filter(|_| matches!(step, ValueStep::TupleElement(_))),
-            on_name: false,
-        }
-    }
-
-    /// The type of the value written out here: in a `Some(1, Fast)`, whose
-    /// values go straight in the `Some` (see [`NewtypePayload`]), that of the
-    /// position it is written in, and otherwise [`Self::declared`].
-    fn written(self, analyzer: &RustAnalyzer) -> Option<String> {
-        let declared = self.declared?;
-        if let Some(ValueStep::Some(index)) = self.step
-            && let NewtypePayload::Tuple { fields, .. } = newtype_payload(&declared, analyzer)
-        {
-            return fields.get(index).map(|field| field.type_name.clone());
-        }
-        Some(declared)
-    }
-}
-
-/// One step from the type a field is declared as down to the type of the value
-/// the cursor is in. Without them a cursor inside `shapes: [|]` was completed
-/// as though it were the whole `Vec<Shape>`, and offered another `[]` where a
-/// `Shape` belongs.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum ValueStep {
-    /// An element of a sequence or set, written `[...]`.
-    Element,
-    /// What an `Option`'s `Some(...)` wraps, at the position the cursor is
-    /// at among the values written in it: a tuple held there is written with
-    /// its values straight in the `Some` (`unwrap_variant_newtypes`).
-    Some(usize),
-    /// The key of a map entry, written `{key: value}`.
-    MapKey,
-    /// The value of a map entry.
-    MapValue,
-    /// The element at this position of a tuple or fixed-size array, both
-    /// written `(a, b, ...)`.
-    TupleElement(usize),
-}
-
-impl ValueStep {
-    /// The type of the value one step inside a value declared as `declared`,
-    /// or `None` when `declared` is not the container the document wrote.
-    fn apply(self, declared: &str, analyzer: &RustAnalyzer) -> Option<String> {
-        // What the document writes straight through holds the container: a
-        // `Box`, a newtype struct (the `[..]` of a `Tags(Vec<Tag>)`) and,
-        // for any container but its own `Some(..)`, an `Option`, which
-        // `implicit_some` has written as the bare `[..]` too.
-        let through_option = !matches!(self, ValueStep::Some(_));
-        let clean = super::navigation::written_through(declared, analyzer, through_option);
-        match self {
-            ValueStep::Element => array_element_type(&clean),
-            ValueStep::Some(_) => extract_inner_type(&clean, "Option<"),
-            ValueStep::MapKey => map_entry_types(&clean).map(|(key, _)| key),
-            ValueStep::MapValue => map_entry_types(&clean).map(|(_, value)| value),
-            ValueStep::TupleElement(index) => match position_types(&clean, analyzer) {
-                Some(types) => types.get(index).copied(),
-                // Parentheses written for a type that is not a tuple are that
-                // value's own — an unnamed struct, `(host: "x")` — so the
-                // cursor is still completing the declared type itself.
-                None => return Some(declared.to_string()),
-            },
-        }
-        .map(str::to_string)
-    }
-}
-
-/// The step into `value` when it is a container that `cursor` (a byte offset)
-/// is inside of: an array, a `Some(...)`, a map, a tuple. With it comes the
-/// value the cursor is on in there — `None` when it is in the space between
+/// Where in `value` the `cursor` (a byte offset) is, when that is a container
+/// it is inside of: an array, a `Some(...)`, a map, a tuple. With the slot comes
+/// the value the cursor is on in it — `None` when it is in the space between
 /// values, where a new one is about to be written.
-fn step_into<'a>(
-    value: &Node<'a>,
-    content: &str,
-    cursor: usize,
-) -> Option<(ValueStep, Option<Node<'a>>)> {
+fn slot_at<'a>(value: &Node<'a>, content: &str, cursor: usize) -> Option<(Slot, Option<Node<'a>>)> {
     use super::ts_utils;
 
     if !inside_delimiters(value, cursor) {
@@ -173,21 +31,18 @@ fn step_into<'a>(
     let at_cursor = |values: Vec<Node<'a>>| values.into_iter().find(contains);
     Some(match ts_utils::value_kind(value, content) {
         "array" => (
-            ValueStep::Element,
+            Slot::Element,
             at_cursor(ts_utils::array_elements(value, content)),
         ),
-        // A `Some(..)` holding a tuple's values (`Some(1, |)`) is stepped
-        // into like one holding a single value, at the position the
-        // cursor is at.
         "struct" if !tree_sitter_parser::is_struct_value(value, content) => (
-            ValueStep::Some(element_index(value, cursor)),
+            Slot::Some,
             at_cursor(ts_utils::struct_values(value, content)),
         ),
         "map" => {
             // Between entries a new key is about to be written.
             let entries = ts_utils::children_by_kind(value, "map_entry");
             let Some(entry) = at_cursor(entries) else {
-                return Some((ValueStep::MapKey, None));
+                return Some((Slot::MapKey, None));
             };
             // Past the entry's colon is its value; before it, its key. A
             // comment on either side of the colon is neither.
@@ -198,20 +53,20 @@ fn step_into<'a>(
             let key = halves.next();
             match ts_utils::child_by_kind(&entry, ":") {
                 Some(colon) if cursor >= colon.end_byte() => (
-                    ValueStep::MapValue,
+                    Slot::MapValue,
                     halves.find(|value| value.start_byte() >= colon.end_byte() && contains(value)),
                 ),
-                _ => (ValueStep::MapKey, key),
+                _ => (Slot::MapKey, key),
             }
         }
         // The element the cursor is at is the one after however many
         // commas precede it.
         "tuple" => (
-            ValueStep::TupleElement(element_index(value, cursor)),
+            Slot::Position(element_index(value, cursor)),
             at_cursor(ts_utils::tuple_elements(value, content)),
         ),
         // Where a tuple's first element is about to be written.
-        "unit" => (ValueStep::TupleElement(0), None),
+        "unit" => (Slot::Position(0), None),
         _ => return None,
     })
 }
@@ -398,62 +253,6 @@ impl Gaps {
     }
 }
 
-/// The value `cursor` is completing, or `None` when it is at a field's name
-/// instead. `node` is the tree's node there, and `place` that of the innermost
-/// struct value the cursor is in the parentheses of.
-fn value_slot(
-    tree: &Tree,
-    node: Node,
-    content: &str,
-    cursor: usize,
-    place: &Place,
-) -> Option<ValueSlot> {
-    use super::ts_utils;
-
-    // Walk outward from the cursor and stop at whichever comes first: the body
-    // of a struct, or a field. Looking only for a `field` ancestor is not
-    // enough, because a nested struct is itself the value of an enclosing
-    // field — a cursor anywhere inside `server: ServerConfig(...)` would be
-    // read as the `server` field's value position, so field names of the
-    // nested struct were never offered.
-    for ancestor in ts_utils::ancestors(tree, node) {
-        match ancestor.kind() {
-            // Inside this struct's parentheses. A cursor still on the struct's
-            // own name is not in the body yet, so it falls through to the
-            // enclosing field instead. A `Some(..)` has no fields to name
-            // either: what it wraps is the enclosing field's value.
-            //
-            // The cursor's deepest node is unreliable here — at the end of a
-            // value being typed it is the struct rather than the value — so
-            // the struct's own fields are what decide.
-            "struct" if inside_struct_body(&ancestor, content, cursor) => {
-                let field = ts_utils::struct_fields(&ancestor)
-                    .into_iter()
-                    .find(|field| field.start_byte() <= cursor && cursor <= field.end_byte())?;
-                return value_slot_in_field(&field, content, cursor, place);
-            }
-            "field" => return value_slot_in_field(&ancestor, content, cursor, place),
-            _ => {}
-        }
-    }
-
-    // In no struct value and no field. A root newtype or tuple struct is
-    // written as the value it holds or as its values in order, `[..]` or
-    // `("a", ..)`, so what is completed is that value, or one inside it.
-    let root = place.owner.filter(|root| root.is_positional())?;
-    let value = ts_utils::find_main_value(tree)
-        .filter(|value| !value.is_error())
-        .filter(|value| value.start_byte() <= cursor && cursor <= value.end_byte())?;
-    let declared = Some(root.name.clone());
-    Some(ValueSlot::at(
-        declared,
-        Some(value),
-        content,
-        cursor,
-        place.analyzer,
-    ))
-}
-
 /// Whether `node` is a struct value and `cursor` is inside its parentheses
 /// rather than on the struct name that precedes them. A `Some(..)` is no
 /// struct of its own: what it wraps is the enclosing value — unless it is
@@ -465,6 +264,13 @@ fn inside_struct_body(node: &Node, content: &str, cursor: usize) -> bool {
         && super::ts_utils::child_by_kind(node, "(").is_some_and(|open| cursor >= open.end_byte())
 }
 
+/// Whether `cursor` is on the name in front of the parentheses of `node`, a
+/// struct value.
+fn on_struct_name(node: &Node, content: &str, cursor: usize) -> bool {
+    tree_sitter_parser::is_struct_value(node, content)
+        && tree_sitter_parser::cursor_on_struct_name(node, cursor)
+}
+
 /// The position inside the parenthesized `node` that `cursor` is at: one past
 /// however many commas precede it.
 fn element_index(node: &Node, cursor: usize) -> usize {
@@ -472,38 +278,6 @@ fn element_index(node: &Node, cursor: usize) -> usize {
         .iter()
         .filter(|comma| comma.end_byte() <= cursor)
         .count()
-}
-
-/// The value `cursor` is completing somewhere within `field_node`, a field of
-/// `place`: `None` until the cursor is past the field's name.
-fn value_slot_in_field(
-    field_node: &Node,
-    content: &str,
-    cursor: usize,
-    place: &Place,
-) -> Option<ValueSlot> {
-    use super::ts_utils;
-
-    // The grammar makes every `field` an identifier, a colon and a value.
-    let name_node = field_node.child(0)?;
-    let value_node = ts_utils::field_value(field_node)?;
-    if cursor <= name_node.end_byte() {
-        return None;
-    }
-    let declared =
-        ts_utils::node_text(&name_node, content).and_then(|name| declared_type(place, name));
-    Some(ValueSlot::at(
-        declared,
-        Some(value_node),
-        content,
-        cursor,
-        place.analyzer,
-    ))
-}
-
-/// The type the field a document names `name` is declared as in `place`.
-fn declared_type(place: &Place, name: &str) -> Option<String> {
-    Some(place.field_written_as(name)?.type_name.clone())
 }
 
 /// Generate completions for `position` in a document whose root value is of the
@@ -546,53 +320,146 @@ pub fn generate_completions_for_type(
     // fields are the ones completed. On the name of a value, `Serv|er(..)`, it
     // is the one around that value: the name is the outer one's to decide.
     let node = ts_utils::node_at_position(tree, content, position);
-    let value = node.and_then(|node| {
-        ts_utils::ancestors(tree, node).find(|node| inside_struct_body(node, content, cursor))
-    });
-    let place = match &value {
-        Some(value) => Place::at(analyzer, Some(root), tree, value, content),
+    let ancestors = node.map_or(Vec::new(), |node| ts_utils::ancestors(tree, node).collect());
+    let in_body = |node: &&Node| inside_struct_body(node, content, cursor);
+    let around = ancestors.iter().find(in_body);
+    let place = match around {
+        Some(node) => Place::at(analyzer, Some(root), tree, node, content),
         None => Place::root(analyzer, Some(root)),
     };
     let Some(owner) = place.owner else {
         return Vec::new();
     };
+    let contains = |node: &Node| node.start_byte() <= cursor && cursor <= node.end_byte();
 
-    match node.and_then(|node| value_slot(tree, node, content, cursor, &place)) {
-        Some(slot) => value_completions(slot, analyzer),
-        None => generate_field_completions(value.as_ref(), content, cursor, owner, analyzer),
+    // The field the cursor is in, unless a struct value is closer. It is looked
+    // for outwards from the cursor, since a comma missing further on puts it in
+    // an `ERROR` rather than straight in the struct — but the deepest node at
+    // the end of a value being typed is the struct, so its own fields are asked
+    // too.
+    let field = ancestors
+        .iter()
+        .find(|node| node.kind() == "field" || in_body(node))
+        .and_then(|node| match node.kind() {
+            "field" => Some(*node),
+            _ => ts_utils::struct_fields(node).into_iter().find(contains),
+        });
+    // Past the field's name is its value.
+    if let Some(field) = field
+        && field.child(0).is_some_and(|name| cursor > name.end_byte())
+        && let Some(value) = ts_utils::field_value(&field)
+    {
+        let declared = ts_utils::field_name(&field, content)
+            .and_then(|name| place.field_written_as(name))
+            .map(|field| field.type_name.clone());
+        return value_completions(declared, Some(value), content, cursor, analyzer);
     }
+    // A root newtype or tuple struct is written as the value it holds or as its
+    // values in order, `[..]` or `("a", ..)`, so what is completed is that
+    // value, or one inside it.
+    if around.is_none()
+        && owner.is_positional()
+        && let Some(value) = ts_utils::find_main_value(tree)
+        && !value.is_error()
+        && contains(&value)
+    {
+        let declared = Some(owner.name.clone());
+        return value_completions(declared, Some(value), content, cursor, analyzer);
+    }
+    generate_field_completions(around, content, cursor, owner, analyzer)
 }
 
-/// Completions for the value being written in `slot`.
-fn value_completions(slot: ValueSlot, analyzer: &RustAnalyzer) -> Vec<CompletionItem> {
-    if slot.on_name {
-        return slot
-            .written(analyzer)
-            .map(|t| generate_type_completions_by_type(&t, analyzer))
-            .unwrap_or_default()
-            .into_iter()
-            .map(name_only)
-            .collect();
+/// Completions for the value `cursor` is at in `value`, a value declared as
+/// `declared`, or in the space for one when `value` is `None`: found by
+/// descending through the containers the cursor is inside of.
+///
+/// None of the value the cursor is at is typed yet (`mode: |`), or a word of it
+/// is (`mode: Pr|`), which the client filters what is offered by, so both are
+/// offered the same. A type of `None` is one nothing declares: the field is
+/// unknown, or a container around the cursor is not what its type is written
+/// as.
+fn value_completions(
+    mut declared: Option<String>,
+    mut value: Option<Node>,
+    content: &str,
+    cursor: usize,
+    analyzer: &RustAnalyzer,
+) -> Vec<CompletionItem> {
+    while let Some(node) = value {
+        let Some((slot, inner)) = slot_at(&node, content, cursor) else {
+            // On the name of a value whose parentheses are already written —
+            // `Serv|erConfig(host: "x")`, `cus|tom(verbosity: 3)` — only the
+            // name is inserted, not another pair of them.
+            if on_struct_name(&node, content, cursor) {
+                let names = declared.map(|t| generate_type_completions_by_type(&t, analyzer));
+                return names
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(name_only)
+                    .collect();
+            }
+            break;
+        };
+        value = inner;
+        let Some(container) = declared else {
+            continue;
+        };
+        declared = type_inside(analyzer, &container, slot);
+        match slot {
+            Slot::Position(_) => {
+                // A struct value written without its name has nothing but its
+                // fields to tell it apart from a unit or a tuple, and parses as
+                // one until the first `name:` is typed: `(|)`, `(ho|)`.
+                if let Some(info) = value_type(analyzer, &container)
+                    && info.fields().is_some_and(|fields| !fields.is_empty())
+                    && !info.is_positional()
+                {
+                    return struct_field_completions(info, analyzer);
+                }
+                if declared.is_none() {
+                    // Past the last position there is nothing more to write.
+                    let clean = written_through(&container, analyzer, true);
+                    if position_types(&clean, analyzer).is_some() {
+                        return Vec::new();
+                    }
+                    // Parentheses written for a type that is not a tuple are
+                    // that value's own.
+                    declared = Some(container);
+                }
+            }
+            // Under `unwrap_variant_newtypes` a struct, a tuple or a unit held
+            // by a `Some` takes no parentheses of its own (see
+            // [`NewtypePayload`]): what goes in `Some(|)` for an
+            // `Option<Server>` is `Server`'s fields, and for an
+            // `Option<(u8, Mode)>` the values of each position in turn.
+            // Anything else is a single value, completed as one.
+            Slot::Some => {
+                let Some(held) = declared.take() else {
+                    continue;
+                };
+                let index = element_index(&node, cursor);
+                match newtype_payload(&held, analyzer) {
+                    NewtypePayload::Struct(info)
+                        if !inner.is_some_and(|n| on_struct_name(&n, content, cursor)) =>
+                    {
+                        return struct_field_completions(info, analyzer);
+                    }
+                    NewtypePayload::Tuple { .. } => {}
+                    NewtypePayload::Unit(_) => return Vec::new(),
+                    _ if index > 0 => return Vec::new(),
+                    _ => {}
+                }
+                declared = type_in_some(analyzer, held, index, inner.as_ref(), content);
+                if declared.is_none() {
+                    return Vec::new();
+                }
+            }
+            Slot::Element | Slot::MapKey | Slot::MapValue => {}
+        }
     }
-    // A struct value written without its name has nothing but its
-    // fields to tell it apart from a unit or a tuple, and parses as
-    // one until the first `name:` is typed: `(|)`, `(ho|)`.
-    if let Some(info) = slot
-        .tuple
-        .as_deref()
-        .and_then(|tuple| super::navigation::value_type(analyzer, tuple))
-        && info.fields().is_some_and(|fields| !fields.is_empty())
-        && !info.is_positional()
-    {
-        return struct_field_completions(info, analyzer);
-    }
-    match (slot.declared, slot.step) {
-        (Some(t), Some(ValueStep::Some(index))) => some_payload_completions(&t, index, analyzer),
-        (Some(t), _) => value_or_any_completions(&t, analyzer),
-        // A tuple whose type is known has no type for a position only
-        // when the cursor is past its last one.
-        (None, _) if slot.tuple.is_some() => Vec::new(),
-        (None, _) => get_all_workspace_types(analyzer),
+    match declared {
+        Some(declared) => value_or_any_completions(&declared, analyzer),
+        None => get_all_workspace_types(analyzer),
     }
 }
 
@@ -608,35 +475,6 @@ fn value_or_any_completions(type_name: &str, analyzer: &RustAnalyzer) -> Vec<Com
         get_all_workspace_types(analyzer)
     } else {
         completions
-    }
-}
-
-/// Completions in the parentheses of an `Option`'s `Some(..)` holding a value
-/// of `held`, at the `index`-th position among the values written there.
-///
-/// Under `unwrap_variant_newtypes` a struct, a tuple or a unit held by a
-/// `Some` takes no parentheses of its own (see [`NewtypePayload`]): what goes
-/// in `Some(|)` for an `Option<Server>` is `Server`'s fields, as it would be
-/// in `Server(|)`, and for an `Option<(u8, Mode)>` the values of each position
-/// in turn. Anything else is a single value, completed as one. Nothing is
-/// offered where nothing more can be written: in the `Some()` of a unit, or
-/// past the last value.
-fn some_payload_completions(
-    held: &str,
-    index: usize,
-    analyzer: &RustAnalyzer,
-) -> Vec<CompletionItem> {
-    match newtype_payload(held, analyzer) {
-        NewtypePayload::Struct(info) => struct_field_completions(info, analyzer),
-        NewtypePayload::Tuple { fields, .. } => fields
-            .get(index)
-            .map(|field| value_or_any_completions(&field.type_name, analyzer))
-            .unwrap_or_default(),
-        NewtypePayload::Unit(_) => Vec::new(),
-        NewtypePayload::Value | NewtypePayload::Unknown if index == 0 => {
-            value_or_any_completions(held, analyzer)
-        }
-        NewtypePayload::Value | NewtypePayload::Unknown => Vec::new(),
     }
 }
 
@@ -858,10 +696,7 @@ fn positional_completions(
         .into_iter()
         .find(|value| value.start_byte() <= cursor && cursor <= value.end_byte());
     let declared = Some(field.type_name.clone());
-    value_completions(
-        ValueSlot::at(declared, element, content, cursor, analyzer),
-        analyzer,
-    )
+    value_completions(declared, element, content, cursor, analyzer)
 }
 
 /// A snippet of a value named `name` whose (non-empty) `fields` are given as
@@ -971,7 +806,7 @@ fn generate_type_completions_by_type(
     field_type: &str,
     analyzer: &RustAnalyzer,
 ) -> Vec<CompletionItem> {
-    super::navigation::value_type(analyzer, field_type)
+    value_type(analyzer, field_type)
         .map(|info| workspace_type_completions(info, analyzer))
         .unwrap_or_default()
 }
@@ -2381,6 +2216,38 @@ mod tests {
             let position = Position::new(0, offset as u32);
             assert_eq!(
                 labels_at(&content, position, config, &analyzer),
+                expected,
+                "at the `|` of {marked}"
+            );
+        }
+    }
+
+    /// With the comma missing in front of a field like `other: Some(1)`, the
+    /// grammar puts the fields before it in an `ERROR` of their own, so they are
+    /// no children of the struct value they are written in. The cursor is still
+    /// at a field's value there, and not at a field's name.
+    #[test]
+    fn test_value_completed_with_a_comma_missing_further_on() {
+        let (server, analyzer) = nested_fixture();
+        let config = analyzer.get_type_info("AppConfig").unwrap();
+
+        for (root, marked, expected) in [
+            (
+                &server,
+                "ServerConfig(mode: |Production, host: \"a\" other: Some(1))",
+                &["Development", "Production"][..],
+            ),
+            (
+                config,
+                "AppConfig(debug: tr|ue, server: ServerConfig(host: \"a\") other: Some(1))",
+                &["true", "false"],
+            ),
+        ] {
+            let offset = marked.find('|').unwrap();
+            let content = marked.replace('|', "");
+            let position = Position::new(0, offset as u32);
+            assert_eq!(
+                labels_at(&content, position, root, &analyzer),
                 expected,
                 "at the `|` of {marked}"
             );

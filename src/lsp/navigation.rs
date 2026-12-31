@@ -3,8 +3,8 @@ use super::tree_sitter_parser::{is_struct_value, positional_values};
 use super::ts_utils;
 use super::type_utils::{
     NewtypePayload, TRANSPARENT_WRAPPERS, WrittenFields, array_element_type, extract_inner_type,
-    map_entry_types, newtype_payload, normalize_type, position_types, variant_written_fields,
-    wrapped_type,
+    is_option_through_wrappers, map_entry_types, newtype_payload, normalize_type, position_types,
+    variant_written_fields, wrapped_type,
 };
 use crate::rust_analyzer::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
 use std::borrow::Cow;
@@ -30,9 +30,10 @@ pub struct Place<'a> {
     variant: Option<&'a EnumVariant>,
     /// Whether the place is in a struct value at all.
     pub in_struct_value: bool,
-    /// The type declared for the value here by the field, the position or the
-    /// map entry it is written in. An array's elements and what a `Some(..)`
-    /// holds keep the type declared for the whole, which says what they are.
+    /// The type declared for the value here by what it is written in: a field,
+    /// a position, a map entry, an array, a `Some(..)`. The last two pass on
+    /// the type declared for them when it is none that is written that way, as
+    /// what is inside is most likely a value of it.
     declared: Option<Cow<'a, str>>,
 }
 
@@ -77,19 +78,19 @@ impl<'a> Place<'a> {
             "field" => ts_utils::field_name(node, content)
                 .and_then(|name| self.field_written_as(name))
                 .map(|field| Cow::Borrowed(field.type_name.as_str())),
-            "map_entry" => self.declared.as_deref().and_then(|declared| {
-                let (key_type, value_type) = map_types(self.analyzer, declared)?;
+            "map_entry" => {
                 // The key is the entry's first value, whether or not the rest
                 // of the entry has been typed yet.
                 let mut walk = node.walk();
                 let key = node
                     .named_children(&mut walk)
                     .find(|value| !ts_utils::is_comment(value) && !value.is_missing());
-                Some(Cow::Owned(match key {
-                    Some(key) if key.id() == child.id() => key_type,
-                    _ => value_type,
-                }))
-            }),
+                let slot = match key {
+                    Some(key) if key.id() == child.id() => Slot::MapKey,
+                    _ => Slot::MapValue,
+                };
+                self.declared_inside(slot).map(Cow::Owned)
+            }
             // A tuple struct's or a tuple variant's values, in order.
             "struct" if !ts_utils::is_some(node, content) => {
                 self.owner.zip(position).and_then(|(owner, position)| {
@@ -100,13 +101,23 @@ impl<'a> Place<'a> {
                         .then(|| Cow::Owned(field.type_name.clone()))
                 })
             }
-            _ => match position {
-                Some(position) => self
-                    .declared
-                    .as_deref()
-                    .and_then(|declared| position_type(self.analyzer, declared, position))
+            "struct" if !is_struct_value(node, content) => self
+                .declared_inside(Slot::Some)
+                .and_then(|held| {
+                    let index = position.unwrap_or(0);
+                    type_in_some(self.analyzer, held, index, Some(child), content)
+                })
+                .map(Cow::Owned)
+                .or_else(|| self.declared.clone()),
+            _ => match (ts_utils::value_kind(node, content), position) {
+                ("array", _) => self
+                    .declared_inside(Slot::Element)
+                    .map(Cow::Owned)
+                    .or_else(|| self.declared.clone()),
+                (_, Some(position)) => self
+                    .declared_inside(Slot::Position(position))
                     .map(Cow::Owned),
-                None => self.declared.clone(),
+                (_, None) => self.declared.clone(),
             },
         };
         let place = Place {
@@ -125,6 +136,11 @@ impl<'a> Place<'a> {
             in_struct_value: true,
             ..place
         }
+    }
+
+    /// The type declared for the value in `slot` of the one here.
+    fn declared_inside(&self, slot: Slot) -> Option<String> {
+        type_inside(self.analyzer, self.declared.as_deref()?, slot)
     }
 
     /// The field a document names `name` among the fields here.
@@ -215,10 +231,8 @@ enum Through {
     Unwritten,
     /// An `Option`, to what it holds.
     Option,
-    /// A sequence or a set, to its elements.
-    Elements,
-    /// A map, to its values.
-    MapValues,
+    /// A sequence or a set, to its elements, and a map, to its values.
+    Contents,
 }
 
 /// Deepest a chain of wrappers is followed by [`layers`]. No declared type
@@ -244,10 +258,10 @@ fn layers(
         let inner = newtype_held(analyzer, clean)
             .or_else(|| wrapped_type(clean, &TRANSPARENT_WRAPPERS))
             .or_else(|| extract_inner_type(clean, "Option<").filter(|_| through >= Through::Option))
-            .or_else(|| array_element_type(clean).filter(|_| through >= Through::Elements))
+            .or_else(|| array_element_type(clean).filter(|_| through >= Through::Contents))
             .or_else(|| {
                 map_entry_types(clean)
-                    .filter(|_| through >= Through::MapValues)
+                    .filter(|_| through >= Through::Contents)
                     .map(|(_, value)| value)
             })?;
         Some(normalize_type(inner).into_owned())
@@ -255,15 +269,61 @@ fn layers(
     .take(MAX_WRAPPER_DEPTH)
 }
 
-/// The declared types of the key and the value of an entry in the map a value
-/// of `type_name` is written as, seen through the wrappers a map sits in — an
-/// `Option`, a `Box`, a `Vec`'s elements, a newtype struct — but not through
-/// another map's values, which a step of their own accounts for: a map nested
-/// in another's values is described by its own types, not the outer map's.
-pub fn map_types(analyzer: &RustAnalyzer, type_name: &str) -> Option<(String, String)> {
-    layers(analyzer, type_name, Through::Elements).find_map(|clean| {
-        map_entry_types(&clean).map(|(key, value)| (key.to_string(), value.to_string()))
-    })
+/// Where in the container around it a value is written.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Slot {
+    /// An element of a sequence or set, written `[...]`.
+    Element,
+    /// The key of a map entry, written `{key: value}`.
+    MapKey,
+    /// The value of a map entry.
+    MapValue,
+    /// The element at this position of a tuple or a fixed-size array, both
+    /// written `(a, b, ...)`.
+    Position(usize),
+    /// In an `Option`'s `Some(...)`. See [`type_in_some`] for what is declared
+    /// for each of several values there.
+    Some,
+}
+
+/// The type declared for the value in `slot` of a value of `type_name`, or
+/// `None` when that is not a type written as such a container.
+///
+/// What a document writes straight through is seen through on the way: a `Box`,
+/// a newtype struct (the `[..]` of a `Tags(Vec<Tag>)`) and, for any container
+/// but its own `Some(..)`, an `Option`.
+pub fn type_inside(analyzer: &RustAnalyzer, type_name: &str, slot: Slot) -> Option<String> {
+    let clean = written_through(type_name, analyzer, slot != Slot::Some);
+    match slot {
+        Slot::Element => array_element_type(&clean),
+        Slot::MapKey => map_entry_types(&clean).map(|(key, _)| key),
+        Slot::MapValue => map_entry_types(&clean).map(|(_, value)| value),
+        Slot::Position(index) => position_types(&clean, analyzer)?.get(index).copied(),
+        Slot::Some => extract_inner_type(&clean, "Option<"),
+    }
+    .map(str::to_string)
+}
+
+/// The type declared for `value`, the one at `index` in a `Some(..)` of an
+/// `Option<held>`: `held`, or if that is a tuple, whose values go straight in
+/// the `Some` (`unwrap_variant_newtypes`), the type of that position of it.
+pub fn type_in_some(
+    analyzer: &RustAnalyzer,
+    held: String,
+    index: usize,
+    value: Option<&Node>,
+    content: &str,
+) -> Option<String> {
+    // `Some(Some(..))` is the inner `Option`'s own spelling.
+    if value.is_some_and(|value| ts_utils::is_some(value, content))
+        && is_option_through_wrappers(&normalize_type(&held))
+    {
+        return Some(held);
+    }
+    match newtype_payload(&held, analyzer) {
+        NewtypePayload::Tuple { fields, .. } => Some(fields.get(index)?.type_name.clone()),
+        _ => Some(held),
+    }
 }
 
 /// The type the one field of `clean` is declared as, when `clean` — an already
@@ -308,17 +368,6 @@ pub fn holds_itself(type_name: &str, analyzer: &RustAnalyzer, through_option: bo
         false => Through::Unwritten,
     };
     layers(analyzer, type_name, through).count() == MAX_WRAPPER_DEPTH
-}
-
-/// The declared type of `position` in a value of `type_name`: an element of a
-/// tuple or a fixed-size array, or a field of a registered tuple struct, seen
-/// through the wrappers a value of that type sits in — an `Option`, a `Box`, a
-/// `Vec`'s elements, a map's values, a newtype struct.
-pub fn position_type(analyzer: &RustAnalyzer, type_name: &str, position: usize) -> Option<String> {
-    layers(analyzer, type_name, Through::MapValues).find_map(|clean| {
-        let types = position_types(&clean, analyzer)?;
-        types.get(position).map(|declared| declared.to_string())
-    })
 }
 
 /// Guess the type of a struct value written with `name` and nested in `info`,
@@ -477,7 +526,7 @@ fn std_record_type(type_name: &str) -> Option<&'static TypeInfo> {
 /// (`unwrap_newtypes`): the `(a: 1)` of a field declared `Wrap(Inner)` is an
 /// `Inner`.
 pub fn value_type<'a>(analyzer: &'a RustAnalyzer, type_name: &str) -> Option<&'a TypeInfo> {
-    layers(analyzer, type_name, Through::MapValues)
+    layers(analyzer, type_name, Through::Contents)
         .filter_map(|clean| registered_or_std_record(analyzer, &clean))
         .find(|info| info.newtype_field().is_none())
 }
@@ -806,6 +855,67 @@ mod tests {
                 Some("crate::Prod"),
                 "{document}"
             );
+        }
+    }
+
+    /// The type declared for a value is its own and not that of the container
+    /// it is written in, however deep it is and whatever around it the document
+    /// leaves out.
+    #[test]
+    fn test_value_is_declared_as_what_its_container_holds() {
+        let mut analyzer = RustAnalyzer::with_root_type("Config");
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                "pub struct Config {
+                     lists: Option<Vec<Vec<A>>>,
+                     tags: Tags,
+                     map: HashMap<A, Vec<B>>,
+                     pair: Option<(A, B)>,
+                     twice: Option<Option<(A, B)>>,
+                     not_a_list: A,
+                 }
+                 pub struct Tags(Box<[A]>);
+                 pub enum A { X }
+                 pub enum B { X }",
+            )
+            .unwrap();
+        for (document, expected) in [
+            ("Config(lists: |[[X]])", "Option<Vec<Vec<crate::A>>>"),
+            ("Config(lists: [|[X]])", "Vec<crate::A>"),
+            ("Config(lists: Some([[|X]]))", "crate::A"),
+            ("Config(tags: [|X])", "crate::A"),
+            ("Config(map: {|X: [X]})", "crate::A"),
+            ("Config(map: {X: [|X]})", "crate::B"),
+            ("Config(pair: Some(X, |X))", "crate::B"),
+            ("Config(pair: (X, |X))", "crate::B"),
+            (
+                "Config(twice: Some(|Some(X, X)))",
+                "Option<(crate::A,crate::B)>",
+            ),
+            ("Config(twice: Some(Some(X, |X)))", "crate::B"),
+            ("Config(twice: Some(X, |X))", "crate::B"),
+            // Brackets the type isn't written with.
+            ("Config(not_a_list: [|X])", "crate::A"),
+        ] {
+            let start = document.find('|').unwrap();
+            let content = document.replacen('|', "", 1);
+            let tree = ts_utils::parse(&content);
+            let mut node = tree
+                .root_node()
+                .descendant_for_byte_range(start, start + 1)
+                .unwrap();
+            // The value as a whole, rather than its name or its bracket.
+            while let Some(parent) = node
+                .parent()
+                .filter(|p| p.start_byte() == start && p.kind() != "map_entry")
+            {
+                node = parent;
+            }
+            let root = analyzer.root_type_info();
+            let place = Place::at(&analyzer, root, &tree, &node, &content);
+            let declared = place.declared.map(|declared| declared.replace(' ', ""));
+            assert_eq!(declared.as_deref(), Some(expected), "{document}");
         }
     }
 
