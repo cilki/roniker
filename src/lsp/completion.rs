@@ -66,8 +66,7 @@ impl ValueSlot {
                 break;
             };
             slot = slot.inside(step, analyzer);
-            // A value tree-sitter had to make up (`{"a": }`) has nothing written.
-            current = inner.filter(|node| !node.is_missing());
+            current = inner;
         }
         slot
     }
@@ -185,23 +184,9 @@ fn step_into<'a>(
             at_cursor(ts_utils::struct_values(value, content)),
         ),
         "map" => {
-            // The entry the cursor is in is the last one started before it
-            // with no comma since. Its span is no guide: an entry whose
-            // value is not typed yet (`"a": |`) ends at its colon.
-            let mut walk = value.walk();
-            let mut entry = None;
-            for child in value.children(&mut walk) {
-                if child.start_byte() > cursor {
-                    break;
-                }
-                match child.kind() {
-                    "map_entry" => entry = Some(child),
-                    "," if child.end_byte() <= cursor => entry = None,
-                    _ => {}
-                }
-            }
             // Between entries a new key is about to be written.
-            let Some(entry) = entry else {
+            let entries = ts_utils::children_by_kind(value, "map_entry");
+            let Some(entry) = at_cursor(entries) else {
                 return Some((ValueStep::MapKey, None));
             };
             // Past the entry's colon is its value; before it, its key. A
@@ -220,8 +205,7 @@ fn step_into<'a>(
             }
         }
         // The element the cursor is at is the one after however many
-        // commas precede it; one not typed yet (`(1, |)`) is a
-        // `MISSING` node, which `tuple_elements` leaves out.
+        // commas precede it.
         "tuple" => (
             ValueStep::TupleElement(element_index(value, cursor)),
             at_cursor(ts_utils::tuple_elements(value, content)),
@@ -256,193 +240,162 @@ fn inside_delimiters(node: &tree_sitter::Node, cursor: usize) -> bool {
     cursor >= open.end_byte() && close.is_none_or(|close| cursor <= close.start_byte())
 }
 
-/// `content` with the delimiters it leaves open closed at its end, or `None`
-/// when it closes everything it opens.
+/// What a value not typed yet is given by [`with_gaps_filled`]: the shortest
+/// value there is.
+const PLACEHOLDER_VALUE: &str = "()";
+
+/// `content` with what is still to be typed in it filled in, so that it parses,
+/// and `position` moved along with what went in before it — or `None` when
+/// nothing is missing.
 ///
-/// A document typed top to bottom has none of its closing delimiters yet, and
-/// tree-sitter makes one `ERROR` of it, holding the names typed so far as loose
-/// identifiers. Neither a struct nor a field can be found around the cursor in
-/// that, so completion answered for the root type wherever the cursor was:
-/// `AppConfig(\n    server: ServerConfig(\n        |` offered the root's
-/// fields, and so did `AppConfig(\n    log_level: |`, where the field's values
-/// belong ([#183]). Closing what is open makes the document the one the user
-/// is on the way to writing, which parses, so the tree says where the cursor
-/// is.
+/// A document being typed top to bottom has none of its closing delimiters yet
+/// ([#183]), a field just named has no value (`mode: |`), and accepting the
+/// `(...)` offered for a tuple leaves all of its positions empty (`(|, , )`).
+/// tree-sitter makes an `ERROR` of each, which takes the values around it along
+/// and leaves nothing to say where the cursor is. So each gap is given what
+/// closes it:
 ///
-/// The closers go after everything in the document, on a line of their own so
-/// that a line comment at its end doesn't swallow them. Nothing moves, so a
-/// position means the same in both documents, and the fields written after the
-/// cursor are still there to be left out of the field-name completions.
+/// - a field or a map entry with nothing after its colon, a
+///   [`PLACEHOLDER_VALUE`], and a comma too when the next field follows without
+///   one (`mode: |` on the line above `port: 80`);
+/// - an empty position of a parenthesized value, a [`PLACEHOLDER_VALUE`]. That
+///   is one a comma closes straight after the `(` or the comma before it — and
+///   the last one of parentheses that have such a position, between its comma
+///   and the `)`, which is a trailing comma anywhere else. In parentheses with
+///   a `name:` in them such a comma is what is left of a deleted field, and is
+///   left alone;
+/// - a delimiter still open, its closer, after everything in the document and
+///   on a line of its own, so that a line comment at the end doesn't swallow
+///   it. Not in a document that ends inside a string or block comment, where
+///   closing it is a guess at where the literal ends.
 ///
-/// Delimiters inside comments, strings and chars are not counted. A document
-/// that ends inside a string or block comment is left alone: closing it is a
-/// guess at where the literal ends.
+/// A placeholder goes at the end of its gap, so a cursor in the gap is in front
+/// of it, where a value is about to be written.
 ///
 /// [#183]: https://git.cilki.net/cilki/roniker/issues/183
-pub fn with_closed_delimiters(content: &str) -> Option<String> {
-    let masked = super::ts_utils::mask_for_grammar(content);
+pub fn with_gaps_filled(content: &str, position: Position) -> Option<(String, Position)> {
+    use super::ts_utils;
+
+    let masked = ts_utils::mask_for_grammar(content);
     let bytes = masked.as_bytes();
-    let mut open = Vec::new();
+    let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || !b.is_ascii();
+
+    let mut gaps = Gaps::default();
+    let mut unterminated = false;
     let mut i = 0;
     while i < bytes.len() {
         if let Some(end) = crate::lex::skip_comment_or_quoted(bytes, i) {
             // Past the end means unterminated; only a line comment ends there
             // on its own.
-            if end > bytes.len() && !bytes[i..].starts_with(b"//") {
-                return None;
-            }
-            i = end;
-            continue;
-        }
-        match bytes[i] {
-            b'(' => open.push(b')'),
-            b'[' => open.push(b']'),
-            b'{' => open.push(b'}'),
-            b')' | b']' | b'}' => {
-                open.pop();
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if open.is_empty() {
-        return None;
-    }
-
-    let mut closed = String::with_capacity(content.len() + 1 + open.len());
-    closed.push_str(content);
-    closed.push('\n');
-    closed.extend(open.iter().rev().map(|&b| b as char));
-    Some(closed)
-}
-
-/// What an empty position is given by [`with_filled_positions`]: the shortest
-/// value there is.
-const PLACEHOLDER_VALUE: &str = "()";
-
-/// `content` with a value put in every position of a parenthesized value that
-/// has none yet, and `position` moved along with what was put in before it —
-/// or `None` when there is no such position other than the cursor's own.
-///
-/// The `(...)` offered for a tuple or a fixed-size array is the snippet
-/// `($1, $2, $3)`, and a tuple struct's is `Window(${1}, ${2}, ${3})`.
-/// Accepting one leaves `(|, , )`: the cursor in the first position, and
-/// nothing in the others until the user has tabbed through them. The grammar
-/// reads one missing value as the gap it is, but not two in a row, and not
-/// the `(, )` of a pair at all: the value is an `ERROR`, and so is what is
-/// around it. A completion asked for there — an enum's variants, a struct's
-/// snippet — found no tuple around the cursor, and offered the fields of the
-/// struct *around* the value instead.
-///
-/// An empty position is one a comma closes straight after the `(` or the comma
-/// before it, comments aside — and the last one of parentheses that have such
-/// a position, between its comma and the `)`, which is a trailing comma
-/// anywhere else. Each but the cursor's is given [`PLACEHOLDER_VALUE`], which
-/// leaves the grammar the one gap to read, where the value being completed
-/// goes.
-///
-/// Only parentheses holding values are filled in. Ones with a `name:` in them
-/// are a struct's, and a comma with nothing in front of it there is a field
-/// that was deleted, not a value still to come.
-pub fn with_filled_positions(content: &str, position: Position) -> Option<(String, Position)> {
-    use super::ts_utils;
-
-    /// A delimiter still open.
-    struct Open {
-        /// Whether it is a `(`.
-        parenthesis: bool,
-        /// Whether a `:` was seen directly inside it.
-        named: bool,
-        /// Whether it has an empty position, the cursor's own included.
-        has_empty: bool,
-        /// Where each of its empty positions ends, the cursor's own left out.
-        empty: Vec<usize>,
-    }
-
-    let cursor = ts_utils::position_to_byte_offset(content, position);
-    let masked = ts_utils::mask_for_grammar(content);
-    let bytes = masked.as_bytes();
-
-    // Where each empty position to fill in ends.
-    let mut empty = Vec::new();
-    let mut open: Vec<Open> = Vec::new();
-    // The last byte that isn't whitespace or in a comment, and where it ends.
-    let mut previous = (b' ', 0);
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(end) = crate::lex::skip_comment_or_quoted(bytes, i) {
+            unterminated = end > bytes.len() && !bytes[i..].starts_with(b"//");
             if bytes[i] != b'/' {
-                previous = (bytes[i], end);
+                gaps.token(bytes[i], i);
             }
             i = end;
             continue;
         }
-        let byte = bytes[i];
-        if let Some(innermost) = open.last_mut().filter(|open| open.parenthesis) {
-            let closes_empty = match byte {
-                b',' => matches!(previous.0, b'(' | b','),
-                b')' => previous.0 == b',' && innermost.has_empty,
-                b':' => {
-                    innermost.named = true;
-                    false
-                }
-                _ => false,
-            };
-            if closes_empty {
-                innermost.has_empty = true;
-                if !(previous.1..=i).contains(&cursor) {
-                    innermost.empty.push(i);
-                }
-            }
+        let word = bytes[i..].iter().take_while(|b| is_word(b)).count();
+        if !bytes[i].is_ascii_whitespace() {
+            gaps.token(if word > 0 { b'a' } else { bytes[i] }, i);
         }
-        match byte {
-            b'(' | b'[' | b'{' => open.push(Open {
-                parenthesis: byte == b'(',
-                named: false,
-                has_empty: false,
-                empty: Vec::new(),
-            }),
-            b')' | b']' | b'}' => {
-                if let Some(closed) = open.pop().filter(|closed| !closed.named) {
-                    empty.extend(closed.empty);
-                }
-            }
-            _ => {}
+        i += word.max(1);
+    }
+    if !gaps.open.is_empty() && !unterminated {
+        gaps.fillings.push((content.len(), "\n"));
+        while let Some(innermost) = gaps.open.last() {
+            let closer = innermost.closer;
+            gaps.token(closer.as_bytes()[0], content.len());
+            gaps.fillings.push((content.len(), closer));
         }
-        if !byte.is_ascii_whitespace() {
-            previous = (byte, i + 1);
-        }
-        i += 1;
+    }
+
+    let mut fillings = gaps.fillings;
+    if fillings.is_empty() {
+        return None;
     }
     // Parentheses nest, so the ones closed first were not the first opened.
-    empty.sort_unstable();
-    if empty.is_empty() {
-        return None;
-    }
+    fillings.sort_by_key(|(at, _)| *at);
 
-    let mut filled = String::with_capacity(content.len() + empty.len() * PLACEHOLDER_VALUE.len());
+    let cursor = ts_utils::position_to_byte_offset(content, position);
+    let mut moved = cursor;
+    let mut filled = String::with_capacity(content.len() + 2 * fillings.len());
     let mut written = 0;
-    for &end in &empty {
-        filled.push_str(&content[written..end]);
-        filled.push_str(PLACEHOLDER_VALUE);
-        written = end;
+    for (at, filling) in fillings {
+        filled.push_str(&content[written..at]);
+        filled.push_str(filling);
+        written = at;
+        if at < cursor {
+            moved += filling.len();
+        }
     }
     filled.push_str(&content[written..]);
+    let position = ts_utils::byte_offset_to_position(&filled, moved, position.line as usize);
+    Some((filled, position))
+}
 
-    // Only what went in before the cursor on its own line moves it. The
-    // placeholder is ASCII, so it is as long in UTF-16 units as in bytes.
-    let line_start = content[..cursor]
-        .rfind('\n')
-        .map_or(0, |newline| newline + 1);
-    let before = empty
-        .iter()
-        .filter(|&&end| (line_start..cursor).contains(&end))
-        .count();
-    let moved = (before * PLACEHOLDER_VALUE.len()) as u32;
-    Some((
-        filled,
-        Position::new(position.line, position.character + moved),
-    ))
+/// The gaps found so far by [`with_gaps_filled`]'s pass over a document.
+#[derive(Default)]
+struct Gaps {
+    /// What to put in, and where.
+    fillings: Vec<(usize, &'static str)>,
+    open: Vec<OpenDelimiter>,
+    /// The last two tokens, comments aside, by their first byte (`a` for any
+    /// word), the later one last and with where it starts.
+    previous: (u8, (u8, usize)),
+}
+
+struct OpenDelimiter {
+    closer: &'static str,
+    /// Whether a `:` was seen directly inside it.
+    named: bool,
+    /// Where each of its empty positions ends.
+    empty: Vec<usize>,
+}
+
+impl Gaps {
+    /// Pass the token starting at `at` with `byte`.
+    fn token(&mut self, byte: u8, at: usize) {
+        let (before, (previous, previous_at)) = self.previous;
+        self.previous = (previous, (byte, at));
+
+        match (before, previous, byte) {
+            (_, b':', b',' | b')' | b']' | b'}') => self.fillings.push((at, PLACEHOLDER_VALUE)),
+            // The word after the colon is the next field's name.
+            (b':', b'a', b':') => self.fillings.push((previous_at, "(),")),
+            _ => {}
+        }
+        if let Some(innermost) = self.open.last_mut().filter(|open| open.closer == ")") {
+            innermost.named |= byte == b':';
+            let is_empty = match byte {
+                b',' => matches!(previous, b'(' | b','),
+                b')' => previous == b',' && !innermost.empty.is_empty(),
+                _ => false,
+            };
+            if is_empty {
+                innermost.empty.push(at);
+            }
+        }
+
+        let closer = match byte {
+            b'(' => ")",
+            b'[' => "]",
+            b'{' => "}",
+            b')' | b']' | b'}' => {
+                if let Some(closed) = self.open.pop().filter(|closed| !closed.named) {
+                    let empty = closed.empty.into_iter();
+                    self.fillings
+                        .extend(empty.map(|at| (at, PLACEHOLDER_VALUE)));
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.open.push(OpenDelimiter {
+            closer,
+            named: false,
+            empty: Vec::new(),
+        });
+    }
 }
 
 /// The value `cursor` is completing, or `None` when it is at a field's name
@@ -469,8 +422,15 @@ fn value_slot(
             // own name is not in the body yet, so it falls through to the
             // enclosing field instead. A `Some(..)` has no fields to name
             // either: what it wraps is the enclosing field's value.
+            //
+            // The cursor's deepest node is unreliable here — at the end of a
+            // value being typed it is the struct rather than the value — so
+            // the struct's own fields are what decide.
             "struct" if inside_struct_body(&ancestor, content, cursor) => {
-                return value_slot_in_struct(&ancestor, content, cursor, place);
+                let field = ts_utils::struct_fields(&ancestor)
+                    .into_iter()
+                    .find(|field| field.start_byte() <= cursor && cursor <= field.end_byte())?;
+                return value_slot_in_field(&field, content, cursor, place);
             }
             "field" => return value_slot_in_field(&ancestor, content, cursor, place),
             _ => {}
@@ -507,78 +467,11 @@ fn inside_struct_body(node: &Node, content: &str, cursor: usize) -> bool {
 
 /// The position inside the parenthesized `node` that `cursor` is at: one past
 /// however many commas precede it.
-///
-/// A comma with no value in front of it — the one before the cursor in
-/// `(1, |, 3)` — is not a child of `node` but of an `ERROR` in it, and counts
-/// all the same.
-fn element_index(node: &tree_sitter::Node, cursor: usize) -> usize {
-    let commas = |node: &tree_sitter::Node| {
-        let mut walk = node.walk();
-        node.children(&mut walk)
-            .filter(|child| child.kind() == "," && child.end_byte() <= cursor)
-            .count()
-    };
-    let mut walk = node.walk();
-    let stray: usize = node
-        .children(&mut walk)
-        .filter(|child| child.is_error())
-        .map(|error| commas(&error))
-        .sum();
-    commas(node) + stray
-}
-
-/// The value `cursor` is completing inside the parentheses of `struct_node`,
-/// whose fields are those of `place`: that of the field it is in the middle of,
-/// or `None` when it sits in the space between fields.
-///
-/// The cursor's deepest node is unreliable here — at the end of a value being
-/// typed it resolves to the enclosing struct rather than the value — so the
-/// struct's own children are what decide.
-fn value_slot_in_struct(
-    struct_node: &Node,
-    content: &str,
-    cursor: usize,
-    place: &Place,
-) -> Option<ValueSlot> {
-    use super::ts_utils;
-
-    let mut walk = struct_node.walk();
-    let field = struct_node.children(&mut walk).find(|child| {
-        child.kind() == "field" && cursor >= child.start_byte() && cursor <= child.end_byte()
-    });
-    if let Some(field) = field {
-        return value_slot_in_field(&field, content, cursor, place);
-    }
-
-    // In a value written without a name, `(mode: )`, tree-sitter does build the
-    // `field`, giving it a zero-width `MISSING` value right after the colon.
-    // The field then ends there, so a cursor past the space typed after the
-    // colon is outside it, and was read as a new field name.
-    let mut walk = struct_node.walk();
-    let valueless = struct_node
-        .children(&mut walk)
-        .take_while(|child| child.end_byte() <= cursor)
-        .last()
-        .filter(|child| {
-            child.kind() == "field"
-                && ts_utils::field_value(child).is_some_and(|value| value.is_missing())
-                && content
-                    .get(child.end_byte()..cursor)
-                    .is_some_and(|gap| gap.trim().is_empty())
-        });
-    // A value with no terminator yet (`mode: `) defeats tree-sitter's `field`
-    // production entirely, so there is no field child to find above.
-    let name = valueless
-        .and_then(|field| ts_utils::field_name(&field, content))
-        .or_else(|| tree_sitter_parser::unterminated_value_field(struct_node, content, cursor))?;
-    let declared = declared_type(place, name);
-    Some(ValueSlot::at(
-        declared,
-        None,
-        content,
-        cursor,
-        place.analyzer,
-    ))
+fn element_index(node: &Node, cursor: usize) -> usize {
+    super::ts_utils::children_by_kind(node, ",")
+        .iter()
+        .filter(|comma| comma.end_byte() <= cursor)
+        .count()
 }
 
 /// The value `cursor` is completing somewhere within `field_node`, a field of
@@ -591,8 +484,7 @@ fn value_slot_in_field(
 ) -> Option<ValueSlot> {
     use super::ts_utils;
 
-    // The grammar makes every `field` an identifier, a colon and a value —
-    // tree-sitter fills one not typed yet in as `MISSING`.
+    // The grammar makes every `field` an identifier, a colon and a value.
     let name_node = field_node.child(0)?;
     let value_node = ts_utils::field_value(field_node)?;
     if cursor <= name_node.end_byte() {
@@ -964,9 +856,7 @@ fn positional_completions(
     };
     let element = super::ts_utils::struct_values(body, content)
         .into_iter()
-        .find(|value| {
-            !value.is_missing() && value.start_byte() <= cursor && cursor <= value.end_byte()
-        });
+        .find(|value| value.start_byte() <= cursor && cursor <= value.end_byte());
     let declared = Some(field.type_name.clone());
     value_completions(
         ValueSlot::at(declared, element, content, cursor, analyzer),
@@ -1443,93 +1333,90 @@ mod tests {
     }
 
     #[test]
-    fn test_with_closed_delimiters() {
-        for (content, closed) in [
-            ("Config(", Some("Config(\n)")),
+    fn test_with_gaps_filled() {
+        // `|` is the cursor, in the document and in what it is rewritten to.
+        for (marked, filled) in [
+            // Delimiters left open.
+            ("Config(|", Some("Config(|\n)")),
             (
-                "Config(\n    a: [Some((1, ",
-                Some("Config(\n    a: [Some((1, \n))])"),
+                "Config(a: {\"k\": X(b: [Some(|",
+                Some("Config(a: {\"k\": X(b: [Some(|\n)])})"),
             ),
-            ("Config(a: {\"k\": X(", Some("Config(a: {\"k\": X(\n)})")),
             // Closed delimiters are not closed again.
             (
-                "Config(a: [1], b: X(c: 1), ",
-                Some("Config(a: [1], b: X(c: 1), \n)"),
+                "Config(a: [1], b: X(c: 1), |",
+                Some("Config(a: [1], b: X(c: 1), |\n)"),
             ),
             // Delimiters in comments, strings, raw strings and chars don't count.
             (
-                "Config(a: \"(\", b: '[', c: r#\"{\"#, /* ( */",
-                Some("Config(a: \"(\", b: '[', c: r#\"{\"#, /* ( */\n)"),
+                "Config(a: \"(\", b: '[', c: r#\"{\"#, /* ( */|",
+                Some("Config(a: \"(\", b: '[', c: r#\"{\"#, /* ( */|\n)"),
             ),
             // A line comment at the end is fine; the closers go below it.
-            ("Config( // (", Some("Config( // (\n)")),
-            // Nothing left open.
-            ("Config(a: 1)", None),
-            ("", None),
+            ("Config(| // (", Some("Config(| // (\n)")),
             // Inside a string or block comment the literal's end is unknown.
-            ("Config(a: \"(", None),
-            ("Config(/* (", None),
-        ] {
-            assert_eq!(
-                with_closed_delimiters(content).as_deref(),
-                closed,
-                "{content:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_with_filled_positions() {
-        // `|` is the cursor, in the document and in what it is rewritten to.
-        for (marked, filled) in [
-            ("C(v: (|, , ))", Some("C(v: (|, (), ()))")),
-            ("C(v: (, |, ))", Some("C(v: ((), |, ()))")),
-            ("C(v: (, , |))", Some("C(v: ((), (), |))")),
-            ("C(v: (1, |, , ))", Some("C(v: (1, |, (), ()))")),
+            ("Config(a: \"(|", None),
+            ("Config(/* (|", None),
+            // Nothing is missing.
+            ("Config(a: 1|)", None),
+            ("|", None),
+            // Fields and map entries with no value.
+            ("C(a: |)", Some("C(a: |())")),
+            ("C(a: , b: |)", Some("C(a: (), b: |())")),
+            ("C(a:|\n    // b\n)", Some("C(a:|\n    // b\n())")),
+            ("C(m: {\"k\": |, 1: })", Some("C(m: {\"k\": |(), 1: ()})")),
+            ("C(a: |", Some("C(a: |\n())")),
+            ("C(a: S(b: |", Some("C(a: S(b: |\n()))")),
+            // The next field follows without a comma.
+            ("C(a: |\n    b: 1)", Some("C(a: |\n    (),b: 1)")),
+            (
+                "C(a: \n    r#b-c: 1, |)",
+                Some("C(a: \n    (),r#b-c: 1, |)"),
+            ),
+            // Empty positions.
+            ("C(v: (|, , ))", Some("C(v: (|(), (), ()))")),
+            ("C(v: (, |, ))", Some("C(v: ((), |(), ()))")),
+            ("C(v: (, , |))", Some("C(v: ((), (), |()))")),
+            ("C(v: (1, |, 3))", Some("C(v: (1, |(), 3))")),
             ("C(v: (Fa|, , ))", Some("C(v: (Fa|, (), ()))")),
+            ("C(v: (, , |", Some("C(v: ((), (), |\n()))")),
             // A pair has no two commas in a row, only a first position that
             // is empty.
-            ("C(p: [(|, )])", Some("C(p: [(|, ())])")),
-            ("C(p: [(, |)])", Some("C(p: [((), |)])")),
-            ("C(w: W(|, ))", Some("C(w: W(|, ()))")),
+            ("C(p: [(|, )])", Some("C(p: [(|(), ())])")),
+            ("C(w: W(|, ))", Some("C(w: W(|(), ()))")),
             // Only what goes in on the cursor's own line moves it.
             (
                 "C(\n    v: (, , ),\n    w: (, |, ),\n)",
-                Some("C(\n    v: ((), (), ()),\n    w: ((), |, ()),\n)"),
+                Some("C(\n    v: ((), (), ()),\n    w: ((), |(), ()),\n)"),
             ),
             (
                 "C(n: \"é\", v: (, |, ))",
-                Some("C(n: \"é\", v: ((), |, ()))"),
+                Some("C(n: \"é\", v: ((), |(), ()))"),
             ),
             // A comment is not a value.
             (
                 "C(v: (/* a */, // b\n |, ))",
-                Some("C(v: (/* a */(), // b\n |, ()))"),
+                Some("C(v: (/* a */(), // b\n |(), ()))"),
             ),
-            // The cursor's own position is the only empty one.
-            ("C(v: (|, 2, 3))", None),
-            ("C(v: (1, |))", None),
-            ("C(v: (|))", None),
             // Positions of a tuple inside a tuple are filled in in order.
             (
                 "C(v: (, (, |), ), w: (, ))",
-                Some("C(v: ((), ((), |), ()), w: ((), ()))"),
+                Some("C(v: ((), ((), |()), ()), w: ((), ()))"),
             ),
-            // A trailing comma is no position, and neither is a field's
-            // missing value.
-            ("C(v: (1, 2, ), a: 1, |)", None),
-            ("C(v: [1, ], m: {1: 2, }, a: , |)", None),
+            // A trailing comma is no position.
+            ("C(v: (1, |))", None),
+            ("C(v: (1, 2, ), w: [1, ], m: {1: 2, }, |)", None),
             // Nor is the place of a field that was deleted, in parentheses
             // that name their fields.
-            ("C(, a: 1, , b: |)", None),
-            ("C(s: S(, a: 1, , ), b: |)", None),
-            ("C(s: S(, a: (, |), ))", Some("C(s: S(, a: ((), |), ))")),
-            // Brackets and braces hold no positions.
-            ("C(v: [, , ], m: {, , }, |)", None),
-            // Parentheses never closed are left as they are.
-            ("C(v: (, , |", None),
+            ("C(s: S(, a: 1, , ), |)", None),
+            ("C(s: S(, a: (, |), ))", Some("C(s: S(, a: ((), |()), ))")),
+            // Empty parentheses, brackets and braces hold no positions.
+            ("C(u: (|), v: [, , ], m: {, , })", None),
             // Nothing in a string, a char or a comment counts.
-            ("C(n: \"(, , )\", c: ',', /* (, , ) */ | // (, , )\n)", None),
+            (
+                "C(n: \"(, a: )\", c: ',', /* (, , ) */ | // (, , )\n)",
+                None,
+            ),
             ("C(n: r#\"(, \"#, |)", None),
         ] {
             let split = |marked: &str| {
@@ -1544,7 +1431,7 @@ mod tests {
             };
             let (content, position) = split(marked);
             assert_eq!(
-                with_filled_positions(&content, position),
+                with_gaps_filled(&content, position),
                 filled.map(split),
                 "{marked:?}"
             );
@@ -2212,8 +2099,7 @@ mod tests {
             let offset = marked.find('|').unwrap();
             let content = marked.replace('|', "");
             let position = Position::new(0, offset as u32);
-            let tree = crate::lsp::ts_utils::parse(&content);
-            generate_completions_for_type(&tree, &content, position, &root, &analyzer)
+            completions_at(&content, position, &root, &analyzer)
                 .into_iter()
                 .map(|c| (c.label, c.insert_text.unwrap()))
                 .collect()
@@ -2297,14 +2183,27 @@ mod tests {
         (server, analyzer)
     }
 
+    /// What a document holding `content` is offered at `position`, from the
+    /// copy with its gaps filled that the server completes from.
+    fn completions_at(
+        content: &str,
+        position: Position,
+        type_info: &TypeInfo,
+        analyzer: &RustAnalyzer,
+    ) -> Vec<CompletionItem> {
+        let (content, position) =
+            with_gaps_filled(content, position).unwrap_or((content.to_string(), position));
+        let tree = crate::lsp::ts_utils::parse(&content);
+        generate_completions_for_type(&tree, &content, position, type_info, analyzer)
+    }
+
     fn labels_at(
         content: &str,
         position: Position,
         type_info: &TypeInfo,
         analyzer: &RustAnalyzer,
     ) -> Vec<String> {
-        let tree = crate::lsp::ts_utils::parse(content);
-        generate_completions_for_type(&tree, content, position, type_info, analyzer)
+        completions_at(content, position, type_info, analyzer)
             .into_iter()
             .map(|item| item.label)
             .collect()
@@ -2373,6 +2272,8 @@ mod tests {
             ("(mode:)", Position::new(0, 6)),
             ("(\n    mode: \n)", Position::new(1, 10)),
             ("(\n    mode:\n    \n)", Position::new(2, 4)),
+            // The comma before the next field is not typed yet either.
+            ("(\n    mode: \n    host: \"a\",\n)", Position::new(1, 10)),
         ] {
             let labels = labels_at(content, position, &server, &analyzer);
             assert!(
@@ -2420,6 +2321,10 @@ mod tests {
             assert!(
                 labels.contains(&"host".to_string()),
                 "field names should be offered for {content:?}: {labels:?}"
+            );
+            assert!(
+                !labels.contains(&"mode".to_string()),
+                "a field left without a value is written for {content:?}: {labels:?}"
             );
             assert!(
                 !labels.contains(&"Production".to_string()),
@@ -2667,16 +2572,10 @@ mod tests {
 
         let snippet = Some("Server(\n    name: ${1},\n    port: ${2},\n)".to_string());
         let content = "Config(server: )";
-        let items: Vec<_> = generate_completions_for_type(
-            &crate::lsp::ts_utils::parse(content),
-            content,
-            Position::new(0, 15),
-            &root,
-            &analyzer,
-        )
-        .into_iter()
-        .map(|item| (item.label, item.insert_text))
-        .collect();
+        let items: Vec<_> = completions_at(content, Position::new(0, 15), &root, &analyzer)
+            .into_iter()
+            .map(|item| (item.label, item.insert_text))
+            .collect();
         assert_eq!(items, vec![("Server".to_string(), snippet.clone())]);
         assert_eq!(
             items_at_end("", &server, &analyzer),
@@ -2814,7 +2713,6 @@ mod tests {
         type_info: &TypeInfo,
         analyzer: &RustAnalyzer,
     ) -> Vec<(String, Option<String>)> {
-        let tree = crate::lsp::ts_utils::parse(content);
         let row = content.matches('\n').count() as u32;
         let column = content
             .rsplit('\n')
@@ -2822,16 +2720,10 @@ mod tests {
             .unwrap_or("")
             .encode_utf16()
             .count() as u32;
-        generate_completions_for_type(
-            &tree,
-            content,
-            Position::new(row, column),
-            type_info,
-            analyzer,
-        )
-        .into_iter()
-        .map(|item| (item.label, item.insert_text))
-        .collect()
+        completions_at(content, Position::new(row, column), type_info, analyzer)
+            .into_iter()
+            .map(|item| (item.label, item.insert_text))
+            .collect()
     }
 
     /// Outside the root value's parentheses no field can be written, so field

@@ -72,36 +72,6 @@ fn is_dangling_colon(node: &Node, content: &str) -> bool {
     node.kind() == "ERROR" && node_text(node, content).map(str::trim) == Some(":")
 }
 
-/// The field of `struct_node` whose value `cursor` is positioned to type, when
-/// that value is unterminated and so has no `field` node of its own: the cursor
-/// must be at or past the dangling `:`. Callers choosing between completing a field name and
-/// completing a value have no `field` node to go on in that case.
-///
-/// A `,` between the colon and the cursor closes the field off: a field left
-/// without a value (`shape: ,`) dangles the same way, and the cursor anywhere
-/// after its comma is on a later field — or between fields — not on its value.
-pub fn unterminated_value_field<'a>(
-    struct_node: &Node,
-    content: &'a str,
-    cursor: usize,
-) -> Option<&'a str> {
-    let mut walk = struct_node.walk();
-    let children: Vec<Node> = struct_node.children(&mut walk).collect();
-    let at = children.windows(2).rposition(|pair| {
-        pair[0].kind() == "identifier"
-            && is_dangling_colon(&pair[1], content)
-            && pair[0].start_byte() <= cursor
-    })?;
-    let closed = children[at + 2..]
-        .iter()
-        .take_while(|child| child.end_byte() <= cursor)
-        .any(|child| child.kind() == ",");
-    if closed || cursor < children[at + 1].end_byte() {
-        return None;
-    }
-    node_text(&children[at], content)
-}
-
 /// Whether byte offset `cursor` is on the name `struct_node` is written with —
 /// the `ServerConfig` of `ServerConfig(..)`, from its first character to just
 /// past its last — rather than inside its parentheses. Always `false` for a

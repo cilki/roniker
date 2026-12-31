@@ -1020,6 +1020,10 @@ None of this waits for the closing delimiters: a document typed top to bottom,
 yet, is completed as though its open `(`, `[` and `{` were closed at the end of
 the file, so `mode`'s variants are offered there rather than the root's fields.
 
+Nor does it wait for a field's value: around a `mode: ` with nothing after it,
+with or without the comma before the next field, everything else is completed as
+though `mode` had one.
+
 Nor does it wait for the rest of a tuple. Accepting `(...)` leaves
 `version: (|, , )`, the cursor in the first position and the others empty until
 they are tabbed to, and each of them is completed from the type its position
@@ -1033,7 +1037,7 @@ The tab stops above are snippet syntax, which only a client that declares
 as plain text, each tab stop left empty and each placeholder filled in with
 its default: `Some(, )` for a tuple, `"0.0.0.0:0"` for a `SocketAddr`.
 
-Fields the value has already written are left out of the field-name
-completions. That is the value the cursor is in, at whatever depth: inside a
-nested `DatabaseConfig(...)` it is that value's `port` that counts, not the root
-value's.
+Fields the value has already written, one still without a value (`mode: ,`)
+included, are left out of the field-name completions. That is the value the
+cursor is in, at whatever depth: inside a nested `DatabaseConfig(...)` it is
+that value's `port` that counts, not the root value's.

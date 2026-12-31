@@ -412,32 +412,18 @@ impl LanguageServer for Backend {
         };
 
         // The document is completed as it is written, or from a copy in which
-        // what is still being typed parses: each step below that has something
-        // to rewrite replaces the copy with its own.
+        // what is still to be typed is filled in, so that it parses.
         let mut content = Cow::Borrowed(doc.content.as_str());
         let mut tree = doc.tree.clone();
         let mut position = params.text_document_position.position;
-
-        // A document still being typed has delimiters it hasn't closed yet,
-        // which leaves tree-sitter nothing to say where the cursor is. The
-        // copy closes them at its end.
-        if let Some(closed) = completion::with_closed_delimiters(&content) {
-            tree = ts_utils::parse(&closed);
-            content = Cow::Owned(closed);
+        if let Some((filled, moved)) = completion::with_gaps_filled(&content, position) {
+            tree = ts_utils::parse(&filled);
+            (content, position) = (Cow::Owned(filled), moved);
         }
 
         let Some(root) = self.resolve_root_type_info(&content, &tree) else {
             return Ok(None);
         };
-
-        // Nor does a tuple parse with more than one of its positions still
-        // empty, which is what accepting this server's own `(...)` snippet
-        // leaves: `(|, , )`. The copy gives the other positions a value.
-        if let Some((filled, moved)) = completion::with_filled_positions(&content, position) {
-            tree = ts_utils::parse(&filled);
-            (content, position) = (Cow::Owned(filled), moved);
-        }
-
         let completions = completion::generate_completions_for_type(
             &tree,
             &content,
