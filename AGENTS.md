@@ -821,16 +821,18 @@ the application will deserialize:
   fields*, *Make ... explicit*) write `Win` too. Hover still shows the Rust
   declaration, `struct Window`. On an enum the attribute changes nothing, since
   an enum's own name is never written.
-- `#[serde(alias = "...")]` names are accepted alongside the primary one — on a
-  struct field. An alias on an *enum variant* is dropped by the analyzer, so the
-  `mode: production` serde accepts for an aliased `Prod` is reported as
-  `unknown-variant` and completion never offers it.
+- `#[serde(alias = "...")]` names are accepted alongside the primary one, on a
+  field and on an enum variant alike: `mode: production` for a `Prod` with that
+  alias, and `Disk(path: "a")` for a `File { path: String }` aliased `Disk`, whose
+  fields are checked, completed and hovered as they are under `File`. Completion
+  offers only the primary name.
 - `#[serde(skip)]` and `#[serde(skip_deserializing)]` fields are left out of
   completions and reported as unknown if written. That holds for a struct's
   fields and for a variant's fields; in a tuple struct or a tuple variant a
   skipped field takes no position, so the first value written is the first field
-  that isn't skipped. On the *variant itself* the two are ignored, so a skipped
-  variant is still completed and still accepted.
+  that isn't skipped. A *variant* carrying either is not registered at all: it
+  is an `unknown-variant` when written, or the enum's `#[serde(other)]` variant
+  where it has one, and hovering the enum doesn't list it.
 - `#[serde(other)]` on a unit variant makes it take every name the enum
   doesn't declare, so for an enum ending in `#[serde(other)] Unknown`,
   `level: Medium` is read as `Unknown` and not reported — as a field's value,

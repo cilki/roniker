@@ -5871,6 +5871,74 @@ mod tests {
         }
     }
 
+    /// serde reads a variant under any `#[serde(alias)]` it has, and has no
+    /// variant at all where one is skipped. The enum is declared once for serde
+    /// and once for the analyzer, and each document gets an error here exactly
+    /// when `ron` refuses it.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_aliased_and_skipped_variants_are_read_as_serde_does() {
+        macro_rules! declare {
+            ($($item:item)*) => {
+                $(#[derive(serde::Deserialize)] #[allow(dead_code)] $item)*
+                const SOURCE: &str = stringify!($($item)*);
+            };
+        }
+        declare! {
+            struct Config { store: Store, #[serde(default)] level: Option<Level> }
+            #[serde(rename_all = "lowercase")]
+            enum Store {
+                #[serde(alias = "Mem", alias = "in-memory")]
+                Memory,
+                #[serde(alias = "Disk")]
+                File { path: String },
+                #[serde(alias = "Remote")]
+                Net(Host),
+                #[serde(skip)]
+                Open(std::time::Instant),
+                #[serde(skip_deserializing)]
+                Closed,
+                #[serde(skip_serializing)]
+                Legacy,
+            }
+            struct Host { name: String }
+            enum Level { Low, #[serde(skip)] Hidden, #[serde(other)] Unknown }
+        }
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_source_with_prefix("crate", SOURCE).unwrap();
+        let root = analyzer.get_type_info("crate::Config").unwrap().clone();
+
+        for (content, loads) in [
+            ("(store: memory)", true),
+            ("(store: Mem)", true),
+            ("(store: r#in-memory)", true),
+            ("(store: Mem())", false),
+            ("(store: Memory)", false),
+            ("(store: Disk(path: \"a\"))", true),
+            ("(store: Disk(path: 1))", false),
+            ("(store: Disk())", false),
+            ("(store: Disk)", false),
+            ("(store: Remote(name: \"a\"))", true),
+            ("(store: Remote(name: 1))", false),
+            ("(store: open(1))", false),
+            ("(store: closed)", false),
+            ("(store: legacy)", true),
+            // Not the skipped variant: any undeclared name is `Unknown`.
+            ("(store: Mem, level: Hidden)", true),
+        ] {
+            assert_eq!(
+                crate::ron_options().from_str::<Config>(content).is_ok(),
+                loads,
+                "ron on {content}"
+            );
+            let errors: Vec<_> = validate_ron_with_analyzer(content, None, &root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .collect();
+            assert_eq!(errors.is_empty(), loads, "for {content}: {errors:?}");
+        }
+    }
+
     /// An enum with a `#[serde(other)]` variant takes any name it doesn't
     /// declare as that variant, so `ron` loads `level: Medium` as `Unknown`
     /// — as a field's value, a `Vec`'s element and a map's key alike. A name

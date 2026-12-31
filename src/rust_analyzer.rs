@@ -653,6 +653,9 @@ pub struct EnumVariant {
     /// `#[serde(rename = "...")]` on the variant
     #[serde(default)]
     pub rename: Option<String>,
+    /// `#[serde(alias = "...")]` names also accepted for this variant
+    #[serde(default)]
+    pub aliases: Vec<String>,
     /// `#[serde(other)]` on the variant: serde reads every variant name the
     /// enum doesn't declare as this one, so `level: Medium` loads as
     /// `Unknown` for an enum ending in `#[serde(other)] Unknown`. serde only
@@ -720,9 +723,10 @@ impl EnumVariant {
     }
 
     /// Whether a document naming `name` is naming this variant: its serialized
-    /// name, honoring `rename`/`rename_all`, spelled exactly.
+    /// name, honoring `rename`/`rename_all`, or one of its
+    /// `#[serde(alias = "...")]` names, spelled exactly.
     ///
-    /// That is the only name serde's derived deserializer matches a variant
+    /// Those are the only names serde's derived deserializer matches a variant
     /// by, and `ron` refuses anything else with "no such enum variant" — the
     /// Rust name once a rename applies, and any other capitalization of either
     /// (`production` for a `Production`). Accepting those here reported a
@@ -733,6 +737,7 @@ impl EnumVariant {
     /// question, so every feature answers it the same way.
     pub fn accepts_name(&self, name: &str, container_rename_all: Option<&str>) -> bool {
         self.serialized_name(container_rename_all) == name
+            || self.aliases.iter().any(|alias| alias == name)
     }
 
     /// The one field of a newtype variant, `Run(Inner)`: a variant declaring
@@ -875,7 +880,7 @@ impl TypeInfo {
     }
 
     /// Find the variant that a document naming `variant_name` is referring to,
-    /// honoring serde's `rename`/`rename_all` — see
+    /// honoring serde's `rename`/`rename_all` and `alias` — see
     /// [`EnumVariant::accepts_name`] for exactly which names are accepted.
     /// `None` for a struct.
     pub fn find_variant(&self, variant_name: &str) -> Option<&EnumVariant> {

@@ -242,7 +242,7 @@ impl RustAnalyzer {
                             item.variants
                                 .iter()
                                 .filter(|variant| cfg.keeps(&variant.attrs))
-                                .map(|variant| {
+                                .filter_map(|variant| {
                                     extract_variant(
                                         variant,
                                         &item.attrs,
@@ -627,15 +627,22 @@ fn type_info(
 
 /// The [`EnumVariant`] for `variant`, of an enum declared with `enum_attrs`
 /// whose `#[serde(rename_all_fields = "...")]` is `rename_all_fields`.
+///
+/// `None` for one carrying `#[serde(skip)]` or `#[serde(skip_deserializing)]`:
+/// to serde the enum has no such variant, so no document can name it, and its
+/// name is free for another variant to be renamed to.
 fn extract_variant(
     variant: &syn::Variant,
     enum_attrs: &[Attribute],
     rename_all_fields: Option<&str>,
     scope: Scope<'_>,
     cfg: &BuildCfg,
-) -> EnumVariant {
+) -> Option<EnumVariant> {
     let start = variant.ident.span().start();
     let serde_attrs = serde_attributes::extract_serde_attributes(&variant.attrs);
+    if serde_attrs.skip {
+        return None;
+    }
     // serde lets a variant's own `rename_all` override the enum's
     // `rename_all_fields`, which is only the default for the variants that
     // don't say.
@@ -646,7 +653,7 @@ fn extract_variant(
     if serde_attrs.deserialize_with {
         fields = vec![read_with(fields)];
     }
-    EnumVariant {
+    Some(EnumVariant {
         // A raw identifier (`r#Type`) is the name without its `r#` to serde,
         // and so to RON: the prefix only gets a keyword past the Rust parser.
         name: variant.ident.unraw().to_string(),
@@ -655,10 +662,11 @@ fn extract_variant(
         line: Some(start.line),
         column: Some(start.column),
         rename: serde_attrs.rename,
+        aliases: serde_attrs.aliases,
         other: serde_attrs.other,
         rename_all,
         parenthesized: !matches!(variant.fields, Fields::Unit),
-    }
+    })
 }
 
 /// The one field a variant carrying `#[serde(with = "...")]` or
@@ -3327,7 +3335,7 @@ mod tests {
         );
 
         // Every variant lookup goes through EnumVariant::accepts_name, which
-        // matches the serialized name and nothing else, exactly as serde does:
+        // matches the serialized name or an alias exactly, as serde does:
         // the Rust name of a renamed variant and any other capitalization are
         // "no such enum variant" to `ron`.
         let rename_all = mode.rename_all.as_deref();
@@ -3391,6 +3399,45 @@ mod tests {
 
         // Lookup by alias resolves to the field
         assert!(analyzer.field_written_as(config, "old_port").is_some());
+    }
+
+    /// A skipped variant isn't registered, so nothing offers it, and its name
+    /// is left to the variant renamed to it.
+    #[test]
+    fn test_extract_variant_aliases_and_skip() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                r#"
+                pub enum Mode {
+                    #[serde(alias = "production", alias = "live")]
+                    Prod,
+                    #[serde(skip)]
+                    Dev,
+                    #[serde(rename = "Dev")]
+                    Development,
+                    #[serde(skip_deserializing)]
+                    Internal,
+                }
+                "#,
+            )
+            .unwrap();
+
+        let mode = analyzer.get_type_info("crate::Mode").unwrap();
+        let TypeKind::Enum(variants) = &mode.kind else {
+            panic!("expected an enum");
+        };
+        let names: Vec<&str> = variants.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["Prod", "Development"]);
+        assert_eq!(variants[0].aliases, ["production", "live"]);
+
+        let named = |name: &str| mode.find_variant(name).map(|v| v.name.as_str());
+        assert_eq!(named("Prod"), Some("Prod"));
+        assert_eq!(named("live"), Some("Prod"));
+        assert_eq!(named("Live"), None);
+        assert_eq!(named("Dev"), Some("Development"));
+        assert_eq!(named("Internal"), None);
     }
 
     #[test]
