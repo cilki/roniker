@@ -2,9 +2,9 @@
 use super::tree_sitter_parser::{is_struct_value, positional_values};
 use super::ts_utils;
 use super::type_utils::{
-    NewtypePayload, TRANSPARENT_WRAPPERS, WrittenFields, array_element_type, extract_inner_type,
-    is_option_through_wrappers, map_entry_types, newtype_payload, normalize_type, position_types,
-    variant_written_fields, wrapped_type,
+    MAX_WRAPPER_DEPTH, NewtypePayload, TRANSPARENT_WRAPPERS, WrittenFields, array_element_type,
+    extract_inner_type, is_option_through_wrappers, map_entry_types, newtype_payload,
+    normalize_type, position_types, variant_written_fields, wrapped_type,
 };
 use crate::rust_analyzer::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
 use std::borrow::Cow;
@@ -187,7 +187,9 @@ impl<'a> Place<'a> {
         let held = named
             .find_variant(name)
             .and_then(|variant| variant.newtype_field())
-            .filter(|held| ts_utils::option_spelled_in(node, content, &held.type_name).is_none());
+            .filter(|held| {
+                ts_utils::option_spelled_in(node, content, &held.type_name, self.analyzer).is_none()
+            });
         match held.map(|held| newtype_payload(&held.type_name, self.analyzer)) {
             Some(NewtypePayload::Struct(inner)) => Some(inner),
             _ => Some(named),
@@ -213,9 +215,9 @@ pub fn written_fields<'a>(
         return Some((analyzer.effective_fields(info), info.has_default));
     }
     let variant = info.find_variant(ts_utils::struct_name(node, content)?)?;
-    let option_written_out = variant
-        .newtype_field()
-        .is_some_and(|held| ts_utils::option_spelled_in(node, content, &held.type_name).is_some());
+    let option_written_out = variant.newtype_field().is_some_and(|held| {
+        ts_utils::option_spelled_in(node, content, &held.type_name, analyzer).is_some()
+    });
     Some(match option_written_out {
         true => (Cow::Owned(variant.effective_fields()), info.has_default),
         false => variant_written_fields(info, variant, analyzer),
@@ -234,11 +236,6 @@ enum Through {
     /// A sequence or a set, to its elements, and a map, to its values.
     Contents,
 }
-
-/// Deepest a chain of wrappers is followed by [`layers`]. No declared type
-/// nests further than this by hand, and the bound ends the walk of a newtype
-/// struct that holds itself.
-const MAX_WRAPPER_DEPTH: usize = 16;
 
 /// `type_name`, then the type it wraps, then the type that one wraps, and so
 /// on inwards for as long as `through` sees through what is there: for an
@@ -316,7 +313,7 @@ pub fn type_in_some(
 ) -> Option<String> {
     // `Some(Some(..))` is the inner `Option`'s own spelling.
     if value.is_some_and(|value| ts_utils::is_some(value, content))
-        && is_option_through_wrappers(&normalize_type(&held))
+        && is_option_through_wrappers(&held, analyzer)
     {
         return Some(held);
     }
@@ -563,10 +560,16 @@ mod tests {
             by_cache: BTreeMap<Cache, LogTarget>,
             both: Both,
             source: Source,
+            clear: Option<Clear>,
+            clears: Clears,
         }
+        #[serde(transparent)]
+        pub struct Clear { prod: Prod }
+        #[serde(transparent)]
+        pub struct Clears { #[serde(skip)] seen: bool, all: Vec<Clear> }
         pub enum Source { Local { from: Prod }, Remote { from: Region } }
         pub enum Both { Of(LogTarget, Cache), Held((LogTarget, Cache)) }
-        pub enum Step { Run(Prod), Pr(Pair), Opt(Option<Box<Prod>>), Held(Wrapped) }
+        pub enum Step { Run(Prod), Pr(Pair), Opt(Option<Box<Prod>>), Held(Wrapped), Seen(Clear) }
         pub struct Wrapped(Prod);
         pub enum Rule { Rate(u32, Option<Prod>), Two(Prod, Region), Nested(u8, (u8, Prod)) }
         pub struct Pair(pub u8, pub Prod);
@@ -849,6 +852,11 @@ mod tests {
             "Config(wrapped: (region: |))",
             "Config(step: Held((region: |)))",
             "Config(rule: Rate(1, Some(region: |)))",
+            // A transparent struct is not written at all.
+            "Config(clear: (region: |))",
+            "Config(clear: Some(region: |))",
+            "Config(clears: [(region: |)])",
+            "Config(step: Seen(region: |))",
         ] {
             assert_eq!(
                 owner_at(document).as_deref(),

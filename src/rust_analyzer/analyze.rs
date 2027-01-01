@@ -619,6 +619,7 @@ fn type_info(
         rename,
         not_externally_tagged,
         untagged,
+        transparent: !is_enum && serde_attrs.transparent,
         custom_deserialize: serde_attrs.from
             || derives_other_deserialize(attrs)
             || hand_written.contains(&ident.unraw().to_string()),
@@ -1286,7 +1287,7 @@ fn normalize_type_tokens(s: &str) -> String {
 ///
 /// `extract_serde_attributes` reads `default`, `rename`, `alias`, `rename_all`,
 /// `rename_all_fields`, `skip`/`skip_deserializing`, `flatten`,
-/// `with`/`deserialize_with` and `other`, and
+/// `with`/`deserialize_with`, `transparent` and `other`, and
 /// `extract_serde_as` reads serde_with's `serde_as(as = ...)`, which comes to
 /// the same as a `with`. `tag` and `untagged` are only noted, so that a value
 /// naming no variant isn't reported as the wrong shape (for `untagged`, no
@@ -1294,14 +1295,12 @@ fn normalize_type_tokens(s: &str) -> String {
 /// as the type they name isn't held to the declaration. Every other serde
 /// attribute is
 /// silently ignored, which is harmless for the ones that only affect
-/// serialization but not for these three, each of which changes the shape a
+/// serialization but not for these two, each of which changes the shape a
 /// config file must use:
 ///
 /// - `untagged` - the value carries no variant name, and nothing checks what it
 ///   carries instead, while a variant's name in front of it, which serde
 ///   rejects, is still accepted.
-/// - `transparent` - the value is the single field's value, but the struct
-///   check still demands a struct.
 /// - `tag`/`content` - the variant name travels as a map key, so the tagged map
 ///   serde accepts goes unchecked while completion offers the bare variant name
 ///   serde rejects.
@@ -1327,6 +1326,8 @@ mod serde_attributes {
         pub tagged: bool,
         /// `untagged`: an enum written as its variant's content alone.
         pub untagged: bool,
+        /// `transparent`: a struct written as the value of its one field.
+        pub transparent: bool,
         /// `other`: the variant every undeclared variant name is read as.
         pub other: bool,
         /// `from = "..."` or `try_from = "..."` on a container: it is read as
@@ -1376,6 +1377,8 @@ mod serde_attributes {
                     out.tagged = true;
                 } else if meta.path.is_ident("untagged") {
                     out.untagged = true;
+                } else if meta.path.is_ident("transparent") {
+                    out.transparent = true;
                 } else if meta.path.is_ident("other") {
                     out.other = true;
                 } else if meta.path.is_ident("from") || meta.path.is_ident("try_from") {

@@ -386,8 +386,9 @@ fn validate_struct_node(
 
     // Missing required fields: compare expected fields against those we saw above.
     if !expected.has_default {
-        let missing =
-            missing_required_fields(&expected.fields, |name| present_fields.contains(&name));
+        let missing = missing_required_fields(&expected.fields, analyzer, |name| {
+            present_fields.contains(&name)
+        });
         if !missing.is_empty() {
             let missing_names: Vec<&str> = missing.iter().map(|(name, _)| name.as_str()).collect();
             diagnostics.push(error(
@@ -960,7 +961,7 @@ fn validate_newtype_payload(
         diagnostics
     };
 
-    if let Some(option) = ts_utils::option_spelled_in(node, content, &held.type_name) {
+    if let Some(option) = ts_utils::option_spelled_in(node, content, &held.type_name, analyzer) {
         return validate_field_value(&option, content, held, analyzer);
     }
 
@@ -5937,6 +5938,160 @@ mod tests {
                 .collect();
             assert_eq!(errors.is_empty(), loads, "for {content}: {errors:?}");
         }
+    }
+
+    /// A `#[serde(transparent)]` struct is written as the value of the one field
+    /// serde reads, whatever that field is called and whatever is skipped next
+    /// to it. The struct check demanded `(value: 10)` for a `Limit`, which
+    /// `ron` refuses, and refused the `10` it wants. Inside a `Some(..)` or a
+    /// newtype variant it is no newtype struct either: `ron` isn't told of it,
+    /// so the parentheses are unwrapped into what it holds. Each document gets
+    /// an error here exactly when `ron` refuses it.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_transparent_structs_are_read_as_serde_does() {
+        macro_rules! declare {
+            ($($item:item)*) => {
+                $(#[derive(serde::Deserialize)] #[allow(dead_code)] $item)*
+                const SOURCE: &str = stringify!($($item)*);
+            };
+        }
+        declare! {
+            #[serde(default)]
+            #[derive(Default)]
+            struct Config {
+                limit: Option<Limit>,
+                limits: Vec<Limit>,
+                name: Option<Name>,
+                id: Option<Id>,
+                server: Option<Main>,
+                newtype: Option<Plain>,
+                pair: Option<Pair>,
+                maybe: Option<Maybe>,
+                mode: Option<Mode>,
+                text: Option<Text>,
+                chain: Option<Chain>,
+                all: Option<All>,
+            }
+            #[serde(transparent)]
+            struct Limit { value: u32 }
+            #[serde(transparent)]
+            struct Name { #[serde(skip)] seen: bool, #[serde(default)] hits: u8, name: String }
+            #[serde(transparent)]
+            struct Id(u64, std::marker::PhantomData<u8>);
+            struct Server { host: String }
+            #[serde(transparent)]
+            struct Main { server: Server }
+            struct Plain(Server);
+            #[serde(transparent)]
+            struct Pair { both: (u8, bool) }
+            #[serde(transparent)]
+            struct Maybe { server: Option<Server> }
+            enum Mode { Fast, Lim(Limit), Run(Main), Two(Pair), Opt(Maybe) }
+            #[serde(transparent)]
+            struct Text { #[serde(deserialize_with = "from_text")] n: u32 }
+            #[serde(transparent)]
+            struct Chain { next: Option<Box<Chain>> }
+            struct All { maybe: Maybe, boxed: Box<Option<u8>>, limit: Limit }
+        }
+        fn from_text<'de, D: serde::Deserializer<'de>>(from: D) -> Result<u32, D::Error> {
+            let text = <String as serde::Deserialize>::deserialize(from)?;
+            text.parse().map_err(serde::de::Error::custom)
+        }
+        let mut analyzer = RustAnalyzer::new();
+        analyzer.add_source_with_prefix("crate", SOURCE).unwrap();
+        let root = analyzer.get_type_info("crate::Config").unwrap().clone();
+
+        for (content, loads) in [
+            ("(limit: 10)", true),
+            ("(limit: Some(10))", true),
+            ("(limit: (value: 10))", false),
+            ("(limit: Limit(value: 10))", false),
+            ("(limit: Some(value: 10))", false),
+            ("(limit: -1)", false),
+            ("(limits: [1, 2])", true),
+            ("(limits: [(value: 1)])", false),
+            ("(name: \"a\")", true),
+            ("(name: (name: \"a\"))", false),
+            ("(id: 5)", true),
+            ("(id: (5, ()))", false),
+            ("(server: (host: \"a\"))", true),
+            ("(server: Server(host: \"a\"))", true),
+            ("(server: Main(host: \"a\"))", false),
+            ("(server: Some(host: \"a\"))", true),
+            ("(server: Some((host: \"a\")))", false),
+            ("(server: ())", false),
+            // A newtype struct is unwrapped in place of the `Some`'s contents.
+            ("(newtype: Some(host: \"a\"))", false),
+            ("(newtype: Some((host: \"a\")))", true),
+            ("(pair: (1, true))", true),
+            ("(pair: Some(1, true))", true),
+            ("(pair: Some((1, true)))", false),
+            ("(maybe: None)", true),
+            ("(maybe: Some(None))", true),
+            ("(maybe: Some(Some(host: \"a\")))", true),
+            ("(maybe: Some(Some(host: 1)))", false),
+            ("(mode: Lim(5))", true),
+            ("(mode: Lim(value: 5))", false),
+            ("(mode: Run(host: \"a\"))", true),
+            ("(mode: Run((host: \"a\")))", false),
+            ("(mode: Two(1, true))", true),
+            ("(mode: Opt(None))", true),
+            ("(mode: Opt(Some(host: \"a\")))", true),
+            ("(mode: Opt(host: \"a\"))", true),
+            ("(text: \"5\")", true),
+            ("(text: Some(\"5\"))", true),
+            ("(chain: None)", true),
+            ("(chain: Some(None))", true),
+            // serde reads a missing field as `None` through either wrapper.
+            ("(all: (limit: 1))", true),
+            ("(all: (maybe: None, boxed: 1))", false),
+        ] {
+            assert_eq!(
+                crate::ron_options().from_str::<Config>(content).is_ok(),
+                loads,
+                "ron on {content}"
+            );
+            let errors: Vec<_> = validate_ron_with_analyzer(content, None, &root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .collect();
+            assert_eq!(errors.is_empty(), loads, "for {content}: {errors:?}");
+        }
+    }
+
+    /// A root type may be transparent as well, and one holding itself through
+    /// nothing a document writes is followed a bounded number of times.
+    #[cfg(feature = "analyze")]
+    #[test]
+    fn test_transparent_root_and_self_referential_structs() {
+        let mut analyzer = RustAnalyzer::new();
+        analyzer
+            .add_source_with_prefix(
+                "crate",
+                "#[serde(transparent)] pub struct Servers { list: Vec<Server> }
+                 pub struct Server { port: u16, next: Option<Loop> }
+                 #[serde(transparent)] pub struct Loop { next: Box<Loop> }",
+            )
+            .unwrap();
+        let root = analyzer.get_type_info("Servers").unwrap().clone();
+        let errors = |content: &str| -> Vec<String> {
+            validate_ron_with_analyzer(content, None, &root, &analyzer)
+                .into_iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| d.message)
+                .collect()
+        };
+        assert!(errors("[(port: 1)]").is_empty());
+        assert_eq!(
+            errors("[(port: \"a\")]"),
+            ["Type mismatch: expected u16, got string"]
+        );
+        assert_eq!(
+            errors("(list: [])"),
+            ["Type mismatch: expected Vec<crate::Server>, got map/struct"]
+        );
+        assert!(errors("[(port: 1, next: Some(1)), (port: 1, next: 1)]").is_empty());
     }
 
     /// An enum with a `#[serde(other)]` variant takes any name it doesn't

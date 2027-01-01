@@ -8,6 +8,7 @@ use tower_lsp_server::ls_types::{Position, Range};
 use tree_sitter::{Node, Parser, Point, Tree};
 
 use crate::lex::{raw_string_end, skip_comment_or_quoted};
+use crate::rust_analyzer::RustAnalyzer;
 
 /// `content` with what the RON grammar mis-lexes rewritten, byte for byte, as
 /// something it lexes correctly, for tree-sitter to parse in its place: every
@@ -1119,8 +1120,13 @@ pub fn is_some_wrapper(node: &Node, content: &str) -> bool {
 /// the `Option`'s own spelling, which `ron` looks for before it unwraps
 /// anything (`O(None)`, `O(Some(a: 1))`). `None` when what is written is what
 /// the `Option` holds (`O(a: 1)`), or `held` is no `Option`.
-pub fn option_spelled_in<'a>(node: &Node<'a>, content: &str, held: &str) -> Option<Node<'a>> {
-    use super::type_utils::{is_option_through_wrappers, normalize_type};
+pub fn option_spelled_in<'a>(
+    node: &Node<'a>,
+    content: &str,
+    held: &str,
+    analyzer: &RustAnalyzer,
+) -> Option<Node<'a>> {
+    use super::type_utils::is_option_through_wrappers;
 
     if !struct_fields(node).is_empty() {
         return None;
@@ -1128,7 +1134,7 @@ pub fn option_spelled_in<'a>(node: &Node<'a>, content: &str, held: &str) -> Opti
     match struct_values(node, content).as_slice() {
         [only]
             if (node_text(only, content) == Some("None") || is_some(only, content))
-                && is_option_through_wrappers(&normalize_type(held)) =>
+                && is_option_through_wrappers(held, analyzer) =>
         {
             Some(*only)
         }

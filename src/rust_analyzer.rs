@@ -454,6 +454,14 @@ fn unqualify_whitespace(type_name: &str) -> Cow<'_, str> {
     }
 }
 
+/// Whether `type_name` is a `PhantomData`, told by its last path segment as
+/// serde tells one.
+fn is_phantom_data(type_name: &str) -> bool {
+    let clean = strip_type_whitespace(type_name);
+    let path = clean.split('<').next().unwrap_or_default();
+    path.rsplit("::").next() == Some("PhantomData")
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FieldInfo {
     pub name: String,
@@ -809,6 +817,11 @@ pub struct TypeInfo {
     /// struct or map that carries its tag.
     #[serde(default)]
     pub untagged: bool,
+    /// A struct carrying `#[serde(transparent)]`: serde reads the value of its
+    /// one field in place of it, `limit: 10` for a `Limit { value: u32 }`. See
+    /// [`Self::newtype_field`].
+    #[serde(default)]
+    pub transparent: bool,
     /// The type isn't read by the `Deserialize` serde derives from its
     /// declaration: it implements the trait by hand, is converted from another
     /// type (`#[serde(from = "...")]`, `#[serde(try_from = "...")]`), or
@@ -841,11 +854,14 @@ impl TypeInfo {
 
     /// Whether this is a tuple struct or a newtype struct: one with fields, all
     /// of them positional, whose value is written as theirs in order, or as the
-    /// one held, rather than with named fields.
+    /// one held, rather than with named fields. A [`Self::transparent`] struct
+    /// is a newtype here, whatever its field is called.
     #[cfg(feature = "lsp")]
     pub(crate) fn is_positional(&self) -> bool {
-        self.fields()
-            .is_some_and(|fields| !fields.is_empty() && fields.iter().all(FieldInfo::is_positional))
+        self.newtype_field().is_some()
+            || self.fields().is_some_and(|fields| {
+                !fields.is_empty() && fields.iter().all(FieldInfo::is_positional)
+            })
     }
 
     /// The one field of a newtype struct, `struct Port(u16)`: a struct
@@ -853,13 +869,23 @@ impl TypeInfo {
     /// Under `unwrap_newtypes` a document writes it as that field's value and
     /// nothing else — `8080`, never `Port(8080)` — see [`crate::ron_options`].
     ///
+    /// A [`Self::transparent`] struct is written that way too. Its field may
+    /// have a name, and fields serde fills in by itself next to it: those that
+    /// are skipped or have a default, and a `PhantomData`.
+    ///
     /// `None` for any other type, and for one with a `Deserialize` of its own,
     /// whose declaration says nothing about how it is written.
     pub fn newtype_field(&self) -> Option<&FieldInfo> {
         if self.unit || self.custom_deserialize {
             return None;
         }
-        match self.fields()?.as_slice() {
+        let fields = self.fields()?;
+        if self.transparent {
+            return fields
+                .iter()
+                .find(|f| !f.skip && !f.has_default && !is_phantom_data(&f.type_name));
+        }
+        match fields.as_slice() {
             [only] if only.is_positional() => Some(only),
             _ => None,
         }

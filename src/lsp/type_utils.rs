@@ -136,6 +136,27 @@ pub fn wrapped_type<'a>(clean: &'a str, wrappers: &[&str]) -> Option<&'a str> {
         .find_map(|wrapper| extract_inner_type(clean, wrapper))
 }
 
+/// Deepest a chain of types each holding the next is followed. No declared
+/// type nests further than this by hand, and the bound ends the walk of a
+/// struct that holds itself.
+pub const MAX_WRAPPER_DEPTH: usize = 16;
+
+/// The type a value of `clean`, an already-normalized type name, is read as by
+/// serde itself, without `ron` being told of anything around it: what one of
+/// the [`TRANSPARENT_WRAPPERS`] or a `#[serde(transparent)]` struct holds.
+///
+/// A newtype struct is written as what it holds as well, but by `ron`'s
+/// `unwrap_newtypes`, and the two differ inside a `Some(..)` or a newtype
+/// variant: `ron` unwraps one layer there, which a newtype struct uses up
+/// (`Some((a: 1))`) and a transparent one doesn't (`Some(a: 1)`).
+pub fn transparently_held<'a>(clean: &'a str, analyzer: &'a RustAnalyzer) -> Option<&'a str> {
+    wrapped_type(clean, &TRANSPARENT_WRAPPERS).or_else(|| {
+        let info = analyzer.get_type_info(clean)?;
+        let held = info.newtype_field().filter(|_| info.transparent)?;
+        Some(&held.type_name)
+    })
+}
+
 /// The type an `Option<T>` or one of the [`TRANSPARENT_WRAPPERS`] holds, when
 /// `clean` is one: the wrappers around a single value a document writes.
 pub fn single_value_wrapped_type(clean: &str) -> Option<&str> {
@@ -183,13 +204,28 @@ pub enum NewtypePayload<'a> {
 /// How the parentheses of a newtype variant or an explicit `Some(..)` that
 /// hold a value of `type_name` are filled in — see [`NewtypePayload`].
 ///
-/// `ron` sees through an `Option` and through the [`TRANSPARENT_WRAPPERS`] on
+/// `ron` sees through an `Option` and through what is [`transparently_held`] on
 /// the way: an `O(Option<Inner>)` is written `O(a: 1)` as readily as a
 /// `Run(Inner)`. Where the value written is itself `None` or `Some(..)`, that
 /// is the `Option`'s own spelling, which the caller has to look for first.
 pub fn newtype_payload<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> NewtypePayload<'a> {
     let mut clean = normalize_type(type_name).into_owned();
-    while let Some(inner) = single_value_wrapped_type(&clean) {
+    let mut depth = 0;
+    while let Some(inner) =
+        extract_inner_type(&clean, "Option<").or_else(|| transparently_held(&clean, analyzer))
+    {
+        depth += 1;
+        if depth == MAX_WRAPPER_DEPTH {
+            return NewtypePayload::Unknown;
+        }
+        // A transparent struct whose field a function of the consumer's reads.
+        if analyzer
+            .get_type_info(&clean)
+            .and_then(TypeInfo::newtype_field)
+            .is_some_and(|held| held.deserialize_with)
+        {
+            return NewtypePayload::Unknown;
+        }
         // A type argument keeps the module path the source wrote it with.
         clean = normalize_type(inner).into_owned();
     }
@@ -285,13 +321,16 @@ pub fn variant_written_fields<'a>(
     }
 }
 
-/// Whether a value declared as `clean`, an already-normalized type name, is
-/// an `Option` once the [`TRANSPARENT_WRAPPERS`] around it are seen through,
-/// at whatever depth: whether `None` and `Some(..)` are spellings of it.
-pub fn is_option_through_wrappers(clean: &str) -> bool {
-    clean.starts_with("Option<")
-        || wrapped_type(clean, &TRANSPARENT_WRAPPERS)
-            .is_some_and(|inner| is_option_through_wrappers(&normalize_type(inner)))
+/// Whether a value declared as `type_name` is an `Option` once everything it
+/// is [`transparently_held`] in is seen through: whether `None` and `Some(..)`
+/// are spellings of it.
+pub fn is_option_through_wrappers(type_name: &str, analyzer: &RustAnalyzer) -> bool {
+    let outermost = normalize_type(type_name).into_owned();
+    std::iter::successors(Some(outermost), |clean| {
+        Some(normalize_type(transparently_held(clean, analyzer)?).into_owned())
+    })
+    .take(MAX_WRAPPER_DEPTH)
+    .any(|clean| clean.starts_with("Option<"))
 }
 
 /// Whether an already-normalized type name is one of Rust's numeric
@@ -485,12 +524,18 @@ pub fn missing_fields(
 
 /// The [`missing_fields`] that must be present in the RON: not `Option<T>`, no
 /// default.
+///
+/// serde reads a missing field as `None` through whatever an `Option` is
+/// [`transparently_held`] in, so a `Box<Option<T>>` is not required either.
 pub fn missing_required_fields(
     fields: &[(String, FieldInfo)],
+    analyzer: &RustAnalyzer,
     is_present: impl Fn(&str) -> bool,
 ) -> Vec<(String, FieldInfo)> {
+    let reads_as_none =
+        |f: &FieldInfo| !f.deserialize_with && is_option_through_wrappers(&f.type_name, analyzer);
     missing_fields(fields, is_present)
-        .filter(|(_, f)| !f.is_optional())
+        .filter(|(_, f)| !f.is_optional() && !reads_as_none(f))
         .cloned()
         .collect()
 }
@@ -867,22 +912,23 @@ mod tests {
         // The container renames to camelCase, so the serialized name is
         // "debugMode" — but serde also accepts the alias.
         let fields = [("debugMode".to_string(), field)];
+        let analyzer = RustAnalyzer::new();
 
         assert!(
-            missing_required_fields(&fields, |n| n == "verbose").is_empty(),
+            missing_required_fields(&fields, &analyzer, |n| n == "verbose").is_empty(),
             "a field supplied under its alias is present"
         );
         assert!(
-            missing_required_fields(&fields, |n| n == "debugMode").is_empty(),
+            missing_required_fields(&fields, &analyzer, |n| n == "debugMode").is_empty(),
             "a field supplied under its serialized name is present"
         );
         assert_eq!(
-            missing_required_fields(&fields, |n| n == "debug_mode").len(),
+            missing_required_fields(&fields, &analyzer, |n| n == "debug_mode").len(),
             1,
             "serde rejects a renamed field's Rust name, so it supplies nothing"
         );
         assert_eq!(
-            missing_required_fields(&fields, |_| false).len(),
+            missing_required_fields(&fields, &analyzer, |_| false).len(),
             1,
             "a field supplied under no name at all is missing"
         );

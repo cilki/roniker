@@ -390,7 +390,9 @@ impl<'a> NestedWalk<'a> {
         // of its fields need spelling out.
         let required = match target.has_default {
             true => Vec::new(),
-            false => super::type_utils::missing_required_fields(&target.fields, present),
+            false => {
+                super::type_utils::missing_required_fields(&target.fields, self.analyzer, present)
+            }
         };
         let all: Vec<_> = match offer_all {
             true => super::type_utils::missing_fields(&target.fields, present)
@@ -968,7 +970,7 @@ fn newtype_payload_default(held: &FieldInfo, analyzer: &RustAnalyzer, depth: usi
     use super::type_utils::{NewtypePayload, is_option_through_wrappers, newtype_payload};
 
     let clean = super::type_utils::normalize_type(&held.type_name);
-    if is_option_through_wrappers(&clean) {
+    if is_option_through_wrappers(&clean, analyzer) {
         return "None".to_string();
     }
     match newtype_payload(&clean, analyzer) {

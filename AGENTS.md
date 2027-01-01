@@ -833,6 +833,16 @@ the application will deserialize:
   that isn't skipped. A *variant* carrying either is not registered at all: it
   is an `unknown-variant` when written, or the enum's `#[serde(other)]` variant
   where it has one, and hovering the enum doesn't list it.
+- `#[serde(transparent)]` on a struct has it written as the value of its one
+  field, named or not: `limit: 10` for a `Limit { value: u32 }`, where
+  `(value: 10)` and `Limit(..)` are a `type-mismatch`. That field is the one
+  serde doesn't fill in by itself: not `skip`ped, without a default of its own
+  and no `PhantomData`. Everything said of a newtype struct here goes for such
+  a struct too, the root type included, but for what is written in a
+  `Some(..)` or a newtype variant's parentheses. There it is seen through like
+  a `Box` (see [RON extensions](#ron-extensions)): a `Main { server: Server }`
+  is `Some(host: "h")`, where a newtype struct `Main(Server)` is
+  `Some((host: "h"))`.
 - `#[serde(other)]` on a unit variant makes it take every name the enum
   doesn't declare, so for an enum ending in `#[serde(other)] Unknown`,
   `level: Medium` is read as `Unknown` and not reported — as a field's value,
@@ -848,7 +858,8 @@ the application will deserialize:
   the offered *Add 1 required field* inserts that field name — which serde will
   reject. `flatten` in struct variants stays broken until
   [#90](https://git.cilki.net/cilki/roniker/issues/90) is fixed.
-- A field stops counting as required if it is an `Option<T>`, carries
+- A field stops counting as required if it is an `Option<T>`, on its own or in
+  a `Box` and the like or a `transparent` struct, carries
   `#[serde(default)]` or `#[serde(default = "path")]`, or its container carries a
   container-level `#[serde(default)]`. A bare `#[derive(Default)]` is *not*
   enough: it decides what `Default::default()` builds, not what serde will
@@ -924,12 +935,10 @@ with, *Make ... explicit*, and *Change to '...'*. The completion's label is
 still the serde name, `max-size`. Hover and go-to-definition resolve one from
 anywhere in it, the `r#` included.
 
-The bullet list above is the whole of what the analyzer reads. Three serde
-attributes change the shape a config file has to use, and none of them reach
-the LSP beyond the analyzer noting that an enum carries `tag` or `untagged`,
-so that a value that names no variant isn't reported as the wrong shape — on
-two of them a file the application deserializes without complaint is still
-reported as broken. Tracked in
+The bullet list above is the whole of what the analyzer reads. Two more serde
+attributes change the shape a config file has to use, and neither reaches the
+LSP beyond the analyzer noting that an enum carries `tag` or `untagged`, so that
+a value that names no variant isn't reported as the wrong shape. Tracked in
 [#72](https://git.cilki.net/cilki/roniker/issues/72):
 
 - `#[serde(untagged)]` enums are written as the variant's content alone, with no
@@ -938,9 +947,6 @@ reported as broken. Tracked in
   without checking it against any variant's content, so `port: true` passes
   too. A name is still read as a variant's, so the `port: Number(8080)` serde
   rejects passes and a bare `port: http` gets `unknown-variant`.
-- `#[serde(transparent)]` structs are written as their single field's value. The
-  LSP still expects a struct, so the `limit: 10` serde wants gets
-  `type-mismatch`, while the `limit: (value: 10)` serde rejects passes.
 - `#[serde(tag = "...")]` and `#[serde(tag = "...", content = "...")]` enums
   carry their variant name as a map key rather than in front of the value, so
   `tag = "kind"` makes `backend: (kind: "Postgres", host: "h")` — or the map
