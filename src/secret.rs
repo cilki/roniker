@@ -78,7 +78,7 @@ use age::secrecy::SecretString;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use crate::lex::{comment_end, quoted_end, raw_string_end, skip_comment_or_quoted};
+use crate::lex::{TokenKind, tokens};
 
 /// A secret value, written in the document as `Plaintext("..")` or, once the
 /// document has been through [`encrypt`], as `Encrypted("..")`.
@@ -433,84 +433,39 @@ struct Site {
 /// found, and nothing else is parsed, so one is found in a document that
 /// doesn't parse yet.
 fn sites(document: &str) -> Vec<Site> {
-    let bytes = document.as_bytes();
-    let mut sites = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(end) = skip_comment_or_quoted(bytes, i) {
-            i = end;
-            continue;
-        }
-        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
-        }
-        let form = match &document[start..i] {
+    let tokens: Vec<_> = tokens(document)
+        .filter(|token| token.kind != TokenKind::Comment)
+        .collect();
+    let site = |i| {
+        let [name, open, value, rest @ ..] = &tokens[i..] else {
+            return None;
+        };
+        let close = match rest {
+            [comma, close, ..] if comma.kind == TokenKind::Other(b',') => close,
+            _ => rest.first()?,
+        };
+        // `ron` reads `r#Plaintext` as the same name.
+        let text = document.get(name.span.clone())?;
+        let text = text.strip_prefix("r#").unwrap_or(text);
+        let form = match text {
             "Plaintext" => Form::Plaintext,
             "Encrypted" => Form::Encrypted,
-            // A raw string, whose contents are not looked into, or a raw
-            // identifier (`r#type`), which is no name of ours.
-            "r" | "br" => {
-                i = raw_string_end(bytes, i).unwrap_or_else(|| {
-                    let hashes = bytes[i..].iter().take_while(|&&b| b == b'#').count();
-                    i + hashes
-                });
-                continue;
-            }
-            _ => continue,
+            _ => return None,
         };
-        if let Some((value, end)) = sole_string(document, i) {
-            sites.push(Site {
-                form,
-                span: start..end,
-                value,
-            });
-            i = end;
+        if open.kind != TokenKind::Other(b'(')
+            || value.kind != TokenKind::Quoted
+            || close.kind != TokenKind::Other(b')')
+        {
+            return None;
         }
-    }
-    sites
-}
-
-/// The string in the parentheses that open at or after `document[i]`, when a
-/// single string is all they hold, and the index past the closing one.
-fn sole_string(document: &str, i: usize) -> Option<(String, usize)> {
-    let bytes = document.as_bytes();
-    let open = skip_trivia(bytes, i);
-    if bytes.get(open) != Some(&b'(') {
-        return None;
-    }
-    let start = skip_trivia(bytes, open + 1);
-    let end = match bytes.get(start)? {
-        b'"' => quoted_end(bytes, start).filter(|&end| end <= bytes.len())?,
-        b'r' => raw_string_end(bytes, start + 1)?,
-        _ => return None,
+        let value = document.get(value.span.clone())?;
+        Some(Site {
+            form,
+            span: name.span.end - text.len()..close.span.end,
+            value: crate::ron_options().from_str(value).ok()?,
+        })
     };
-    let value = crate::ron_options()
-        .from_str::<String>(&document[start..end])
-        .ok()?;
-    let mut close = skip_trivia(bytes, end);
-    if bytes.get(close) == Some(&b',') {
-        close = skip_trivia(bytes, close + 1);
-    }
-    (bytes.get(close) == Some(&b')')).then_some((value, close + 1))
-}
-
-/// The index of the first byte at or after `bytes[i]` that is neither
-/// whitespace nor inside a comment.
-fn skip_trivia(bytes: &[u8], mut i: usize) -> usize {
-    loop {
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
-        match comment_end(bytes, i) {
-            Some(end) => i = end,
-            None => return i,
-        }
-    }
+    (0..tokens.len()).filter_map(site).collect()
 }
 
 #[cfg(test)]
@@ -793,7 +748,7 @@ Config(
                     Plaintext ( /* why */ "b" , ),
                     {"k": Plaintext(r#"c "quoted""#)},
                     Encrypted("d"),
-                    Plaintext(
+                    r#Plaintext(
                         "e" // last
                     ),
                 ]"##
@@ -813,6 +768,7 @@ Config(
             r#"plaintext("a")"#,
             r#"MyPlaintext("a")"#,
             r#"Plaintexts("a")"#,
+            r#"éPlaintext("a")"#,
             r#"Plaintext"#,
             r#"Plaintext: "a""#,
             r#"Plaintext()"#,

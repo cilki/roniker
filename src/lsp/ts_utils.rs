@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use tower_lsp_server::ls_types::{Position, Range};
 use tree_sitter::{Node, Parser, Point, Tree};
 
-use crate::lex::{raw_string_end, skip_comment_or_quoted};
+use crate::lex::{TokenKind, tokens};
 use crate::rust_analyzer::RustAnalyzer;
 
 /// `content` with what the RON grammar mis-lexes rewritten, byte for byte, as
@@ -64,213 +64,129 @@ use crate::rust_analyzer::RustAnalyzer;
 /// tree-sitter returns still line up with `content`, and their text is still
 /// read from `content`: only the tree's shape comes from the masked text. Only
 /// ASCII bytes are rewritten, so the result stays valid UTF-8. The opening
-/// `r`/`#`s/`"` become `"` and filler, the contents keep everything but the
-/// `"`s and `\`s that would end or escape a quoted string, and the closing
-/// `"`/`#`s become filler and `"`.
+/// `r`/`#`s/`"` become `"` and filler, the contents keep everything but their
+/// `#`s and the `"`s and `\`s that would end or escape a quoted string, and the
+/// closing `"`/`#`s become filler and `"`.
 ///
 /// Comments, strings and chars are skipped the way RON lexes them, so an `r"`
 /// inside one is left alone. Borrowed when there is nothing to mask, which is
 /// almost always.
 pub fn mask_for_grammar(content: &str) -> Cow<'_, str> {
     let bytes = content.as_bytes();
-    let mut masked: Option<Vec<u8>> = None;
+    let mut masked = Cow::Borrowed(bytes);
     let mut delimiters = Delimiters::default();
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(end) = skip_comment_or_quoted(bytes, i) {
-            if bytes[i] != b'/' {
-                delimiters.token(false);
-            }
-            // A block comment the grammar would close early, or not at all.
-            if bytes[i..].starts_with(b"/*") && end <= bytes.len() {
-                let interior = i + 2..end - 2;
-                let body = &bytes[interior.clone()];
-                // The grammar reads a `*` and the byte after it as one, so it
-                // only closes on a `*/` whose `*` ends an odd run of them.
-                let trailing_stars = body.iter().rev().take_while(|&&b| b == b'*').count();
-                if body.windows(2).any(|w| w == b"/*") || trailing_stars % 2 == 1 {
-                    let out = masked.get_or_insert_with(|| bytes.to_vec());
-                    for b in &mut out[interior] {
-                        if matches!(*b, b'*' | b'/') {
-                            *b = b' ';
+    let mut tokens = tokens(content);
+    while let Some(token) = tokens.next() {
+        let span = token.span;
+        match token.kind {
+            TokenKind::Comment => {
+                // A block comment the grammar would close early, or not at all.
+                if bytes[span.start..].starts_with(b"/*") && span.end <= bytes.len() {
+                    let interior = span.start + 2..span.end - 2;
+                    let body = &bytes[interior.clone()];
+                    // The grammar reads a `*` and the byte after it as one, so it
+                    // only closes on a `*/` whose `*` ends an odd run of them.
+                    let trailing_stars = body.iter().rev().take_while(|&&b| b == b'*').count();
+                    if body.windows(2).any(|w| w == b"/*") || trailing_stars % 2 == 1 {
+                        for b in &mut masked.to_mut()[interior] {
+                            if matches!(*b, b'*' | b'/') {
+                                *b = b' ';
+                            }
                         }
                     }
                 }
             }
-            i = end;
-            continue;
-        }
-        match bytes[i] {
-            b if b.is_ascii_alphabetic() || b == b'_' => {
+            TokenKind::Quoted => {
+                delimiters.token(false);
+                // A byte string or a raw string: everything up to its opening
+                // quote becomes that quote and filler. The escapes of a byte
+                // string are ones the grammar reads; a raw string has none, and
+                // what would end or escape a quoted one becomes filler too.
+                let text = &bytes[span.start..span.end.min(bytes.len())];
+                let prefix = text
+                    .iter()
+                    .take_while(|b| !matches!(b, b'"' | b'\''))
+                    .count();
+                if prefix > 0 && text[prefix] == b'"' {
+                    let text = &mut masked.to_mut()[span.start..span.start + text.len()];
+                    let (opening, rest) = text.split_at_mut(prefix + 1);
+                    if opening.contains(&b'r') {
+                        for b in rest.iter_mut().filter(|b| matches!(b, b'"' | b'\\' | b'#')) {
+                            *b = b'x';
+                        }
+                        rest[rest.len() - 1] = b'"';
+                    }
+                    opening.fill(b'x');
+                    opening[0] = b'"';
+                }
+            }
+            TokenKind::Name => {
                 delimiters.token(true);
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                // A byte string, `b"..."`: the grammar knows no `b` prefix and
-                // reads it as a name followed by a string. Moving its opening
-                // quote onto the `b` leaves a string spanning all of it, with
-                // contents and escapes the grammar reads as it is.
-                if &bytes[start..i] == b"b"
-                    && bytes.get(i) == Some(&b'"')
-                    && let Some(end) = skip_comment_or_quoted(bytes, i)
-                {
-                    let out = masked.get_or_insert_with(|| bytes.to_vec());
-                    out[start] = b'"';
-                    out[i] = b'x';
-                    delimiters.token(false);
-                    i = end;
-                    continue;
-                }
-                if matches!(&bytes[start..i], b"true" | b"false")
-                    && delimiters.in_parentheses()
-                    && next_token(bytes, i) == Some(b':')
-                {
-                    masked.get_or_insert_with(|| bytes.to_vec())[start] = b'_';
-                    continue;
-                }
-                // `r"..."`, or the raw byte string `br"..."`, whose `b` is
-                // masked along with the `r`.
-                if !matches!(&bytes[start..i], b"r" | b"br") {
-                    continue;
-                }
-                let r = start;
-                let hashes = bytes[i..].iter().take_while(|&&b| b == b'#').count();
-                let open_quote = i + hashes;
-                if bytes.get(open_quote) != Some(&b'"') {
+                let text = &content[span.clone()];
+                let is_field = || {
+                    let next = tokens
+                        .clone()
+                        .find(|token| token.kind != TokenKind::Comment);
+                    next.is_some_and(|token| token.kind == TokenKind::Other(b':'))
+                };
+                if matches!(text, "true" | "false") && delimiters.in_parentheses() && is_field() {
+                    masked.to_mut()[span.start] = b'_';
+                } else if text.starts_with("r#") {
                     // A raw identifier such as `r#type` or `r#max-size`, which
                     // the grammar reads as an `ERROR` holding `r#` and then
                     // whatever part of the name it can lex. Its `#` and the
                     // `.`, `+` and `-` only a raw identifier may hold become
                     // `_`, which leaves one identifier spanning all of it.
-                    if r == start && hashes == 1 {
-                        let name_len = bytes[i + 1..]
-                            .iter()
-                            .take_while(|&&b| is_raw_identifier_byte(b))
-                            .count();
-                        if name_len > 0 {
-                            let out = masked.get_or_insert_with(|| bytes.to_vec());
-                            for b in &mut out[i..i + 1 + name_len] {
-                                if !(b.is_ascii_alphanumeric() || *b == b'_') {
-                                    *b = b'_';
-                                }
-                            }
-                            i += 1 + name_len;
+                    for b in &mut masked.to_mut()[span] {
+                        if matches!(*b, b'#' | b'.' | b'+' | b'-') {
+                            *b = b'_';
                         }
                     }
+                }
+            }
+            TokenKind::Number => {
+                delimiters.token(false);
+                let text = &content[span.clone()];
+                let digits = text.trim_start_matches(['+', '-']);
+                if matches!(digits, "inf" | "NaN") {
+                    // The grammar knows no sign on either. A float literal of
+                    // the same length.
+                    masked.to_mut()[span].copy_from_slice(b"-0.0");
                     continue;
                 }
-                let body = open_quote + 1;
-                // Unterminated: everything after it is its contents, so there is
-                // nothing further to find, and nothing that masking would help.
-                let Some(end) = raw_string_end(bytes, i) else {
-                    break;
-                };
-                let close = end - 1 - hashes;
-                delimiters.token(false);
-
-                let out = masked.get_or_insert_with(|| bytes.to_vec());
-                out[r] = b'"';
-                for b in &mut out[r + 1..body] {
-                    *b = b'x';
+                // Nor does it know a `+`, on a number or in an exponent
+                // (`1e+3`), where a `-` leaves the float the float it was.
+                if text.starts_with('+') {
+                    masked.to_mut()[span.start] = b'-';
                 }
-                for b in &mut out[body..close] {
-                    if matches!(*b, b'"' | b'\\') {
-                        *b = b'x';
-                    }
+                // Swapping the point of a `.5` with the digit after it gives
+                // `5.`, which the grammar reads as a float.
+                if digits.starts_with('.') {
+                    let point = span.end - digits.len();
+                    masked.to_mut().swap(point, point + 1);
                 }
-                for b in &mut out[close..end - 1] {
-                    *b = b'x';
-                }
-                out[end - 1] = b'"';
-                i = end;
-            }
-            // A number. Identifiers are consumed whole above, so a digit here
-            // always starts a literal and never sits inside a name.
-            b'0'..=b'9' => {
-                delimiters.token(false);
-                let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
-                {
-                    i += 1;
-                }
-                if let Some(suffix) = number_suffix(&content[start..i]) {
-                    // The grammar's number tokens take `_` anywhere after the
-                    // first digit, so filling the suffix with it keeps the
-                    // literal one token spanning the whole of what was written.
-                    let out = masked.get_or_insert_with(|| bytes.to_vec());
-                    out[i - suffix.len()..i].fill(b'_');
+                // The grammar's number tokens take `_` anywhere after the
+                // first digit, so filling the suffix with it keeps the
+                // literal one token spanning the whole of what was written.
+                if let Some(suffix) = number_suffix(text) {
+                    masked.to_mut()[span.end - suffix.len()..span.end].fill(b'_');
                 }
             }
-            // A sign, which `ron` reads on any number: the grammar knows `-` on
-            // one, but not `+`, and no sign at all on `inf` or `NaN`, so
-            // `+80`, `-inf` and `+NaN` each read as an `ERROR` and a value.
-            // The one inside an exponent (`1e+3`) is turned into a `-` as well,
-            // which leaves the float the float it was.
-            b'+' | b'-' => {
-                delimiters.token(false);
-                let word = &bytes[i + 1..];
-                let word = &word[..word
-                    .iter()
-                    .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
-                    .count()];
-                if matches!(word, b"inf" | b"NaN") {
-                    // A float literal of the same length.
-                    let out = masked.get_or_insert_with(|| bytes.to_vec());
-                    out[i..i + 4].copy_from_slice(b"-0.0");
-                    i += 4;
-                } else {
-                    let leading_point = bytes.get(i + 1) == Some(&b'.')
-                        && bytes.get(i + 2).is_some_and(u8::is_ascii_digit);
-                    if bytes[i] == b'+'
-                        && (word.first().is_some_and(u8::is_ascii_digit) || leading_point)
-                    {
-                        // The number itself, its suffix included, is masked by
-                        // the arm above on the next byte.
-                        masked.get_or_insert_with(|| bytes.to_vec())[i] = b'-';
-                    }
-                    i += 1;
+            TokenKind::Other(b @ (b'(' | b'[' | b'{')) => delimiters.open(b, span.start),
+            TokenKind::Other(b @ (b')' | b']' | b'}')) => {
+                if let Some(open) = delimiters.close(b, span.start) {
+                    masked.to_mut()[open] = b'[';
+                    masked.to_mut()[span.start] = b']';
                 }
             }
-            // A float written without a digit before its point, `.5`. Numbers
-            // are consumed whole above, so a `.` here never sits inside one.
-            // Swapping the point with the digit after it gives `5.`, which
-            // the grammar reads as a float; the rest of the literal, a suffix
-            // included, is left to the number arm on the next byte.
-            b'.' if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => {
-                let out = masked.get_or_insert_with(|| bytes.to_vec());
-                out.swap(i, i + 1);
-                i += 1;
-            }
-            b'(' | b'[' | b'{' => {
-                delimiters.open(bytes[i], i);
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                if let Some(open) = delimiters.close(bytes[i], i) {
-                    let out = masked.get_or_insert_with(|| bytes.to_vec());
-                    out[open] = b'[';
-                    out[i] = b']';
-                }
-                i += 1;
-            }
-            b',' | b':' => {
-                delimiters.separator(bytes[i]);
-                i += 1;
-            }
-            b if b.is_ascii_whitespace() => i += 1,
-            // Anything outside ASCII is part of a name.
-            b => {
-                delimiters.token(!b.is_ascii());
-                i += 1;
-            }
+            TokenKind::Other(b @ (b',' | b':')) => delimiters.separator(b),
+            TokenKind::Other(_) => delimiters.token(false),
         }
     }
     match masked {
         // Only ASCII bytes were replaced, and only with ASCII bytes.
-        Some(out) => Cow::Owned(String::from_utf8(out).expect("masking keeps UTF-8 valid")),
-        None => Cow::Borrowed(content),
+        Cow::Owned(out) => Cow::Owned(String::from_utf8(out).expect("masking keeps UTF-8 valid")),
+        Cow::Borrowed(_) => Cow::Borrowed(content),
     }
 }
 
@@ -342,23 +258,6 @@ impl Delimiters {
         );
         (matching && open.single && (open.has_value || open.at + 1 < at)).then_some(open.at)
     }
-}
-
-/// The first byte at or after `i` that is neither whitespace nor in a comment.
-fn next_token(bytes: &[u8], mut i: usize) -> Option<u8> {
-    loop {
-        match *bytes.get(i)? {
-            b if b.is_ascii_whitespace() => i += 1,
-            b'/' => i = skip_comment_or_quoted(bytes, i)?,
-            b => return Some(b),
-        }
-    }
-}
-
-/// An ASCII byte `ron` takes in a raw identifier's name: what a plain
-/// identifier takes, and `.`, `+` and `-`.
-fn is_raw_identifier_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-')
 }
 
 /// The type suffixes `ron` reads on a number literal.

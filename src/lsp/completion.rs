@@ -8,6 +8,7 @@ use super::type_utils::{
     is_number_type, is_wrapped_by, missing_fields, newtype_payload, normalize_type, position_types,
     ron_identifier, tuple_element_types, variant_written_fields, wrapped_type,
 };
+use crate::lex::{TokenKind, tokens};
 use crate::rust_analyzer::{
     EnumVariant, FieldInfo, RustAnalyzer, StdShape, TypeInfo, TypeKind, std_type,
 };
@@ -131,29 +132,19 @@ const PLACEHOLDER_VALUE: &str = "()";
 pub fn with_gaps_filled(content: &str, position: Position) -> Option<(String, Position)> {
     use super::ts_utils;
 
-    let masked = ts_utils::mask_for_grammar(content);
-    let bytes = masked.as_bytes();
-    let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || !b.is_ascii();
-
     let mut gaps = Gaps::default();
     let mut unterminated = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(end) = crate::lex::skip_comment_or_quoted(bytes, i) {
-            // Past the end means unterminated; only a line comment ends there
-            // on its own.
-            unterminated = end > bytes.len() && !bytes[i..].starts_with(b"//");
-            if bytes[i] != b'/' {
-                gaps.token(bytes[i], i);
-            }
-            i = end;
-            continue;
-        }
-        let word = bytes[i..].iter().take_while(|b| is_word(b)).count();
-        if !bytes[i].is_ascii_whitespace() {
-            gaps.token(if word > 0 { b'a' } else { bytes[i] }, i);
-        }
-        i += word.max(1);
+    for token in tokens(content) {
+        // Only a line comment ends where the document does on its own.
+        unterminated =
+            token.span.end > content.len() && !content[token.span.start..].starts_with("//");
+        let byte = match token.kind {
+            TokenKind::Comment => continue,
+            TokenKind::Quoted => b'"',
+            TokenKind::Name | TokenKind::Number => b'a',
+            TokenKind::Other(byte) => byte,
+        };
+        gaps.token(byte, token.span.start);
     }
     if !gaps.open.is_empty() && !unterminated {
         gaps.fillings.push((content.len(), "\n"));
@@ -514,69 +505,45 @@ enum RootSlot {
 /// the delimiters before the cursor does, once comments and strings are
 /// skipped.
 fn root_slot(content: &str, cursor: usize) -> RootSlot {
-    let masked = super::ts_utils::mask_for_grammar(content);
-    let bytes = masked.as_bytes();
-    let cursor = cursor.min(bytes.len());
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let tokens: Vec<_> = tokens(content).collect();
+    let (before, after) =
+        tokens.split_at(tokens.partition_point(|token| token.span.start < cursor));
 
     let mut depth = 0usize;
     // Whether something other than the word under the cursor was written at
     // the top level: a root value the cursor is already past.
     let mut written = false;
-    let mut i = 0;
-    while i < cursor {
-        if let Some(end) = crate::lex::skip_comment_or_quoted(bytes, i) {
-            // One that runs past the cursor holds it.
-            if end > cursor {
+    // Whether the `#![enable(..)]` header is open. It comes before the root
+    // value and is not part of it.
+    let mut in_header = false;
+    for token in before {
+        match token.kind {
+            TokenKind::Comment | TokenKind::Quoted if token.span.end > cursor => {
                 return RootSlot::NoValue;
             }
-            written |= depth == 0 && matches!(bytes[i], b'"' | b'\'');
-            i = end;
-            continue;
-        }
-        match bytes[i] {
-            // The `#![enable(..)]` header comes before the root value and is
-            // not part of it.
-            b'#' if depth == 0 && !written && bytes[i..].starts_with(b"#![") => {
-                let mut brackets = 0;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'[' => brackets += 1,
-                        b']' => brackets -= 1,
-                        _ => {}
-                    }
-                    i += 1;
-                    if brackets == 0 && bytes[i - 1] == b']' {
-                        break;
-                    }
-                }
-            }
-            b'(' | b'[' | b'{' => {
-                written |= depth == 0;
+            TokenKind::Comment => {}
+            TokenKind::Other(b'(' | b'[' | b'{') => {
+                written |= depth == 0 && !in_header;
                 depth += 1;
-                i += 1;
             }
-            b')' | b']' | b'}' => {
+            TokenKind::Other(b')' | b']' | b'}') => {
                 depth = depth.saturating_sub(1);
-                i += 1;
+                in_header &= depth > 0;
             }
-            b if b.is_ascii_whitespace() => i += 1,
-            b if is_word(b) => {
-                while i < cursor && is_word(bytes[i]) {
-                    i += 1;
-                }
-                // A word running up to the cursor is the one being typed.
-                written |= depth == 0 && i < cursor;
+            _ if in_header => {}
+            TokenKind::Other(b'#') if depth == 0 && !written => {
+                in_header = content[token.span.start..].starts_with("#![");
+                written = !in_header;
             }
-            _ => {
-                written |= depth == 0;
-                i += 1;
+            // A word running up to the cursor is the one being typed.
+            TokenKind::Name | TokenKind::Number => {
+                written |= depth == 0 && token.span.end < cursor;
             }
+            _ => written |= depth == 0,
         }
     }
 
-    // A `#![enable(..)]` header that runs past the cursor holds it.
-    if i > cursor {
+    if in_header {
         return RootSlot::NoValue;
     }
     if depth > 0 {
@@ -585,13 +552,14 @@ fn root_slot(content: &str, cursor: usize) -> RootSlot {
     if written {
         return RootSlot::Past;
     }
-    let rest = &bytes[cursor..];
-    let after_word = rest.iter().position(|&b| !is_word(b)).unwrap_or(rest.len());
-    let parenthesized = rest[after_word..]
+    // What follows the root's name, which may start right at the cursor.
+    let next = after
         .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|&b| b == b'(');
-    RootSlot::Name { parenthesized }
+        .filter(|token| token.kind != TokenKind::Comment)
+        .find(|token| token.kind != TokenKind::Name || token.span.start > cursor);
+    RootSlot::Name {
+        parenthesized: next.is_some_and(|token| token.kind == TokenKind::Other(b'(')),
+    }
 }
 
 /// The values of every type in the workspace: a struct's snippet, an enum's
@@ -1208,6 +1176,7 @@ mod tests {
                 "C(a: \n    r#b-c: 1, |)",
                 Some("C(a: \n    (),r#b-c: 1, |)"),
             ),
+            ("C(m: {1: |\n-2: 1})", Some("C(m: {1: |\n(),-2: 1})")),
             // Empty positions.
             ("C(v: (|, , ))", Some("C(v: (|(), (), ()))")),
             ("C(v: (, |, ))", Some("C(v: ((), |(), ()))")),
@@ -2643,6 +2612,13 @@ mod tests {
         assert_eq!(slot("AppConfig(\n    debug: true,\n    "), RootSlot::Inside);
         // A `)` in a raw string closes nothing.
         assert_eq!(slot("AppConfig(name: r#\")\"#, "), RootSlot::Inside);
+        // A name doesn't end at a letter outside ASCII.
+        assert_eq!(
+            root_slot("Réseau(port: 80)", "Rés".len()),
+            RootSlot::Name {
+                parenthesized: true
+            }
+        );
         let labels = items_at_end("AppConfig(\n    ", &root, &analyzer);
         assert!(
             labels.iter().any(|(label, _)| label == "server"),
