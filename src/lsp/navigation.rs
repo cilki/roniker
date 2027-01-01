@@ -6,6 +6,7 @@ use super::type_utils::{
     extract_inner_type, is_option_through_wrappers, map_entry_types, newtype_payload,
     normalize_type, position_types, variant_written_fields, wrapped_type,
 };
+use super::untagged::{enum_held_by, named_fields, untagged_variants};
 use crate::rust_analyzer::{EnumVariant, FieldInfo, RustAnalyzer, TypeInfo, TypeKind};
 use std::borrow::Cow;
 use tree_sitter::{Node, Tree};
@@ -28,6 +29,13 @@ pub struct Place<'a> {
     pub owner: Option<&'a TypeInfo>,
     /// The variant whose own fields those are, when the owner is an enum.
     variant: Option<&'a EnumVariant>,
+    /// The `#[serde(untagged)]` enum the innermost struct value is written for,
+    /// when it is one. The fields here are then those of the variant that what
+    /// is written comes closest to.
+    pub untagged: Option<&'a TypeInfo>,
+    /// Whether the place is in the struct value written for an untagged enum,
+    /// or in one nested in it, where no struct takes a name in front.
+    pub nameless: bool,
     /// Whether the place is in a struct value at all.
     pub in_struct_value: bool,
     /// The type declared for the value here by what it is written in: a field,
@@ -45,6 +53,8 @@ impl<'a> Place<'a> {
             analyzer,
             owner: root,
             variant: None,
+            untagged: None,
+            nameless: false,
             in_struct_value: false,
             declared: root.map(|root| Cow::Borrowed(root.name.as_str())),
         }
@@ -128,11 +138,27 @@ impl<'a> Place<'a> {
             return place;
         }
         let owner = place.struct_type(child, content);
+        let untagged = owner.filter(|owner| owner.untagged);
+        let (owner, variant) = match untagged {
+            Some(info) => {
+                let written = Vec::from_iter(ts_utils::struct_field_names(child, content));
+                let closest = named_fields(info, &written, self.analyzer)
+                    .into_iter()
+                    .next();
+                closest.map_or((owner, None), |named| (Some(named.owner), named.variant))
+            }
+            None => (
+                owner,
+                owner
+                    .zip(ts_utils::struct_name(child, content))
+                    .and_then(|(owner, name)| owner.find_variant(name)),
+            ),
+        };
         Place {
             owner,
-            variant: owner
-                .zip(ts_utils::struct_name(child, content))
-                .and_then(|(owner, name)| owner.find_variant(name)),
+            variant,
+            untagged,
+            nameless: place.nameless || untagged.is_some(),
             in_struct_value: true,
             ..place
         }
@@ -177,6 +203,11 @@ impl<'a> Place<'a> {
         let Some(name) = name else {
             return declared;
         };
+        let declared = declared.map(|declared| {
+            enum_held_by(declared, name, self.analyzer)
+                .filter(|_| declared.untagged)
+                .unwrap_or(declared)
+        });
         let named = declared
             .filter(|declared| is_root || is_written_with(declared, name))
             .or_else(|| guess_by_type_name(self.analyzer, owner, name))?;
@@ -191,7 +222,7 @@ impl<'a> Place<'a> {
                 ts_utils::option_spelled_in(node, content, &held.type_name, self.analyzer).is_none()
             });
         match held.map(|held| newtype_payload(&held.type_name, self.analyzer)) {
-            Some(NewtypePayload::Struct(inner)) => Some(inner),
+            Some(NewtypePayload::Struct(inner) | NewtypePayload::Untagged(inner)) => Some(inner),
             _ => Some(named),
         }
     }
@@ -288,17 +319,37 @@ pub enum Slot {
 ///
 /// What a document writes straight through is seen through on the way: a `Box`,
 /// a newtype struct (the `[..]` of a `Tags(Vec<Tag>)`) and, for any container
-/// but its own `Some(..)`, an `Option`.
+/// but its own `Some(..)`, an `Option`. An untagged enum is written as such a
+/// container when one of its variants holds one, and the first that does
+/// answers for it.
 pub fn type_inside(analyzer: &RustAnalyzer, type_name: &str, slot: Slot) -> Option<String> {
     let clean = written_through(type_name, analyzer, slot != Slot::Some);
     match slot {
         Slot::Element => array_element_type(&clean),
         Slot::MapKey => map_entry_types(&clean).map(|(key, _)| key),
         Slot::MapValue => map_entry_types(&clean).map(|(_, value)| value),
-        Slot::Position(index) => position_types(&clean, analyzer)?.get(index).copied(),
+        Slot::Position(index) => {
+            position_types(&clean, analyzer).and_then(|positions| positions.get(index).copied())
+        }
         Slot::Some => extract_inner_type(&clean, "Option<"),
     }
     .map(str::to_string)
+    .or_else(|| {
+        let info = analyzer
+            .get_type_info(&clean)
+            .filter(|info| info.untagged)?;
+        untagged_variants(info, analyzer)
+            .into_iter()
+            .find_map(|(_, variant)| match (variant.newtype_field(), slot) {
+                (Some(held), _) => type_inside(analyzer, &held.type_name, slot),
+                (None, Slot::Position(index)) => {
+                    let mut written = variant.fields.iter().filter(|field| !field.skip);
+                    let field = written.nth(index).filter(|field| field.is_positional())?;
+                    Some(field.type_name.clone())
+                }
+                _ => None,
+            })
+    })
 }
 
 /// The type declared for `value`, the one at `index` in a `Some(..)` of an

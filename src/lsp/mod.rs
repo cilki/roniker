@@ -8,6 +8,7 @@ mod symbols;
 mod tree_sitter_parser;
 mod ts_utils;
 mod type_utils;
+mod untagged;
 
 use crate::rust_analyzer::{self, RustAnalyzer};
 

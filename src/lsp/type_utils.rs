@@ -195,6 +195,10 @@ pub enum NewtypePayload<'a> {
     /// `Run([1, 2])`. A newtype struct is one of these: `ron` reads what it
     /// holds as though it stood anywhere else, `Run(8080)` for a `Run(Port)`.
     Value,
+    /// An enum carrying `#[serde(untagged)]`, written as what one of its
+    /// variants holds: with or without parentheses of its own, when that is a
+    /// struct or a tuple.
+    Untagged(&'a TypeInfo),
     /// A type whose spelling can't be told: one the analyzer never
     /// registered, one with a `Deserialize` of its own, a `ron::Value`, an
     /// array whose positions [`tuple_element_types`] can't list.
@@ -260,7 +264,10 @@ pub fn newtype_payload<'a>(type_name: &str, analyzer: &'a RustAnalyzer) -> Newty
             return NewtypePayload::Unknown;
         }
         let Some(fields) = info.fields() else {
-            return NewtypePayload::Value;
+            return match info.untagged {
+                true => NewtypePayload::Untagged(info),
+                false => NewtypePayload::Value,
+            };
         };
         if info.unit {
             return NewtypePayload::Unit(info.written_name().to_string());
@@ -317,7 +324,7 @@ pub fn variant_written_fields<'a>(
             has_default,
         ),
         NewtypePayload::Unit(_) => (Cow::Owned(Vec::new()), false),
-        NewtypePayload::Value | NewtypePayload::Unknown => own(),
+        NewtypePayload::Value | NewtypePayload::Untagged(_) | NewtypePayload::Unknown => own(),
     }
 }
 

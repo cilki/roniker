@@ -19,7 +19,8 @@ a language server over stdin/stdout.
 - `src/lsp/` is the server (`lsp` feature). `mod.rs` holds the `serve` entry
   point and the LSP request handlers; the features live in `completion.rs`,
   `diagnostics.rs`, `rules.rs`, `code_actions.rs`, `format.rs`,
-  `navigation.rs` and `symbols.rs`, with tree-sitter helpers in `tree_sitter_parser.rs`,
+  `navigation.rs` and `symbols.rs`, the values of `#[serde(untagged)]` enums in
+  `untagged.rs`, with tree-sitter helpers in `tree_sitter_parser.rs`,
   `ts_utils.rs` and `type_utils.rs`.
 - `src/secret.rs` (`secrets` feature) is the one piece the application itself
   links against at runtime: `Secret<T>`, a field type written in the document
@@ -312,7 +313,7 @@ Each error is tagged with a stable code so editors can filter them:
   got integer`, `expected ServerMode, got string`), whichever way the literal
   is spelled (`0x2A`, `r"raw"`) and whichever way the field's declaration
   spells the type — except a map for an enum carrying `#[serde(tag = "...")]`,
-  and anything at all for one carrying `#[serde(untagged)]` (see [Serde
+  and whatever a variant holds for one carrying `#[serde(untagged)]` (see [Serde
   attributes](#serde-attributes)) —, a value in parentheses that names no
   variant where an enum belongs — `()`, a tuple or an unnamed struct
   (`expected ServerMode, got ()`), since `ron` reads an enum's variant name
@@ -439,7 +440,8 @@ and without a word about what is inside, which `ron` never reads.
   the struct it holds: `Inner` for a `Wrap(Inner)`, as `ron` refuses
   `Wrap(..)`. So it is for the root value of a root type that is such a
   newtype, whose fields are then `Inner`'s; one that holds no struct, a
-  `Servers(Vec<Server>)`, gets neither. Unlike the missing-field actions these
+  `Servers(Vec<Server>)`, gets neither. A field declared as an enum gets none,
+  as an enum's own name is never written. Unlike the missing-field actions these
   two don't descend: they reach the root value and its own fields only, so an
   unnamed struct nested deeper gets neither, and a document whose root value
   is an enum variant gets neither at all
@@ -555,7 +557,8 @@ garde only sees a document that loaded.
   of such a rule is still checked.
 - **Not checked at all**: a field read through `with`/`deserialize_with`, whose
   written value isn't the one validated, and one of a type garde has no
-  implementation for, `Secret<T>` and the consumer's own types included.
+  implementation for, `Secret<T>` and the consumer's own types included. Nor
+  is anything in the value of an `#[serde(untagged)]` enum.
 
 garde descends into a field's type only under `#[garde(dive)]`. The rules
 inside the type of a field that has a `garde` attribute without `dive`, or none
@@ -914,6 +917,29 @@ the application will deserialize:
   checked against it either
   ([#233](https://git.cilki.net/cilki/roniker/issues/233)).
 
+- `#[serde(untagged)]` enums are written as what one of their variants holds,
+  with no variant name: `port: 8080` or `port: "http"` for an
+  `enum Port { Number(u16), Name(String) }`, and `()` for a unit variant. serde
+  has `ron` read such a value into a buffer, without saying what it is for, and
+  tries the variants on the buffer in turn, which makes the rules inside one
+  serde's rather than `ron`'s: no struct takes a name in front
+  (`Tcp(host: "h")` and a held struct's own `Server(host: "h")` are both
+  refused), a bare `http` is the string `"http"`, a tuple, an array and a `Vec`
+  are each written `[1, 2]` or `(1, 2)`, and in a `Some(..)` or a newtype
+  variant a struct may keep its parentheses. The server buffers the value the
+  same way (`src/lsp/untagged.rs`) and reports one that no variant takes as a
+  single `type-mismatch` on the whole of it, which lists what each would have
+  taken (`expected Port, written as u16 or String`). Which variant was meant is
+  not guessed at, so nothing inside is reported on its own, and a field that
+  none of them has is not reported at all when one of them takes the rest, as
+  serde skips it. A value rule in one is not checked. Completion offers what the
+  variants hold, without any struct's name, and between named fields, those of
+  every variant that has all of the ones written. Hover and go-to-definition
+  take the variant with all of those that misses the fewest required ones.
+  *Add N required fields* fills one in as `()` if it has a unit variant, or else
+  as what the first variant holds, with all of its required fields, but adds
+  none to one already written.
+
 A raw identifier in the document (`r#type: 1`, `mode: r#struct`) is read as
 the name `ron` reads, without its `r#`, so it is checked, completed around,
 formatted (`r#` kept) and quick-fixed like any other name.
@@ -935,18 +961,11 @@ with, *Make ... explicit*, and *Change to '...'*. The completion's label is
 still the serde name, `max-size`. Hover and go-to-definition resolve one from
 anywhere in it, the `r#` included.
 
-The bullet list above is the whole of what the analyzer reads. Two more serde
-attributes change the shape a config file has to use, and neither reaches the
-LSP beyond the analyzer noting that an enum carries `tag` or `untagged`, so that
-a value that names no variant isn't reported as the wrong shape. Tracked in
+One more serde attribute changes the shape a config file has to use, and doesn't
+reach the LSP beyond the analyzer noting that an enum carries it, so that a
+value that names no variant isn't reported as the wrong shape. Tracked in
 [#72](https://git.cilki.net/cilki/roniker/issues/72):
 
-- `#[serde(untagged)]` enums are written as the variant's content alone, with no
-  variant name. The LSP accepts a value that names no variant — `port: 8080`,
-  `port: "http"`, `[1, 2]`, `{"a": 1}`, `()`, a tuple, an unnamed struct —
-  without checking it against any variant's content, so `port: true` passes
-  too. A name is still read as a variant's, so the `port: Number(8080)` serde
-  rejects passes and a bare `port: http` gets `unknown-variant`.
 - `#[serde(tag = "...")]` and `#[serde(tag = "...", content = "...")]` enums
   carry their variant name as a map key rather than in front of the value, so
   `tag = "kind"` makes `backend: (kind: "Postgres", host: "h")` — or the map

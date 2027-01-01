@@ -805,16 +805,14 @@ pub struct TypeInfo {
     /// `#[serde(untagged)]`. Its value doesn't open with the variant's name:
     /// `(kind: "Postgres", host: "h")`, `(t: Num, c: 5)` or the variant's
     /// content alone, so a value in parentheses that names no variant may be
-    /// exactly what serde reads. How such a value is laid out is not modeled
+    /// exactly what serde reads. How a tagged one is laid out is not modeled
     /// yet (see <https://git.cilki.net/cilki/roniker/issues/72>); this only
     /// keeps it from being reported as the wrong shape.
     #[serde(default)]
     pub not_externally_tagged: bool,
     /// An enum carrying `#[serde(untagged)]`, which sets
     /// [`Self::not_externally_tagged`] as well. Its value is a variant's
-    /// content alone — `8080`, `"http"`, `[1, 2]`, `{"a": 1}` — so no shape of
-    /// value is wrong for it as such, where a `tag`ged enum still needs the
-    /// struct or map that carries its tag.
+    /// content alone: `8080`, `"http"`, `[1, 2]`, `{"a": 1}`.
     #[serde(default)]
     pub untagged: bool,
     /// A struct carrying `#[serde(transparent)]`: serde reads the value of its

@@ -1287,23 +1287,17 @@ fn normalize_type_tokens(s: &str) -> String {
 ///
 /// `extract_serde_attributes` reads `default`, `rename`, `alias`, `rename_all`,
 /// `rename_all_fields`, `skip`/`skip_deserializing`, `flatten`,
-/// `with`/`deserialize_with`, `transparent` and `other`, and
+/// `with`/`deserialize_with`, `transparent`, `untagged` and `other`, and
 /// `extract_serde_as` reads serde_with's `serde_as(as = ...)`, which comes to
-/// the same as a `with`. `tag` and `untagged` are only noted, so that a value
-/// naming no variant isn't reported as the wrong shape (for `untagged`, no
-/// value at all), and so are `from` and `try_from`, so that a value written
-/// as the type they name isn't held to the declaration. Every other serde
-/// attribute is
-/// silently ignored, which is harmless for the ones that only affect
-/// serialization but not for these two, each of which changes the shape a
-/// config file must use:
+/// the same as a `with`. `tag` is only noted, so that a value naming no variant
+/// isn't reported as the wrong shape, and so are `from` and `try_from`, so that
+/// a value written as the type they name isn't held to the declaration. Every
+/// other serde attribute is silently ignored, which is harmless for the ones
+/// that only affect serialization.
 ///
-/// - `untagged` - the value carries no variant name, and nothing checks what it
-///   carries instead, while a variant's name in front of it, which serde
-///   rejects, is still accepted.
-/// - `tag`/`content` - the variant name travels as a map key, so the tagged map
-///   serde accepts goes unchecked while completion offers the bare variant name
-///   serde rejects.
+/// `tag` and `content` change the shape a config file must use: the variant
+/// name travels as a map key, so the tagged map serde accepts goes unchecked
+/// while completion offers the bare variant name serde rejects.
 ///
 /// See <https://git.cilki.net/cilki/roniker/issues/72>.
 mod serde_attributes {

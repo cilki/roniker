@@ -8,6 +8,7 @@ use super::type_utils::{
     is_number_type, is_wrapped_by, missing_fields, newtype_payload, normalize_type, position_types,
     ron_identifier, tuple_element_types, variant_written_fields, wrapped_type,
 };
+use super::untagged::{named_fields, untagged_variants};
 use crate::lex::{TokenKind, tokens};
 use crate::rust_analyzer::{
     EnumVariant, FieldInfo, RustAnalyzer, StdShape, TypeInfo, TypeKind, std_type,
@@ -343,13 +344,24 @@ pub fn generate_completions_for_type(
         let declared = ts_utils::field_name(&field, content)
             .and_then(|name| place.field_written_as(name))
             .map(|field| field.type_name.clone());
-        return value_completions(declared, Some(value), content, cursor, analyzer);
+        let items = value_completions(declared, Some(value), content, cursor, analyzer);
+        return match place.nameless {
+            true => items.into_iter().map(without_struct_name).collect(),
+            false => items,
+        };
+    }
+    if let Some(info) = place.untagged
+        && let Some(value) = around
+    {
+        let written = Vec::from_iter(ts_utils::struct_field_names(value, content));
+        return untagged_field_completions(info, &written, analyzer);
     }
     // A root newtype or tuple struct is written as the value it holds or as its
     // values in order, `[..]` or `("a", ..)`, so what is completed is that
-    // value, or one inside it.
+    // value, or one inside it. So is a root untagged enum, as what a variant
+    // holds.
     if around.is_none()
-        && owner.is_positional()
+        && (owner.is_positional() || owner.untagged)
         && let Some(value) = ts_utils::find_main_value(tree)
         && !value.is_error()
         && contains(&value)
@@ -376,6 +388,7 @@ fn value_completions(
     cursor: usize,
     analyzer: &RustAnalyzer,
 ) -> Vec<CompletionItem> {
+    let mut nameless = false;
     while let Some(node) = value {
         let Some((slot, inner)) = slot_at(&node, content, cursor) else {
             // On the name of a value whose parentheses are already written —
@@ -396,8 +409,20 @@ fn value_completions(
             continue;
         };
         declared = type_inside(analyzer, &container, slot);
+        let untagged = value_type(analyzer, &container).filter(|info| info.untagged);
+        nameless |= untagged.is_some();
         match slot {
-            Slot::Position(_) => {
+            Slot::Position(index) => {
+                // `(|)` may turn out to be the fields of any variant that has
+                // named ones, as may `(ho|)`.
+                if let Some(info) = untagged
+                    && index == 0
+                {
+                    let fields = untagged_field_completions(info, &[], analyzer);
+                    if !fields.is_empty() {
+                        return fields;
+                    }
+                }
                 // A struct value written without its name has nothing but its
                 // fields to tell it apart from a unit or a tuple, and parses as
                 // one until the first `name:` is typed: `(|)`, `(ho|)`.
@@ -448,10 +473,89 @@ fn value_completions(
             Slot::Element | Slot::MapKey | Slot::MapValue => {}
         }
     }
-    match declared {
+    let items = match declared {
         Some(declared) => value_or_any_completions(&declared, analyzer),
         None => get_all_workspace_types(analyzer),
+    };
+    match nameless {
+        true => items.into_iter().map(without_struct_name).collect(),
+        false => items,
     }
+}
+
+/// `item`, when it is the snippet of a whole struct, without the struct's name
+/// in front: how one is written anywhere in the value of an untagged enum (see
+/// [`super::untagged`]).
+fn without_struct_name(mut item: CompletionItem) -> CompletionItem {
+    if item.kind == Some(CompletionItemKind::STRUCT)
+        && let Some(text) = &mut item.insert_text
+        && let Some(parentheses) = text.strip_prefix(&*ron_identifier(&item.label))
+    {
+        // All there is to a unit struct is its name.
+        *text = match parentheses {
+            "" => "()".to_string(),
+            parentheses => parentheses.to_string(),
+        };
+    }
+    item
+}
+
+/// The fields that may be written next to those `written` in the parentheses of
+/// a value of the untagged enum `info`: those of every variant that has all of
+/// the ones written.
+fn untagged_field_completions(
+    info: &TypeInfo,
+    written: &[&str],
+    analyzer: &RustAnalyzer,
+) -> Vec<CompletionItem> {
+    let mut items: Vec<CompletionItem> = Vec::new();
+    for named in named_fields(info, written, analyzer) {
+        for (name, field) in missing_fields(&named.fields, |name| written.contains(&name)) {
+            if !items.iter().any(|item| item.label == *name) {
+                items.push(field_completion(name, field));
+            }
+        }
+    }
+    items
+}
+
+/// The values of the untagged enum `info`: for each of its variants, those of
+/// what it holds, without the variant's name, which is never written. The name
+/// is still what a struct or a tuple variant is offered under, having no other.
+fn untagged_completions(info: &TypeInfo, analyzer: &RustAnalyzer) -> Vec<CompletionItem> {
+    let mut items: Vec<CompletionItem> = Vec::new();
+    for (owner, variant) in untagged_variants(info, analyzer) {
+        let docs = variant.docs.clone().map(markdown_docs);
+        if let Some(held) = variant.newtype_field() {
+            let values = generate_value_completions_by_type(&held.type_name, analyzer);
+            for value in values.into_iter().map(without_struct_name) {
+                // `None` for two variants that each hold an `Option`, say.
+                let offered = |item: &CompletionItem| {
+                    item.label == value.label && item.insert_text == value.insert_text
+                };
+                if !items.iter().any(offered) {
+                    items.push(CompletionItem {
+                        documentation: docs.clone().or(value.documentation.clone()),
+                        ..value
+                    });
+                }
+            }
+            continue;
+        }
+        let fields = variant.effective_fields();
+        let fields: Vec<_> = fields.iter().map(|(n, f)| (n, f)).collect();
+        let name = variant.serialized_name(owner.rename_all.as_deref());
+        items.push(CompletionItem {
+            kind: Some(CompletionItemKind::ENUM_MEMBER),
+            documentation: docs,
+            ..snippet_item(
+                name,
+                format!("Variant of {}", owner.name),
+                parentheses_snippet(&fields),
+            )
+        });
+    }
+    items
 }
 
 /// The values of `type_name`, or those of every workspace type when it is one
@@ -667,17 +771,23 @@ fn positional_completions(
     value_completions(declared, element, content, cursor, analyzer)
 }
 
-/// A snippet of a value named `name` whose (non-empty) `fields` are given as
-/// `(serialized_name, field)` pairs, with a tab stop for each field's value.
+/// A snippet of a value named `name` whose `fields` are given as
+/// `(serialized_name, field)` pairs: the name and its [`parentheses_snippet`].
+fn parenthesized_snippet<N: AsRef<str>>(name: &str, fields: &[(N, &FieldInfo)]) -> String {
+    format!("{}{}", ron_identifier(name), parentheses_snippet(fields))
+}
+
+/// A snippet of the parentheses holding `fields`, with a tab stop for each
+/// field's value.
 ///
 /// Positional fields — a tuple or newtype struct's, a tuple variant's — are
 /// written as their values in order, `Point(${1}, ${2})`: their names are their
 /// indices, and `Point(0: 1, 1: 2)` isn't RON. Named fields are laid out one
 /// per line, `name: ${1},`.
-fn parenthesized_snippet<N: AsRef<str>>(name: &str, fields: &[(N, &FieldInfo)]) -> String {
+fn parentheses_snippet<N: AsRef<str>>(fields: &[(N, &FieldInfo)]) -> String {
     if fields.iter().all(|(_, f)| f.is_positional()) {
         let stops: Vec<String> = (1..=fields.len()).map(|i| format!("${{{i}}}")).collect();
-        format!("{}({})", ron_identifier(name), stops.join(", "))
+        format!("({})", stops.join(", "))
     } else {
         let field_snippets: Vec<String> = fields
             .iter()
@@ -690,11 +800,7 @@ fn parenthesized_snippet<N: AsRef<str>>(name: &str, fields: &[(N, &FieldInfo)]) 
                 )
             })
             .collect();
-        format!(
-            "{}(\n{},\n)",
-            ron_identifier(name),
-            field_snippets.join(",\n")
-        )
+        format!("(\n{},\n)", field_snippets.join(",\n"))
     }
 }
 
@@ -757,6 +863,7 @@ fn workspace_type_completions(
     analyzer: &RustAnalyzer,
 ) -> Vec<CompletionItem> {
     match &type_info.kind {
+        TypeKind::Enum(_) if type_info.untagged => untagged_completions(type_info, analyzer),
         TypeKind::Enum(variants) => variant_completions(type_info, variants, analyzer),
         TypeKind::Struct(_) => vec![struct_completion(type_info, analyzer)],
     }
@@ -769,12 +876,13 @@ fn workspace_type_completions(
 /// through because the name sits inside whatever the document wrote for them.
 ///
 /// An enum's value is named by a variant, so an enum offers its variants
-/// rather than its own name.
+/// rather than its own name. An untagged one's takes no name at all.
 fn generate_type_completions_by_type(
     field_type: &str,
     analyzer: &RustAnalyzer,
 ) -> Vec<CompletionItem> {
     value_type(analyzer, field_type)
+        .filter(|info| !info.untagged)
         .map(|info| workspace_type_completions(info, analyzer))
         .unwrap_or_default()
 }
@@ -939,7 +1047,9 @@ fn unwrapped_some_completion(held: &str, analyzer: &RustAnalyzer) -> Option<Comp
             )
         }
         NewtypePayload::Unit(_) => ("Some()".to_string(), "Some()".to_string()),
-        NewtypePayload::Value | NewtypePayload::Unknown => return None,
+        NewtypePayload::Value | NewtypePayload::Untagged(_) | NewtypePayload::Unknown => {
+            return None;
+        }
     };
     Some(snippet_item(label, "Some variant", snippet))
 }

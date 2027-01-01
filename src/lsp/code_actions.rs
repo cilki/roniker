@@ -546,6 +546,10 @@ fn generate_explicit_type_actions(
             && let Some(value_node) = ts_utils::field_value(&field_node)
             && value_node.kind() == "struct"
             && ts_utils::struct_name(&value_node, content).is_none()
+            // Nor is the name of an enum in a field: a tagged or untagged one's
+            // value is an unnamed struct, which `ron` refuses with a name.
+            && super::navigation::value_type(analyzer, &field.type_name)
+                .is_none_or(|info| info.fields().is_some())
         {
             let type_name = written_type_name(&field.type_name, analyzer);
             actions.push(insert_type_name_action(
@@ -915,6 +919,7 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
     };
 
     match &info.kind {
+        TypeKind::Enum(_) if info.untagged => untagged_default(info, analyzer, depth),
         TypeKind::Enum(variants) => {
             // A unit variant is a complete value by itself, so prefer one;
             // failing that, the first variant with its own elements supplied.
@@ -960,6 +965,61 @@ fn generate_default_value_depth(type_name: &str, analyzer: &RustAnalyzer, depth:
     }
 }
 
+/// The placeholder for a value of the untagged enum `info`: `()` if it has a
+/// unit variant, or else what the first variant holds whose placeholder serde
+/// reads back.
+fn untagged_default(info: &TypeInfo, analyzer: &RustAnalyzer, depth: usize) -> String {
+    use super::untagged::{fits_untagged, untagged_variants};
+
+    let variants = untagged_variants(info, analyzer);
+    if variants.iter().any(|(_, variant)| variant.is_unit()) {
+        return "()".to_string();
+    }
+    let mut placeholders = variants
+        .iter()
+        .map(|(_, variant)| match variant.newtype_field() {
+            Some(held) => nameless_default(&held.type_name, analyzer, depth - 1),
+            None => nameless_fields(&variant.effective_fields(), analyzer, depth - 1),
+        })
+        .peekable();
+    let first = placeholders.peek().cloned().unwrap_or_default();
+    placeholders
+        .find(|placeholder| fits_untagged(placeholder, info, analyzer))
+        .unwrap_or(first)
+}
+
+/// [`generate_default_value_depth`] for a value somewhere in that of an untagged
+/// enum. A struct takes no name there (see [`super::untagged`]), and is written
+/// out in full, since nothing reports the fields left out of it.
+fn nameless_default(type_name: &str, analyzer: &RustAnalyzer, depth: usize) -> String {
+    let written = super::navigation::written_through(type_name, analyzer, false);
+    match analyzer.get_type_info(&written) {
+        Some(info) if info.unit => "()".to_string(),
+        Some(info) if info.fields().is_some() && !info.custom_deserialize && depth > 0 => {
+            nameless_fields(&analyzer.effective_fields(info), analyzer, depth - 1)
+        }
+        _ => generate_default_value_depth(type_name, analyzer, depth),
+    }
+}
+
+/// The parentheses of a struct or a variant with every one of `fields` that
+/// can't be left out.
+fn nameless_fields(
+    fields: &[(String, FieldInfo)],
+    analyzer: &RustAnalyzer,
+    depth: usize,
+) -> String {
+    let default = |field: &FieldInfo| nameless_default(&field.type_name, analyzer, depth);
+    let values: Vec<String> = match fields.iter().all(|(_, field)| field.is_positional()) {
+        true => fields.iter().map(|(_, field)| default(field)).collect(),
+        false => super::type_utils::missing_required_fields(fields, analyzer, |_| false)
+            .iter()
+            .map(|(name, field)| format!("{}: {}", ron_identifier(name), default(field)))
+            .collect(),
+    };
+    format!("({})", values.join(", "))
+}
+
 /// What goes between the parentheses of a newtype variant holding `held`, the
 /// way `unwrap_variant_newtypes` has it written (see
 /// [`NewtypePayload`](super::type_utils::NewtypePayload)): a tuple's values
@@ -978,7 +1038,7 @@ fn newtype_payload_default(held: &FieldInfo, analyzer: &RustAnalyzer, depth: usi
         NewtypePayload::Tuple { fields, .. } => {
             positional_elements(&fields, analyzer, depth).unwrap_or_default()
         }
-        NewtypePayload::Value | NewtypePayload::Unknown => {
+        NewtypePayload::Value | NewtypePayload::Untagged(_) | NewtypePayload::Unknown => {
             generate_default_value_depth(&held.type_name, analyzer, depth - 1)
         }
     }

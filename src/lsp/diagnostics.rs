@@ -905,7 +905,7 @@ fn validate_positional_values(
 
 /// The fewest values serde accepts for `positions`: up to the last one it has
 /// no default for, or none at all under a container-level `#[serde(default)]`.
-fn required_positions<'f>(
+pub(super) fn required_positions<'f>(
     mut positions: impl DoubleEndedIterator<Item = &'f FieldInfo> + ExactSizeIterator,
     has_default: bool,
 ) -> usize {
@@ -1031,6 +1031,7 @@ fn validate_newtype_payload(
                 "{label} holds {name}, written with nothing inside its parentheses"
             ))
         }
+        NewtypePayload::Untagged(info) => validate_untagged(node, content, info, analyzer, true),
         NewtypePayload::Value => {
             if !named.is_empty() {
                 return mismatch(format!(
@@ -1104,6 +1105,9 @@ fn validate_node_with_type_info<'a>(
     if type_info.custom_deserialize {
         return Vec::new();
     }
+    if type_info.untagged {
+        return validate_untagged(node, content, type_info, analyzer, false);
+    }
     // A newtype struct is written as the value it holds and nothing else,
     // under the `unwrap_newtypes` every document is read with: `port: 8080`
     // for a `Port(u16)`, which `ron` refuses spelled `Port(8080)` ("Expected
@@ -1161,6 +1165,52 @@ fn validate_node_with_type_info<'a>(
         }
         TypeKind::Enum(_) => validate_enum_node(node, content, type_info, analyzer),
     }
+}
+
+/// Check `node`, a value written for the `#[serde(untagged)]` enum `type_info`,
+/// or with `in_parentheses`, the one in the parentheses of `node`.
+///
+/// serde tries the variants one after the other on what is written and says no
+/// more than that none of them took it, so that is what is reported, with what
+/// each would have taken: which one was meant is anyone's guess. Nothing is
+/// for a value the grammar could not parse.
+fn validate_untagged(
+    node: &tree_sitter::Node<'_>,
+    content: &str,
+    type_info: &TypeInfo,
+    analyzer: &RustAnalyzer,
+    in_parentheses: bool,
+) -> Vec<Diagnostic> {
+    use super::{ts_utils, untagged};
+
+    if node.has_error() {
+        return Vec::new();
+    }
+    let fits = match in_parentheses {
+        true => ts_utils::child_by_kind(node, "(").is_none_or(|open| {
+            let parentheses = &content[open.start_byte()..node.end_byte()];
+            untagged::fits_untagged_payload(parentheses, type_info, analyzer)
+        }),
+        false => ts_utils::node_text(node, content)
+            .is_none_or(|text| untagged::fits_untagged(text, type_info, analyzer)),
+    };
+    if fits {
+        return Vec::new();
+    }
+    let mut message = format!(
+        "expected {}, written as {}",
+        type_info.written_name(),
+        untagged::spelled_out(type_info, analyzer)
+    );
+    // What is refused may be the name alone: that of the variant, which is how
+    // any other enum is written, or that of the struct it holds.
+    if !in_parentheses
+        && let Some(name) = ts_utils::struct_name(node, content)
+        && (type_info.find_variant(name).is_some() || analyzer.get_written_type(name).is_some())
+    {
+        message.push_str(&format!(", without {name} in front"));
+    }
+    vec![type_mismatch(node, content, &message)]
 }
 
 /// A struct or struct variant with named fields written with values in order
@@ -1383,12 +1433,6 @@ fn value_kind_mismatch(
 
     let expected = type_info.written_name();
     let is_enum = matches!(type_info.kind, TypeKind::Enum(_));
-    // An untagged enum is written as one of its variants' content alone, so a
-    // literal, an array or a map may be exactly what serde reads (`8080`,
-    // `"http"`, `[1, 2]`); which variant it fits is not modeled (see #72).
-    if is_enum && type_info.untagged {
-        return None;
-    }
     let kind = ts_utils::value_kind(node, content);
     let found = match kind {
         // An enum value is always written as the name of its variant, which
@@ -1396,7 +1440,7 @@ fn value_kind_mismatch(
         // unnamed struct syntax `(..)`, a tuple and `()` name none, so nothing
         // inside one is read either. A struct takes all three (see below).
         // Left alone when the grammar couldn't parse the value, and for an enum
-        // that is internally, adjacently or un-tagged, whose value names no
+        // that is internally or adjacently tagged, whose value names no
         // variant in front of it (see #72).
         "struct" | "tuple" | "unit"
             if is_enum
@@ -1670,7 +1714,7 @@ impl IntegerValue {
         })
     }
 
-    fn within(self, IntegerBounds { min, max }: IntegerBounds) -> bool {
+    pub(super) fn within(self, IntegerBounds { min, max }: IntegerBounds) -> bool {
         match self {
             // A negative value is below every `max`, so only `min` can rule it
             // out.
@@ -1697,7 +1741,7 @@ impl std::fmt::Display for IntegerValue {
 /// That is what decides the `T` of a `Secret<T>`, and an address wherever it is
 /// written, since serde reads one through its `FromStr`: `"127.0.0.1"` is an
 /// `IpAddr` but not a `SocketAddr`, and `"[::1]:80"` the other way around.
-fn from_str_accepts(target: &str, s: &str) -> Option<bool> {
+pub(super) fn from_str_accepts(target: &str, s: &str) -> Option<bool> {
     use std::net::*;
     use std::num::*;
     macro_rules! parses {
